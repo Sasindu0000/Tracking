@@ -1,0 +1,41 @@
+{# Floating AI chat (bottom-right). Include on a page; shows only when the AI Assistant is ON for this user. #}
+{% if ai_widget %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/ai_chat.css') }}">
+<button class="ssai-fab" id="ssaiFab" type="button" aria-label="Open Smart Assistant" aria-expanded="false" aria-controls="ssaiPanel" title="Smart Assistant">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="11" rx="3.2"/><path d="M12 8V4.6"/><circle cx="12" cy="3.4" r="1.1" fill="currentColor" stroke="none"/><path d="M2.6 12.5v2.6M21.4 12.5v2.6"/><circle cx="9" cy="13.4" r="1.25" fill="currentColor" stroke="none"/><circle cx="15" cy="13.4" r="1.25" fill="currentColor" stroke="none"/><path d="M9.5 16.4h5"/></svg>
+</button>
+<section class="ssai-panel" id="ssaiPanel" role="dialog" aria-label="Smart Assistant" aria-hidden="true">
+  <header class="ssai-head">
+    <div class="ssai-avatar"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="11" rx="3.2"/><path d="M12 8V4.6"/><circle cx="12" cy="3.4" r="1.1" fill="currentColor" stroke="none"/><path d="M2.6 12.5v2.6M21.4 12.5v2.6"/><circle cx="9" cy="13.4" r="1.25" fill="currentColor" stroke="none"/><circle cx="15" cy="13.4" r="1.25" fill="currentColor" stroke="none"/><path d="M9.5 16.4h5"/></svg></div>
+    <div class="ssai-head-text"><b>Smart Assistant</b><small><i></i>Online · {{ ai_widget_info.provider }}</small></div>
+    <a class="ssai-icon-btn" href="{{ url_for('ai_assistant_page') }}" title="Open full page" aria-label="Open full page">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></a>
+    <button class="ssai-icon-btn" id="ssaiClear" type="button" title="Clear chat" aria-label="Clear chat">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg></button>
+    <button class="ssai-icon-btn" id="ssaiClose" type="button" title="Close" aria-label="Close">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </header>
+  <div id="ssaiChat"></div>
+</section>
+<script src="{{ url_for('static', filename='js/ai_chat.js') }}"></script>
+<script>
+(function(){
+  var fab=document.getElementById('ssaiFab'), panel=document.getElementById('ssaiPanel'), chat=null;
+  function setOpen(open){
+    panel.classList.toggle('open',open); fab.classList.toggle('open',open);
+    fab.setAttribute('aria-expanded',String(open)); panel.setAttribute('aria-hidden',String(!open));
+    if(open){
+      if(!chat) chat=SSAIChat.mount(document.getElementById('ssaiChat'),{compact:true,provider:{{ ai_widget_info.provider|tojson }},
+        masked:{{ 'true' if ai_widget_info.masked else 'false' }},limit:{{ ai_widget_info.limit|int }}});
+      setTimeout(function(){ chat.focus(); },230);
+    }
+    try{ sessionStorage.setItem('ssaiOpen',open?'1':'0'); }catch(_){}
+  }
+  fab.addEventListener('click',function(){ setOpen(!panel.classList.contains('open')); });
+  document.getElementById('ssaiClose').addEventListener('click',function(){ setOpen(false); fab.focus(); });
+  document.getElementById('ssaiClear').addEventListener('click',function(){ if(chat) chat.clear(); });
+  document.addEventListener('keydown',function(e){ if(e.key==='Escape'&&panel.classList.contains('open')&&!document.querySelector('.ssai-viewer.open')) setOpen(false); });
+  try{ if(sessionStorage.getItem('ssaiOpen')==='1') setOpen(true); }catch(_){}
+})();
+</script>
+{% endif %}

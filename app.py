@@ -1,0 +1,8381 @@
+import os
+import json
+import re
+import base64
+import colorsys
+import hashlib
+import hmac
+import secrets
+import sqlite3
+import uuid
+import time
+import zlib
+from collections import deque
+from pathlib import Path
+from datetime import datetime, timedelta
+from functools import wraps
+
+import sys as _sys
+# Windows consoles / redirected logs default to a legacy code page (cp1252), where
+# printing a character like "✓" or "—" raises UnicodeEncodeError and aborts
+# whatever background job was logging it. Never let a log line fail the work.
+for _stream in (_sys.stdout, _sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+try:
+    import gpu_tuning  # noqa: F401 - registers the CUDA 11.8/cuDNN 8 DLL folders before any ONNX session exists
+except Exception as _gpu_exc:
+    print(f"[GPU] gpu_tuning not loaded: {_gpu_exc}")
+from flask import Flask, render_template, request, redirect, url_for, session, flash, g, jsonify, Response, abort
+from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.utils import secure_filename
+
+# Optional ESP32 serial output. Face detection/recognition/anti-spoofing modules remain unchanged.
+try:
+    import serial
+except ImportError:
+    serial = None
+
+ESP32_PORT = os.environ.get("ESP32_PORT", "COM3")  # Set to the ESP32 COM port in Device Manager.
+ESP32_BAUD = 115200
+esp32_serial = None
+esp32_lock = __import__("threading").Lock()
+esp32_last_status = None
+esp32_alarm_enabled = False
+
+
+def connect_esp32():
+    """Open the ESP32 serial connection once when the Flask app starts."""
+    global esp32_serial
+    if serial is None:
+        print("[ESP32] pyserial is not installed; run: python -m pip install pyserial")
+        return
+    try:
+        esp32_serial = serial.Serial(ESP32_PORT, ESP32_BAUD, timeout=1)
+        time.sleep(2)  # Allow the ESP32 to reset after opening the serial port.
+        print(f"[ESP32] Connected on {ESP32_PORT}")
+    except Exception as exc:
+        esp32_serial = None
+        print(f"[ESP32] Connection failed on {ESP32_PORT}: {exc}")
+
+
+def send_esp32_command(command):
+    """Send an explicit command such as ALARM_ON / ALARM_OFF over the open serial connection."""
+    global esp32_last_status, esp32_alarm_enabled
+    command = str(command or "").strip().upper()
+    if command not in ("ALARM_ON", "ALARM_OFF", "AUTHORIZED", "BLOCKED", "UNKNOWN"):
+        print(f"[ESP32] Rejected invalid command: {command}")
+        return False
+
+    with esp32_lock:
+        if esp32_serial is None or not getattr(esp32_serial, "is_open", False):
+            print("[ESP32] Cannot send command: serial connection is not open")
+            return False
+        try:
+            esp32_serial.write((command + "\n").encode("utf-8"))
+            esp32_serial.flush()
+            if command == "ALARM_ON":
+                esp32_alarm_enabled = True
+                esp32_last_status = None
+            elif command == "ALARM_OFF":
+                esp32_alarm_enabled = False
+                esp32_last_status = None
+            elif command in ("AUTHORIZED", "BLOCKED", "UNKNOWN"):
+                esp32_last_status = command
+            print(f"[ESP32] Command sent: {command}")
+            return True
+        except Exception as exc:
+            print(f"[ESP32] Command send failed: {exc}")
+            return False
+
+
+def set_esp32_led(status):
+    """Send only changed statuses; non-authorized statuses switch both LEDs off."""
+    global esp32_last_status
+    status = str(status or "UNKNOWN").strip().upper()
+    if status not in ("AUTHORIZED", "BLOCKED"):
+        status = "UNKNOWN"
+    # Do not let recognition events turn LEDs back on while Alarm System is OFF.
+    if not esp32_alarm_enabled:
+        return
+    with esp32_lock:
+        if esp32_serial is None or not getattr(esp32_serial, "is_open", False):
+            return
+        if status == esp32_last_status:
+            return
+        try:
+            esp32_serial.write((status + "\n").encode("utf-8"))
+            esp32_last_status = status
+            print(f"[ESP32] LED status: {status}")
+        except Exception as exc:
+            print(f"[ESP32] Send failed: {exc}")
+
+
+# True while a Blocked face is currently triggering the alarm (so ALARM_ON is sent
+# once per blocked episode, not every frame).
+esp32_blocked_active = False
+
+
+def apply_alarm_armed(armed):
+    """Set the armed state in memory AND on the ESP32 (if connected).
+
+    The in-memory flag is set regardless of whether the board is reachable, so the
+    alarm works the moment the ESP32 (re)connects - it no longer depends on the
+    board being plugged in at the exact moment the alarm is switched on.
+    """
+    global esp32_alarm_enabled, esp32_last_status, esp32_blocked_active
+    esp32_alarm_enabled = bool(armed)
+    esp32_last_status = None
+    if not armed:
+        esp32_blocked_active = False
+    if esp32_serial is not None and getattr(esp32_serial, "is_open", False):
+        send_esp32_command("ALARM_ON" if armed else "ALARM_OFF")
+    return esp32_alarm_enabled
+
+
+def trigger_blocked_alarm():
+    """Start the alarm the first time a Blocked face appears (armed systems only)."""
+    global esp32_blocked_active
+    if esp32_alarm_enabled and not esp32_blocked_active:
+        esp32_blocked_active = True
+        send_esp32_command("ALARM_ON")  # sound/arm the siren on a blocked person
+        print("[ESP32] Alarm triggered: blocked face detected")
+
+
+def clear_blocked_alarm():
+    """A blocked face is no longer present; allow the next one to re-trigger."""
+    global esp32_blocked_active
+    esp32_blocked_active = False
+
+try:
+    from face_recognition import recognize_embedding, invalidate_gallery
+except Exception as recognition_import_error:
+    print(f"[FaceRecognition] Recognition module unavailable: {recognition_import_error}")
+    recognize_embedding = None
+    invalidate_gallery = None
+try:
+    # Closest match WITHOUT a threshold (for the uncertain band). Older
+    # face_recognition.py files do not have it; then only known/unknown is used.
+    from face_recognition import best_match as recognize_best_match
+except Exception:
+    recognize_best_match = None
+
+# Far / small faces: three-band identity votes + head-crop mosaic (pure helpers).
+try:
+    import distant_faces
+except Exception as _distant_exc:
+    distant_faces = None
+    print(f"[DistantFaces] distant_faces.py not available: {_distant_exc}")
+
+# Cross-camera matching: clothing-appearance signal for the Unknown-visitor ID (pure helpers).
+try:
+    import cross_cam_reid
+except Exception as _reid_exc:
+    cross_cam_reid = None
+    print(f"[CrossCamReID] cross_cam_reid.py not available: {_reid_exc}")
+
+# Hybrid Re-ID, Branch B: body-shape (silhouette ratio) signal from the YOLO-seg
+# mask - a secondary, weak-on-its-own signal, same contract as cross_cam_reid
+# (None on any failure, never raises). Off by default (see "body_shape_reid"
+# setting) until the fusion step (feature_quality.fuse) that consumes it ships.
+try:
+    import body_shape_extractor
+except Exception as _shape_exc:
+    body_shape_extractor = None
+    print(f"[BodyShape] body_shape_extractor.py not available: {_shape_exc}")
+
+try:
+    import feature_quality
+except Exception as _quality_exc:
+    feature_quality = None
+    print(f"[FeatureQuality] feature_quality.py not available: {_quality_exc}")
+
+# Hybrid Re-ID, Branch C: pose keypoints + proportion ratios - same weak-on-
+# its-own, None-on-failure contract as body_shape_extractor above. Off by
+# default (see "pose_reid" setting).
+try:
+    import pose_estimator
+except Exception as _pose_exc:
+    pose_estimator = None
+    print(f"[PoseEstimator] pose_estimator.py not available: {_pose_exc}")
+
+try:
+    import pose_feature_extractor
+except Exception as _pose_feat_exc:
+    pose_feature_extractor = None
+    print(f"[PoseFeature] pose_feature_extractor.py not available: {_pose_feat_exc}")
+
+# Hybrid Re-ID: fusion (S_final from the 3 branches) + the AUTHORIZED/CANDIDATE/
+# UNKNOWN state rule. Both are pure, standalone modules (see their own
+# docstrings) - not yet called from the live tracker loop (see the
+# integration plan's phased build order); the settings below exist so the
+# weights/threshold are already in place once that wiring lands.
+try:
+    import feature_fusion
+except Exception as _fusion_exc:
+    feature_fusion = None
+    print(f"[FeatureFusion] feature_fusion.py not available: {_fusion_exc}")
+
+try:
+    import identity_state_manager
+except Exception as _ism_exc:
+    identity_state_manager = None
+    print(f"[IdentityState] identity_state_manager.py not available: {_ism_exc}")
+
+# Global Person ID Manager - watches an existing global ID (person_id/U-code/
+# B-code) move between cameras and flags the transition; see its own
+# docstring for why this is the only place allowed to compare across cameras.
+try:
+    import global_id_manager
+except Exception as _gid_exc:
+    global_id_manager = None
+    print(f"[GlobalIDManager] global_id_manager.py not available: {_gid_exc}")
+
+
+# Face detection is kept in a separate module.
+try:
+    from face_detection import detect_faces, draw_detections, get_face_app_error, get_liveness_info
+except Exception as face_import_error:
+    detect_faces = None
+    draw_detections = None
+    get_face_app_error = lambda e=str(face_import_error): e
+    get_liveness_info = lambda e=str(face_import_error): {"model_available": False, "model_loaded": False, "error": e}
+
+try:
+    from face_detection import get_runtime_info as get_face_runtime_info
+except Exception:
+    get_face_runtime_info = None
+
+
+try:
+    import cv2
+except ImportError:
+    cv2 = None
+
+# OpenCV's own worker threads (resize, colour conversion, k-means). The AI models
+# already use their own threads, so a small pool avoids CPU oversubscription.
+OPENCV_THREADS = 2
+try:
+    OPENCV_THREADS = max(1, min(16, int(os.environ.get("OPENCV_THREADS", "2"))))
+    if cv2 is not None:
+        cv2.setNumThreads(OPENCV_THREADS)
+except (TypeError, ValueError):
+    pass
+
+# AI Assistant (chat agent over security.db, read-only tools).
+try:
+    import ai_agent
+except Exception as _ai_exc:
+    ai_agent = None
+    print(f"[AIAssistant] ai_agent.py not available: {_ai_exc}")
+
+# YOLO11n person detection / segmentation (optional, Settings -> Detection).
+try:
+    from person_detection import detect_people, match_face_to_person, get_info as get_person_info, model_path as person_model_path
+    from person_detection import face_in_person, face_person_scores
+except Exception as _person_exc:
+    detect_people = None
+    face_in_person = None
+    face_person_scores = None
+    match_face_to_person = None
+    get_person_info = None
+    person_model_path = None
+    print(f"[PersonDetection] person_detection.py not available: {_person_exc}")
+
+# Phase 1 appearance analysis (age / gender / clothes colour), local only.
+try:
+    from appearance import analyze_appearance, describe as describe_appearance, age_range as appearance_age_range
+    from appearance import sample_clothes, vote_colors, sample_clothes_person
+except Exception as _appearance_exc:
+    analyze_appearance = None
+    sample_clothes = None
+    sample_clothes_person = None
+    vote_colors = None
+    describe_appearance = None
+    appearance_age_range = None
+    print(f"[Appearance] appearance.py not available: {_appearance_exc}")
+
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "security.db"
+UPLOAD_DIR = BASE_DIR / "static" / "uploads" / "people"
+ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
+
+# ---- Per-camera settings -------------------------------------------------
+# Keys that each camera may override. Any key NOT listed here is always global.
+# A camera with no row in camera_settings for a key uses the global value, so
+# existing single-camera setups keep working exactly as before.
+# Each entry: key -> ("bool" | "float" | "int" | "enum", meta)
+PER_CAMERA_SETTINGS = {
+    # Detection
+    "face_detection":      ("bool", None),
+    "face_recognition":    ("bool", None),
+    "anti_spoofing":       ("bool", None),
+    "person_detection":    ("bool", None),
+    "person_boxes":        ("bool", None),
+    "appearance_analysis": ("bool", None),
+    "recognition_threshold": ("float", (0.25, 0.80)),
+    "confidence":          ("float", (0.10, 0.95)),
+    "min_person_size":     ("int", (10, 500)),
+    "person_fps":          ("int", (1, 15)),
+    "detection_area":      ("enum", ("ROI Only", "Full Frame")),
+    "tracking_area":       ("enum", ("Outside ROI", "Full Area")),
+    "event_confirm_seconds": ("enum", ("1", "2", "3")),
+    "uncertain_margin":    ("enum", ("0", "0.08", "0.12", "0.16")),
+    "head_crop_faces":     ("bool", None),
+    # Event
+    "event_logging":       ("bool", None),
+    "video_logging":       ("bool", None),
+    "event_relog_seconds": ("enum", ("5", "10", "20", "30", "60")),
+    "event_video_seconds": ("enum", ("5", "10", "20", "30")),
+    "event_video_fps":     ("enum", ("8", "10", "12", "15")),
+    # Access
+    "access_history":      ("bool", None),
+    "line_counting":       ("bool", None),
+    "access_pair_hours":   ("int", (1, 168)),
+}
+PER_CAMERA_KEYS = set(PER_CAMERA_SETTINGS)
+
+
+def _coerce_setting_value(key, raw):
+    """Validate/normalise a per-camera override value. Returns str or None if invalid."""
+    spec = PER_CAMERA_SETTINGS.get(key)
+    if not spec:
+        return None
+    kind, meta = spec
+    try:
+        if kind == "bool":
+            return "1" if str(raw) in ("1", "true", "True", "on", "yes") else "0"
+        if kind == "float":
+            lo, hi = meta
+            return f"{max(lo, min(hi, float(raw))):.2f}"
+        if kind == "int":
+            lo, hi = meta
+            return str(max(lo, min(hi, int(float(raw)))))
+        if kind == "enum":
+            val = str(raw)
+            return val if val in meta else None
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def effective_setting(db, camera_id, key, default=None):
+    """Per-camera override if set, else the global app_settings value, else default."""
+    try:
+        if camera_id is not None and key in PER_CAMERA_KEYS:
+            row = db.execute(
+                "SELECT setting_value FROM camera_settings WHERE camera_id=? AND setting_key=?",
+                (camera_id, key)).fetchone()
+            if row:
+                return row[0]
+        row = db.execute(
+            "SELECT setting_value FROM app_settings WHERE setting_key=?", (key,)).fetchone()
+        return row[0] if row else default
+    except sqlite3.Error:
+        return default
+
+
+app = Flask(__name__, template_folder="templates", static_folder="static")
+
+
+@app.after_request
+def no_cache_logged_in_pages(response):
+    """Logged-in HTML pages are never served from the browser cache, so the Back button
+    re-checks access (e.g. an admin in User View cannot go back into admin pages)."""
+    if session.get("user_id") and response.mimetype == "text/html":
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+    return response
+
+
+@app.after_request
+def keep_camera_detection_alive(response):
+    """Do not inject hidden MJPEG streams into every authenticated page.
+
+    Each /camera-stream request owns a stream. Hidden streams caused extra RTSP
+    connections when navigating pages and could compete with the visible preview.
+    Keep the hook as a no-op for compatibility with the rest of the application.
+    """
+    return response
+
+# ---------------- Security ----------------
+def _load_key_file(filename, env_name=None):
+    """Read a random key from a local file, creating it on first run.
+
+    Keep these files with security.db when you back up or move the system:
+      secret_key.txt - signs login cookies (a new one only logs everybody out)
+      data_key.txt   - encrypts camera passwords in security.db (needed to read them)
+    Never share them or upload them to GitHub.
+    """
+    if env_name and os.environ.get(env_name, "").strip():
+        return os.environ[env_name].strip()
+    path = BASE_DIR / filename
+    try:
+        key = path.read_text(encoding="utf-8").strip()
+        if len(key) >= 32:
+            return key
+    except OSError:
+        pass
+    key = secrets.token_hex(32)
+    try:
+        path.write_text(key + "\n", encoding="utf-8")
+        print(f"[Security] Created {filename} (keep it private and back it up with security.db).")
+    except OSError as exc:
+        print(f"[Security] Could not save {filename}: {exc}. A temporary key is used until restart.")
+    return key
+
+
+app.config["SECRET_KEY"] = _load_key_file("secret_key.txt", "SECRET_KEY")
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
+# Session cookie: not readable by JavaScript, and not sent with POSTs from other websites.
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+
+@app.before_request
+def _block_cross_site_posts():
+    """CSRF protection: state-changing requests must come from this site's own pages.
+
+    Browsers add an Origin (or Referer) header to POST requests; if it names another
+    site, the request is refused. Requests with neither header (scripts, tests) are allowed.
+    """
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    source = request.headers.get("Origin") or request.headers.get("Referer") or ""
+    if not source:
+        return None
+    from urllib.parse import urlparse
+    if source == "null" or urlparse(source).netloc.lower() != (request.host or "").lower():
+        print(f"[Security] Blocked cross-site {request.method} {request.path} from {source}")
+        if request.is_json or request.path.startswith(("/api/", "/admin/")):
+            return jsonify(ok=False, message="Request blocked: it did not come from this website."), 403
+        return "Request blocked: it did not come from this website.", 403
+    return None
+
+
+# Login lockout: 5 wrong passwords for one username (or 20 from one computer) in
+# 10 minutes locks further attempts for 5 minutes.
+LOGIN_FAILURES = {}
+LOGIN_FAILURES_LOCK = __import__("threading").Lock()
+LOGIN_MAX_PER_USER, LOGIN_MAX_PER_IP, LOGIN_WINDOW, LOGIN_LOCK_SECONDS = 5, 20, 600, 300
+
+
+def _login_keys(username):
+    ip = request.remote_addr or "?"
+    return ("user", ip, (username or "").strip().lower()), ("ip", ip)
+
+
+def _login_wait_seconds(username):
+    now = time.time()
+    with LOGIN_FAILURES_LOCK:
+        for key, limit in zip(_login_keys(username), (LOGIN_MAX_PER_USER, LOGIN_MAX_PER_IP)):
+            times = [t for t in LOGIN_FAILURES.get(key, []) if now - t < LOGIN_WINDOW]
+            LOGIN_FAILURES[key] = times
+            if len(times) >= limit:
+                return max(1, int(LOGIN_LOCK_SECONDS - (now - times[-1])))
+    return 0
+
+
+def _login_failed(username):
+    now = time.time()
+    with LOGIN_FAILURES_LOCK:
+        for key in _login_keys(username):
+            LOGIN_FAILURES.setdefault(key, []).append(now)
+        if len(LOGIN_FAILURES) > 5000:  # keep memory bounded
+            for key in [k for k, v in LOGIN_FAILURES.items() if not v or now - v[-1] > LOGIN_WINDOW][:2500]:
+                LOGIN_FAILURES.pop(key, None)
+    print(f"[Security] Failed login for '{username}' from {request.remote_addr}")
+
+
+def _login_ok(username):
+    with LOGIN_FAILURES_LOCK:
+        LOGIN_FAILURES.pop(_login_keys(username)[0], None)
+
+
+# Camera passwords: RTSP URLs are stored encrypted ("enc1:..." values) with
+# data_key.txt, using HMAC-SHA256 as a stream cipher plus an HMAC tag
+# (encrypt-then-MAC, standard library only).
+_DATA_KEY = None
+
+
+def _data_keys():
+    global _DATA_KEY
+    if _DATA_KEY is None:
+        master = _load_key_file("data_key.txt").encode("utf-8")
+        _DATA_KEY = (hmac.new(master, b"smart-security-enc", hashlib.sha256).digest(),
+                     hmac.new(master, b"smart-security-mac", hashlib.sha256).digest())
+    return _DATA_KEY
+
+
+def _keystream(key, nonce, length):
+    out, counter = bytearray(), 0
+    while len(out) < length:
+        out += hmac.new(key, nonce + counter.to_bytes(8, "big"), hashlib.sha256).digest()
+        counter += 1
+    return bytes(out[:length])
+
+
+def encrypt_secret(text):
+    text = str(text or "")
+    if not text or text.startswith("enc1:"):
+        return text
+    enc_key, mac_key = _data_keys()
+    nonce = secrets.token_bytes(16)
+    plain = text.encode("utf-8")
+    cipher = bytes(a ^ b for a, b in zip(plain, _keystream(enc_key, nonce, len(plain))))
+    tag = hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()[:16]
+    return "enc1:" + base64.urlsafe_b64encode(nonce + tag + cipher).decode("ascii")
+
+
+def decrypt_secret(value):
+    """Plain text is returned unchanged (older databases); '' if it cannot be decrypted."""
+    value = str(value or "")
+    if not value.startswith("enc1:"):
+        return value
+    try:
+        raw = base64.urlsafe_b64decode(value[5:].encode("ascii"))
+        nonce, tag, cipher = raw[:16], raw[16:32], raw[32:]
+        enc_key, mac_key = _data_keys()
+        if not hmac.compare_digest(tag, hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()[:16]):
+            raise ValueError("wrong key or damaged value")
+        return bytes(a ^ b for a, b in zip(cipher, _keystream(enc_key, nonce, len(cipher)))).decode("utf-8")
+    except Exception as exc:
+        print(f"[Security] Could not decrypt a camera URL ({exc}). Was data_key.txt changed? Re-enter the camera URL.")
+        return ""
+
+
+@app.context_processor
+def inject_chrome():
+    """Values the shared top bar (_topbar.html) needs on every page."""
+    alarm = False
+    if session.get("user_id"):
+        try:
+            row = get_db().execute("SELECT setting_value FROM app_settings WHERE setting_key='alarm_enabled'").fetchone()
+            alarm = bool(row and row["setting_value"] == "1")
+        except sqlite3.Error:
+            pass
+    return {"chrome": {"alarm_enabled": alarm}}
+
+
+@app.context_processor
+def inject_initial_theme():
+    """Render the saved role theme in the initial HTML to prevent white flashes."""
+    uid = session.get("user_id")
+    if not uid:
+        return {"initial_theme": "light"}
+    try:
+        db = get_db()
+        user = db.execute("SELECT role FROM users WHERE id=?", (uid,)).fetchone()
+        if not user:
+            return {"initial_theme": "light"}
+        key = "theme_admin" if user["role"] == "admin" else "theme_user"
+        row = db.execute("SELECT setting_value FROM app_settings WHERE setting_key=?", (key,)).fetchone()
+        theme = row["setting_value"] if row else "light"
+        return {"initial_theme": theme if theme in ("light", "dark") else "light"}
+    except sqlite3.Error:
+        return {"initial_theme": "light"}
+
+
+def get_db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DB_PATH)
+        g.db.row_factory = sqlite3.Row
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(exception=None):
+    db = g.pop("db", None)
+    if db is not None:
+        db.close()
+
+
+def ensure_column(db, table, column, definition):
+    columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+    if column not in columns:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def init_db():
+    db = get_db()
+    # WAL (Write-Ahead Logging) journal mode: a property of the database FILE
+    # itself (set once here, persists across every future connection - every
+    # sqlite3.connect(DB_PATH, ...) call elsewhere in this file does not need
+    # to repeat it). Without this, SQLite's default rollback-journal mode only
+    # ever allows ONE writer at a time across the whole app; with several
+    # camera-worker threads each writing events/appearance/sightings at once
+    # (e.g. two people recognised on different cameras in the same moment),
+    # one writer can be left holding a half-written -journal file when a
+    # write is interrupted or contended, and a LATER writer then sees
+    # "attempt to write a readonly database" even though the .db file itself
+    # is perfectly writable - exactly the error reported after busy, multi-
+    # person moments. WAL lets one writer and many concurrent readers proceed
+    # without blocking each other, which removes this class of error. This
+    # changes nothing about recognition/tracking behaviour - purely how
+    # SQLite serialises concurrent writers.
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA busy_timeout=5000")
+    except sqlite3.Error as exc:
+        print(f"[DB] Could not enable WAL journal mode: {exc}")
+    db.execute("""CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user',
+        full_name TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '',
+        department TEXT NOT NULL DEFAULT '')""")
+    db.execute("""CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, person_name TEXT NOT NULL DEFAULT 'Unknown',
+        camera_name TEXT NOT NULL DEFAULT 'Camera 1', status TEXT NOT NULL DEFAULT 'Unknown',
+        event_time TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    ensure_column(db, "events", "person_id", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(db, "events", "camera_id", "INTEGER")
+    ensure_column(db, "events", "image_filename", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(db, "events", "video_filename", "TEXT NOT NULL DEFAULT ''")
+    # 'face' = recognised the ordinary way (a face was seen and matched). 'body_reid' =
+    # a REGISTERED person's name/status was carried over from clothing/body appearance
+    # alone, with no face visible at all this time (see match_authorized_appearance()
+    # below). Shown in Event Logs so the two are never confused with each other.
+    ensure_column(db, "events", "match_source", "TEXT NOT NULL DEFAULT 'face'")
+    ensure_column(db, "users", "photo_filename", "TEXT NOT NULL DEFAULT ''")
+    db.execute("""CREATE TABLE IF NOT EXISTS people (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, person_id TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL, department TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
+        photo_filename TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'Authorized',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS cameras (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+        rtsp_url TEXT NOT NULL, resolution TEXT NOT NULL DEFAULT '1920x1080',
+        fps INTEGER NOT NULL DEFAULT 25, enabled INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'Disconnected', created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+
+    # Migrate existing cameras table without deleting existing camera records.
+    ensure_column(db, "cameras", "name", "TEXT NOT NULL DEFAULT 'Camera 1'")
+    ensure_column(db, "cameras", "rtsp_url", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(db, "cameras", "resolution", "TEXT NOT NULL DEFAULT '1920x1080'")
+    ensure_column(db, "cameras", "fps", "INTEGER NOT NULL DEFAULT 25")
+    ensure_column(db, "cameras", "enabled", "INTEGER NOT NULL DEFAULT 1")
+    ensure_column(db, "cameras", "status", "TEXT NOT NULL DEFAULT 'Disconnected'")
+    ensure_column(db, "cameras", "created_at", "TEXT DEFAULT CURRENT_TIMESTAMP")
+
+    db.execute("""CREATE TABLE IF NOT EXISTS app_settings (
+        setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL)""")
+    # Each camera stores its own ROI polygon; existing camera/settings data is preserved.
+    db.execute("""CREATE TABLE IF NOT EXISTS camera_rois (
+        camera_id INTEGER PRIMARY KEY,
+        points_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(camera_id) REFERENCES cameras(id) ON DELETE CASCADE
+    )""")
+    # Per-camera setting overrides. A camera uses the global app_settings value
+    # for any key it has no row here, so existing behaviour is unchanged until a
+    # camera is explicitly given its own value.
+    db.execute("""CREATE TABLE IF NOT EXISTS camera_settings (
+        camera_id INTEGER NOT NULL,
+        setting_key TEXT NOT NULL,
+        setting_value TEXT NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(camera_id, setting_key),
+        FOREIGN KEY(camera_id) REFERENCES cameras(id) ON DELETE CASCADE
+    )""")
+    for col, definition in [
+        ("role","TEXT NOT NULL DEFAULT 'user'"),("full_name","TEXT NOT NULL DEFAULT ''"),
+        ("email","TEXT NOT NULL DEFAULT ''"),("department","TEXT NOT NULL DEFAULT ''")
+    ]:
+        ensure_column(db, "users", col, definition)
+    for col, definition in [
+        ("person_name","TEXT NOT NULL DEFAULT 'Unknown'"),("camera_name","TEXT NOT NULL DEFAULT 'Camera 1'"),
+        ("status","TEXT NOT NULL DEFAULT 'Unknown'"),("event_time","TEXT DEFAULT CURRENT_TIMESTAMP"),
+        ("person_id","TEXT NOT NULL DEFAULT ''"),("camera_id","INTEGER"),("image_filename","TEXT NOT NULL DEFAULT ''")
+    ]:
+        ensure_column(db, "events", col, definition)
+    for col, definition in [
+        ("department","TEXT NOT NULL DEFAULT ''"),("notes","TEXT NOT NULL DEFAULT ''"),
+        ("photo_filename","TEXT NOT NULL DEFAULT ''"),("status","TEXT NOT NULL DEFAULT 'Authorized'")
+    ]:
+        ensure_column(db, "people", col, definition)
+    defaults = {
+        "face_detection":"1", "face_recognition":"1", "alarm_enabled":"0", "anti_spoofing":"0",
+        "confidence":"0.40", "detection_area":"ROI Only", "min_person_size":"50",
+        "roi_points":"[]", "theme_admin":"light", "theme_user":"light", "event_logging":"1", "video_logging":"0",
+        "line_counting":"0", "access_history":"0",
+        "access_user_view":"1", "access_pair_hours":"24", "unknown_memory_days":"30",
+        "cross_cam_reid":"1", "cross_cam_reid_weight":"0.25", "body_tracking":"0",
+        "body_match_threshold":"0.55", "reid_diagnostics":"0",
+        "authorized_body_reid":"1", "authorized_body_reid_threshold":"0.65",
+        "authorized_profile_refresh_days":"1", "tracking_area":"Full Area",
+        # Hybrid Re-ID Branch B (body-shape). Off by default: a new, experimental
+        # signal that only ever rides alongside the existing face/appearance
+        # pipeline (see body_shape_extractor.py) - never promotes an identity on
+        # its own even once enabled (see feature_quality.py / the fusion step).
+        "body_shape_reid":"0",
+        # Hybrid Re-ID Branch C (pose). Same story as body_shape_reid - off by
+        # default, additive, never promotes on its own (see pose_estimator.py).
+        "pose_reid":"0",
+        # Hybrid Re-ID fusion weights (w_a, w_b, w_p) - the spec's own initial,
+        # experimental values. Only meaningful once feature_fusion.py is wired
+        # into live matching (not yet - see the integration plan); harmless to
+        # have in place now. CANDIDATE is the new third identity state; the
+        # threshold is deliberately below the Authorized body-reid default
+        # (0.65) since CANDIDATE is meant to be an easier, provisional bar.
+        "fusion_weight_appearance":"0.40", "fusion_weight_body_shape":"0.35", "fusion_weight_pose":"0.25",
+        "candidate_threshold":"0.45",
+        "appearance_analysis":"1",
+        "person_detection":"0", "person_fps":"3", "person_boxes":"1",
+        "event_confirm_seconds":"2",
+        "event_relog_seconds":"10",
+        "event_video_seconds":"10",
+        "event_video_fps":"12",
+        "uncertain_margin":"0.12",
+        "head_crop_faces":"1",
+        "ai_enabled":"0", "ai_provider":"gemini", "ai_model":"gemini-flash-lite-latest", "ai_base_url":"",
+        "ai_mask_names":"1", "ai_user_access":"1", "ai_daily_limit":"150",
+        "recognition_threshold":"0.42", "retention_events_days":"0", "retention_access_days":"0"
+    }
+    # IN/OUT counting lines: one IN line and one OUT line per camera (normalized 0..1 coordinates).
+    db.execute("""CREATE TABLE IF NOT EXISTS camera_lines (
+        camera_id INTEGER PRIMARY KEY,
+        line_in_json TEXT NOT NULL DEFAULT '',
+        line_out_json TEXT NOT NULL DEFAULT '',
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    # Every counted crossing is kept; dashboard counts are calculated since the last reset.
+    db.execute("""CREATE TABLE IF NOT EXISTS line_crossings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        camera_id INTEGER NOT NULL,
+        camera_name TEXT NOT NULL DEFAULT '',
+        direction TEXT NOT NULL,
+        person_id TEXT NOT NULL DEFAULT '',
+        person_name TEXT NOT NULL DEFAULT 'Unknown',
+        status TEXT NOT NULL DEFAULT 'Unknown',
+        event_time TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_line_crossings_cam_time ON line_crossings(camera_id, event_time)")
+    # Access History: one row per visit (IN time + OUT time) for each detected person.
+    db.execute("""CREATE TABLE IF NOT EXISTS access_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        person_key TEXT NOT NULL,
+        person_id TEXT NOT NULL DEFAULT '',
+        person_name TEXT NOT NULL DEFAULT 'Unknown',
+        person_type TEXT NOT NULL DEFAULT 'Unknown',
+        in_camera_id INTEGER, in_camera_name TEXT NOT NULL DEFAULT '',
+        in_time TEXT, in_snapshot TEXT NOT NULL DEFAULT '',
+        out_camera_id INTEGER, out_camera_name TEXT NOT NULL DEFAULT '',
+        out_time TEXT, out_snapshot TEXT NOT NULL DEFAULT '',
+        status_note TEXT NOT NULL DEFAULT '',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_access_history_key ON access_history(person_key, out_time)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_access_history_time ON access_history(in_time, out_time)")
+    # Unknown visitors get a temporary ID (U001, U002, ...) so their IN and OUT can be paired.
+    db.execute("""CREATE TABLE IF NOT EXISTS unknown_faces (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        code TEXT UNIQUE,
+        embedding BLOB NOT NULL,
+        first_seen TEXT DEFAULT CURRENT_TIMESTAMP,
+        last_seen TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    # Clothing-appearance vector for the same Unknown visitor, used as a second signal
+    # alongside the face vector above so the same person is still recognised across
+    # cameras when the face match alone is borderline (Cross-Camera Matching setting).
+    ensure_column(db, "unknown_faces", "appearance_embedding", "BLOB")
+    # Body-only ("faceless") identities: same idea as unknown_faces above (a stable
+    # short code for a person seen across cameras) but for someone never recognised
+    # by face at all - matched purely on OSNet body/clothing appearance. Persisted
+    # here (not just the in-memory BODY_TRACK_GALLERY) so a code survives an app
+    # restart and shows up in the Global Person Tracking view. See assign_body_code().
+    db.execute("""CREATE TABLE IF NOT EXISTS body_persons (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        code TEXT UNIQUE,
+        appearance_embedding BLOB NOT NULL,
+        first_seen TEXT DEFAULT CURRENT_TIMESTAMP,
+        last_seen TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    # Authorized Appearance Re-ID: one running clothing/body (OSNet) vector per
+    # REGISTERED person, built up automatically from their own genuine FACE
+    # confirmations (never from an appearance-only match itself, so a borderline
+    # body match can never reinforce or drift its own profile - see
+    # update_authorized_appearance()). Looked up by match_authorized_appearance()
+    # so a registered person keeps their real name/status/box-colour even when
+    # their face is briefly not visible at all. name/status are read live via the
+    # people table (JOIN on person_id), not duplicated here, so a rename or a
+    # status change takes effect immediately (after invalidate_authorized_appearance_gallery()).
+    # An unregistered visitor has no row here and so can never be matched this way -
+    # appearance alone can only ever resolve to an identity someone's FACE already
+    # confirmed, never invent a new one.
+    db.execute("""CREATE TABLE IF NOT EXISTS authorized_appearance (
+        person_id TEXT PRIMARY KEY,
+        appearance_embedding BLOB NOT NULL,
+        samples INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    # A second, opportunistically-learned clothing/body view (e.g. this person's BACK)
+    # alongside the primary (front) one above - see maybe_learn_alt_view(). Nullable:
+    # most people only ever have the primary view until they're seen turning around
+    # while already confirmed by face this visit.
+    ensure_column(db, "authorized_appearance", "appearance_embedding_alt", "BLOB")
+    # Dominant top/bottom clothing colour sampled at the SAME moment the profile
+    # vector was last saved/refreshed (see maybe_refresh_authorized_profile and
+    # appearance.sample_clothes_person) - an extra, human-checkable signal
+    # alongside the OSNet silhouette vector. A stranger whose clothing happens to
+    # have a similar texture/silhouette can still match the vector closely enough
+    # to pass threshold; a genuinely different top/bottom colour is a much harder
+    # thing to fake by accident, so tracking-time matching (see
+    # match_authorized_appearance_verified) rejects a vector match whose current
+    # colour clearly disagrees with what was saved. '' means "not sampled" (no
+    # appearance.py, night/IR frame, or that part wasn't visible) - never treated
+    # as a mismatch, only an actual named colour disagreement is.
+    ensure_column(db, "authorized_appearance", "upper_color", "TEXT DEFAULT ''")
+    ensure_column(db, "authorized_appearance", "lower_color", "TEXT DEFAULT ''")
+    # Hybrid Re-ID Branch B (body-shape): one running silhouette-ratio vector per
+    # REGISTERED person, same rule as authorized_appearance above - only ever
+    # written from a genuine FACE confirmation (see maybe_refresh_authorized_profile),
+    # never from a shape-only match, so a borderline shape match can never
+    # reinforce its own profile. A separate table (not a column on
+    # authorized_appearance) because this vector has a different shape/dimension
+    # and its own, independent lifecycle - see body_shape_extractor.py.
+    db.execute("""CREATE TABLE IF NOT EXISTS body_shape_features (
+        person_id TEXT PRIMARY KEY,
+        shape_vector BLOB NOT NULL,
+        quality REAL NOT NULL DEFAULT 0,
+        samples INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    # Hybrid Re-ID Branch C (pose). Same rule again: only ever written from a
+    # genuine face confirmation, own table (different vector shape/lifecycle),
+    # independent of both the OSNet and body-shape profiles above.
+    db.execute("""CREATE TABLE IF NOT EXISTS pose_features (
+        person_id TEXT PRIMARY KEY,
+        pose_vector BLOB NOT NULL,
+        quality REAL NOT NULL DEFAULT 0,
+        samples INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    # One row per sighting (throttled - not every frame) of ANY of the three kinds of
+    # identity the live view can show: a registered person, a face-based Unknown
+    # (U-code), or a faceless Body code (B-code). This is the light-weight version of
+    # the "track_observations" / "camera history" idea - enough to answer "which
+    # cameras has this person been seen on, and when" without a heavier per-frame log.
+    db.execute("""CREATE TABLE IF NOT EXISTS global_person_sightings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        global_id TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'unknown',
+        label TEXT NOT NULL DEFAULT '',
+        camera_id INTEGER,
+        camera_name TEXT NOT NULL DEFAULT '',
+        seen_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_global_sightings_id_time ON global_person_sightings(global_id, seen_at)")
+    # Hybrid Re-ID: the camera-to-camera hand-off timeline for a global ID -
+    # global_person_sightings already has the where/when; this is the A->B
+    # relationship between two consecutive sightings, written by
+    # global_id_manager.note_sighting() via record_global_sighting() below.
+    # "plausible"=0 flags a hand-off too fast to be a real walk between two
+    # cameras (more likely a mismatch) - kept, not dropped, for the debug view.
+    db.execute("""CREATE TABLE IF NOT EXISTS camera_transitions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        global_id TEXT NOT NULL,
+        from_camera_id INTEGER,
+        to_camera_id INTEGER,
+        transit_seconds REAL NOT NULL DEFAULT 0,
+        plausible INTEGER NOT NULL DEFAULT 1,
+        observed_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_camera_transitions_id_time ON camera_transitions(global_id, observed_at)")
+    # Hybrid Re-ID: the heavier, per-branch-score version of global_person_sightings -
+    # feeds the dashboard debug view (Appearance/Body-Shape/Pose/Fused score +
+    # decision). A separate, throttled table rather than widening the light one
+    # above, so existing code reading global_person_sightings is untouched.
+    # Not yet written by the live tracker loop (fusion isn't wired in there yet -
+    # see the integration plan's phased build order); the table exists so that
+    # wiring has somewhere to write to once it lands.
+    db.execute("""CREATE TABLE IF NOT EXISTS track_observations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        global_id TEXT NOT NULL,
+        camera_id INTEGER,
+        track_local_id INTEGER,
+        appearance_score REAL,
+        body_shape_score REAL,
+        pose_score REAL,
+        fused_score REAL,
+        decision TEXT NOT NULL DEFAULT '',
+        observed_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_track_observations_id_time ON track_observations(global_id, observed_at)")
+    # Hybrid Re-ID: the CANDIDATE identity state (see identity_state_manager.py) -
+    # a visitor the fused score suggests might be a specific registered person,
+    # pending an actual face confirmation. Same "not yet written by the live
+    # loop" note as track_observations above.
+    db.execute("""CREATE TABLE IF NOT EXISTS identity_candidates (
+        candidate_id TEXT PRIMARY KEY,
+        first_seen TEXT DEFAULT CURRENT_TIMESTAMP,
+        last_seen TEXT DEFAULT CURRENT_TIMESTAMP,
+        best_similarity REAL NOT NULL DEFAULT 0,
+        linked_person_id TEXT,
+        status TEXT NOT NULL DEFAULT 'Candidate')""")
+    # Audit trail of why a candidate was ever linked toward a person - which
+    # branch (appearance/body_shape/pose/face) contributed, and its score.
+    db.execute("""CREATE TABLE IF NOT EXISTS identity_associations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        candidate_id TEXT NOT NULL,
+        person_id TEXT NOT NULL,
+        evidence_type TEXT NOT NULL DEFAULT '',
+        score REAL NOT NULL DEFAULT 0,
+        observed_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_identity_assoc_candidate ON identity_associations(candidate_id)")
+    # Appearance of the person in each event (Phase 1: age, gender, clothes colour).
+    # The *_type / headwear / glasses / bag / mask columns are filled by Phase 2 (AI vision).
+    db.execute("""CREATE TABLE IF NOT EXISTS person_appearance (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_id INTEGER UNIQUE,
+        camera_id INTEGER,
+        camera_name TEXT NOT NULL DEFAULT '',
+        person_id TEXT NOT NULL DEFAULT '',
+        person_name TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        seen_at TEXT,
+        age INTEGER,
+        age_range TEXT NOT NULL DEFAULT '',
+        gender TEXT NOT NULL DEFAULT '',
+        upper_color TEXT NOT NULL DEFAULT '',
+        upper_hex TEXT NOT NULL DEFAULT '',
+        lower_color TEXT NOT NULL DEFAULT '',
+        lower_hex TEXT NOT NULL DEFAULT '',
+        upper_visible INTEGER NOT NULL DEFAULT 0,
+        lower_visible INTEGER NOT NULL DEFAULT 0,
+        age_samples INTEGER NOT NULL DEFAULT 0,
+        upper_type TEXT NOT NULL DEFAULT '',
+        lower_type TEXT NOT NULL DEFAULT '',
+        headwear TEXT NOT NULL DEFAULT '',
+        glasses TEXT NOT NULL DEFAULT '',
+        bag TEXT NOT NULL DEFAULT '',
+        mask TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT 'local',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_appearance_time ON person_appearance(seen_at)")
+    # AI Assistant: chat history per user, and daily usage (free API limits).
+    db.execute("""CREATE TABLE IF NOT EXISTS ai_chat_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        tools TEXT NOT NULL DEFAULT '',
+        created_at TEXT DEFAULT (datetime('now','localtime')))""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_ai_chat_user ON ai_chat_messages(user_id, id)")
+    ensure_column(db, "ai_chat_messages", "media", "TEXT NOT NULL DEFAULT ''")
+    db.execute("""CREATE TABLE IF NOT EXISTS ai_usage (
+        day TEXT PRIMARY KEY,
+        questions INTEGER NOT NULL DEFAULT 0,
+        requests INTEGER NOT NULL DEFAULT 0)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_appearance_person ON person_appearance(person_id)")
+    for key, value in defaults.items():
+        db.execute("INSERT OR IGNORE INTO app_settings(setting_key,setting_value) VALUES (?,?)", (key, value))
+    _migrate_security_and_time(db)
+    db.commit()
+
+
+# Tables whose created_at column SQLite fills with CURRENT_TIMESTAMP (UTC). Everything
+# else in the system uses Sri Lanka local time, so new rows are switched to local time
+# by a trigger and old rows are converted once.
+_LOCAL_TIME_COLUMNS = (("people", "created_at"), ("cameras", "created_at"), ("access_history", "created_at"),
+                       ("person_appearance", "created_at"))
+
+
+def _migrate_security_and_time(db):
+    # 1. Camera URLs (with passwords) are stored encrypted.
+    for row in db.execute("SELECT id, rtsp_url FROM cameras").fetchall():
+        value = row["rtsp_url"] or ""
+        if value and not value.startswith("enc1:"):
+            db.execute("UPDATE cameras SET rtsp_url=? WHERE id=?", (encrypt_secret(value), row["id"]))
+            print(f"[Security] Camera {row['id']}: RTSP URL encrypted in the database.")
+    # 2. Local time for created_at columns.
+    done = db.execute("SELECT setting_value FROM app_settings WHERE setting_key='local_time_migrated'").fetchone()
+    for table, column in _LOCAL_TIME_COLUMNS:
+        cols = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+        if column not in cols:
+            continue
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS trg_{table}_{column}_local AFTER INSERT ON {table}
+                       BEGIN UPDATE {table} SET {column}=datetime('now','localtime') WHERE rowid=NEW.rowid; END""")
+        if not done:
+            db.execute(f"UPDATE {table} SET {column}=datetime({column}, 'localtime') WHERE {column} IS NOT NULL")
+    if not done:
+        db.execute("INSERT OR REPLACE INTO app_settings(setting_key, setting_value) VALUES('local_time_migrated', '1')")
+    # 3. Old, unused and empty tables from earlier versions.
+    for table in ("access_events", "face_embeddings"):
+        exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+        if exists and db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0:
+            db.execute(f"DROP TABLE {table}")
+            print(f"[Database] Removed the old empty table '{table}'.")
+
+
+def get_settings():
+    rows = get_db().execute("SELECT setting_key,setting_value FROM app_settings").fetchall()
+    settings = {r["setting_key"]: r["setting_value"] for r in rows}
+    try:
+        settings["roi_points_json"] = json.loads(settings.get("roi_points", "[]"))
+    except (ValueError, TypeError):
+        settings["roi_points_json"] = []
+    return settings
+
+
+def save_settings(values):
+    db = get_db()
+    for key, value in values.items():
+        db.execute("""INSERT INTO app_settings(setting_key,setting_value) VALUES (?,?)
+        ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value""", (key, str(value)))
+    db.commit()
+
+
+def current_user():
+    uid = session.get("user_id")
+    if not uid:
+        return None
+    return get_db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+
+
+def login_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        user = current_user()
+        if not user:
+            session.clear()
+            return redirect(url_for("login"))
+        g.user = user
+        return view(*args, **kwargs)
+    return wrapped
+
+
+
+@app.route("/api/theme", methods=["GET", "POST"])
+@login_required
+def theme_preference_api():
+    """Read or save the shared theme preference for the authenticated role."""
+    role_key = "theme_admin" if g.user["role"] == "admin" else "theme_user"
+    db = get_db()
+    if request.method == "GET":
+        row = db.execute(
+            "SELECT setting_value FROM app_settings WHERE setting_key=?", (role_key,)
+        ).fetchone()
+        theme = row["setting_value"] if row else "light"
+        if theme not in ("light", "dark"):
+            theme = "light"
+        return jsonify(ok=True, theme=theme, role=g.user["role"])
+
+    payload = request.get_json(silent=True) or {}
+    theme = payload.get("theme")
+    if theme not in ("light", "dark"):
+        return jsonify(ok=False, message="Theme must be 'light' or 'dark'."), 400
+    db.execute(
+        "INSERT INTO app_settings(setting_key, setting_value) VALUES (?, ?) "
+        "ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value",
+        (role_key, theme),
+    )
+    db.commit()
+    return jsonify(ok=True, theme=theme, role=g.user["role"])
+
+
+def user_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        user = current_user()
+        if not user:
+            session.clear()
+            return redirect(url_for("login"))
+        if user["role"] == "admin":
+            return redirect(url_for("admin_dashboard"))
+        g.user = user
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def in_user_view():
+    """True while an admin is using the User View; admin pages stay closed until they switch back."""
+    return session.get("view_mode") == "user"
+
+
+def acting_role(user=None):
+    """Role the current page should behave as: 'user' for real users and for admins in User View."""
+    user = user if user is not None else getattr(g, "user", None)
+    if not user:
+        return "user"
+    return "user" if user["role"] != "admin" or in_user_view() else "admin"
+
+
+@app.context_processor
+def inject_view_role():
+    uid = session.get("user_id")
+    if not uid:
+        return {"view_role": "user"}
+    try:
+        row = get_db().execute("SELECT role FROM users WHERE id=?", (uid,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    return {"view_role": acting_role(row) if row else "user"}
+
+
+def admin_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        user = current_user()
+        if not user:
+            session.clear()
+            return redirect(url_for("admin_login"))
+        if user["role"] != "admin":
+            flash("Admin account ekak awashyai.", "error")
+            return redirect(url_for("dashboard"))
+        if in_user_view():
+            # Admin is in User View: keep them on the user side until they use "Switch to Admin View".
+            if request.path.startswith(("/api/", "/admin/")) and request.method != "GET" or request.is_json:
+                return jsonify(ok=False, message="Switch to Admin View first."), 403
+            return redirect(url_for("user_view"))
+        g.user = user
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def allowed_file(filename):
+    return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+@app.route("/")
+def home():
+    user = current_user()
+    if user:
+        if user["role"] == "admin":
+            return redirect(url_for("user_view" if in_user_view() else "admin_dashboard"))
+        return redirect(url_for("dashboard"))
+    return render_template("welcome.html")
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        wait = _login_wait_seconds(username)
+        if wait:
+            flash(f"Too many wrong passwords. Please wait {max(1, round(wait / 60))} minute(s) and try again.", "error")
+            return render_template("login.html"), 429
+        user = get_db().execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        if user and check_password_hash(user["password_hash"], request.form.get("password", "")):
+            _login_ok(username)
+            session.clear()
+            session["user_id"] = user["id"]
+            return redirect(url_for("admin_dashboard" if user["role"] == "admin" else "dashboard"))
+        _login_failed(username)
+        flash("Username or password invalid.", "error")
+    return render_template("login.html")
+
+
+@app.route("/admin-login", methods=["GET", "POST"])
+def admin_login():
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        wait = _login_wait_seconds(username)
+        if wait:
+            flash(f"Too many wrong passwords. Please wait {max(1, round(wait / 60))} minute(s) and try again.", "error")
+            return render_template("admin_login.html"), 429
+        user = get_db().execute("SELECT * FROM users WHERE username=? AND role='admin'", (username,)).fetchone()
+        if user and check_password_hash(user["password_hash"], request.form.get("password", "")):
+            _login_ok(username)
+            session.clear()
+            session["user_id"] = user["id"]
+            return redirect(url_for("admin_dashboard"))
+        _login_failed(username)
+        flash("Admin username or password invalid.", "error")
+    return render_template("admin_login.html")
+
+
+def render_user_dashboard():
+    db = get_db()
+    events = db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 200").fetchall()
+    total = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    authorized = db.execute("SELECT COUNT(*) FROM events WHERE lower(status) LIKE '%authorized%'").fetchone()[0]
+    blocked = db.execute("""SELECT COUNT(*) FROM events WHERE lower(status) LIKE '%unknown%' OR lower(status) LIKE '%denied%' OR lower(status) LIKE '%blocked%'""").fetchone()[0]
+    cameras = db.execute("SELECT * FROM cameras WHERE enabled=1 ORDER BY id").fetchall()
+    return render_template("user_dashboard.html", user=g.user, recent_events=events,
+        total_detections=total, authorized_count=authorized, unknown_count=blocked,
+        camera_count=sum(1 for c in cameras if c["status"] == "Connected"),
+        cameras=cameras, settings=get_settings())
+
+
+@app.route("/dashboard")
+@user_required
+def dashboard():
+    return render_user_dashboard()
+
+
+@app.route("/user-view")
+@login_required
+def user_view():
+    # Admin can preview the user dashboard without logging out. From here every page
+    # (events, videos, access history, profile, back button) stays on the user side.
+    if g.user["role"] == "admin":
+        session["view_mode"] = "user"
+    return render_user_dashboard()
+
+
+@app.route("/people")
+@login_required
+def people_page():
+    """Read-only People Management for the user side (no add, edit or delete).
+    Admins manage people in System Settings → People Management."""
+    if acting_role() == "admin":
+        return redirect(url_for("admin_settings") + "#people")
+    people = get_db().execute(
+        "SELECT person_id, name, department, status, photo_filename FROM people ORDER BY person_id").fetchall()
+    return render_template("people.html", user=g.user, people=people)
+
+
+@app.route("/switch-admin-view")
+@login_required
+def switch_admin_view():
+    """Leave the User View and return to the Admin Dashboard."""
+    session.pop("view_mode", None)
+    if g.user["role"] != "admin":
+        return redirect(url_for("dashboard"))
+    return redirect(url_for("admin_dashboard"))
+
+
+@app.route("/admin-dashboard")
+@admin_required
+def admin_dashboard():
+    db = get_db()
+    people = db.execute("SELECT * FROM people ORDER BY id DESC").fetchall()
+    cameras = db.execute("SELECT * FROM cameras ORDER BY id").fetchall()
+    events = [dict(row) for row in db.execute("""
+        SELECT e.*,
+               COALESCE((
+                   SELECT p.person_id FROM people p
+                   WHERE (TRIM(COALESCE(e.person_name, '')) <> ''
+                          AND lower(TRIM(e.person_name)) NOT IN ('unknown', '-', 'none')
+                          AND p.name = e.person_name)
+                   ORDER BY p.person_id
+                   LIMIT 1
+               ), '-') AS display_person_id,
+               COALESCE(NULLIF(TRIM(e.camera_name), ''), '—') AS display_camera_name,
+               COALESCE(NULLIF(e.image_filename, ''), '') AS image_filename,
+               COALESCE((
+                   SELECT p.photo_filename FROM people p
+                   WHERE (TRIM(COALESCE(e.person_name, '')) <> ''
+                          AND lower(TRIM(e.person_name)) NOT IN ('unknown', '-', 'none')
+                          AND p.name = e.person_name)
+                   ORDER BY p.person_id
+                   LIMIT 1
+               ), '') AS photo_filename
+        FROM events e
+        ORDER BY e.id DESC LIMIT 10
+    """).fetchall()]
+    total_people = db.execute("SELECT COUNT(*) FROM people").fetchone()[0]
+    authorized = db.execute("SELECT COUNT(*) FROM people WHERE lower(status)='authorized'").fetchone()[0]
+    blocked_people = db.execute("SELECT COUNT(*) FROM people WHERE lower(status) IN ('blocked','unknown','denied')").fetchone()[0]
+    active_cameras = sum(1 for c in cameras if c["enabled"] and c["status"] == "Connected")
+    return render_template("admin_dashboard.html", user=g.user, people=people, cameras=cameras,
+        user_count=total_people, authorized_count=authorized, blocked_count=blocked_people,
+        active_camera_count=active_cameras, recent_events=events, settings=get_settings())
+
+
+@app.route("/admin/cameras/add", methods=["GET", "POST"])
+@admin_required
+def add_camera():
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+        rtsp = request.form.get("rtsp_url", "").strip()
+        resolution = request.form.get("resolution", "1920x1080")
+        fps = request.form.get("fps", "25")
+        if not name or not rtsp:
+            flash("Camera Name saha RTSP URL required.", "error")
+            return redirect(url_for("add_camera"))
+        try:
+            fps = int(fps)
+            if fps not in (10, 15, 20, 25, 30): pass
+        except Exception:
+            fps = 30
+        if fps not in (10, 15, 20, 25, 30):
+            fps = 30
+        try:
+            cur = get_db().execute("INSERT INTO cameras(name,rtsp_url,resolution,fps,enabled,status) VALUES(?,?,?,?,1,'Disconnected')",
+                (name, encrypt_secret(rtsp), resolution, fps))
+            get_db().commit()
+            ensure_camera_worker(cur.lastrowid)
+        except sqlite3.IntegrityError:
+            flash("Me camera name eka already use karanawa.", "error")
+            return redirect(url_for("add_camera"))
+        flash("Camera added. Test Connection karala status verify karanna.", "success")
+        return redirect(url_for("admin_settings") + "#cameras")
+    return render_template("camera_form.html", user=g.user, camera=None)
+
+
+@app.route("/admin/cameras/<int:camera_id>/edit", methods=["GET", "POST"])
+@admin_required
+def edit_camera(camera_id):
+    camera = get_db().execute("SELECT * FROM cameras WHERE id=?", (camera_id,)).fetchone()
+    if not camera:
+        flash("Camera not found.", "error")
+        return redirect(url_for("admin_dashboard"))
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+        rtsp = request.form.get("rtsp_url", "").strip()
+        resolution = request.form.get("resolution", "1920x1080")
+        try:
+            fps = int(request.form.get("fps", "25"))
+        except ValueError:
+            fps = 25
+        if fps not in (10, 15, 20, 25, 30):
+            fps = 25
+        if not name or not rtsp:
+            flash("Camera Name saha RTSP URL required.", "error")
+            return redirect(url_for("edit_camera", camera_id=camera_id))
+        try:
+            get_db().execute("UPDATE cameras SET name=?,rtsp_url=?,resolution=?,fps=?,status='Disconnected' WHERE id=?",
+                (name, encrypt_secret(rtsp), resolution, fps, camera_id))
+            get_db().commit()
+            ensure_camera_worker(camera_id)  # restarts the worker with the new URL/name
+        except sqlite3.IntegrityError:
+            flash("Me camera name eka already use karanawa.", "error")
+            return redirect(url_for("edit_camera", camera_id=camera_id))
+        flash("Camera updated.", "success")
+        return redirect(url_for("admin_settings") + "#cameras")
+    camera = dict(camera)
+    camera["rtsp_url"] = decrypt_secret(camera["rtsp_url"])
+    return render_template("camera_form.html", user=g.user, camera=camera)
+
+
+@app.route("/admin/cameras/<int:camera_id>/delete", methods=["POST"])
+@admin_required
+def delete_camera(camera_id):
+    stop_camera_worker(camera_id)
+    get_db().execute("DELETE FROM cameras WHERE id=?", (camera_id,))
+    try:
+        get_db().execute("DELETE FROM camera_lines WHERE camera_id=?", (camera_id,))
+    except sqlite3.Error:
+        pass
+    get_db().commit()
+    flash("Camera deleted.", "success")
+    return redirect(url_for("admin_settings") + "#cameras")
+
+
+@app.route("/admin/cameras/<int:camera_id>/test", methods=["POST"])
+@admin_required
+def test_camera(camera_id):
+    """Verify RTSP by opening the stream and reading one frame."""
+    camera = get_db().execute(
+        "SELECT * FROM cameras WHERE id=?", (camera_id,)
+    ).fetchone()
+    if not camera:
+        return jsonify(ok=False, message="Camera not found."), 404
+    if cv2 is None:
+        return jsonify(
+            ok=False, status="Disconnected",
+            message="OpenCV missing. Run: python -m pip install opencv-python"
+        ), 500
+
+    cap = None
+    connected = False
+    try:
+        # Configure RTSP timeouts before opening, where supported by OpenCV.
+        cap = cv2.VideoCapture()
+        try:
+            cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000)
+            cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000)
+        except Exception:
+            pass
+        opened = cap.open(decrypt_secret(camera["rtsp_url"]), cv2.CAP_FFMPEG)
+        if opened and cap.isOpened():
+            ok, frame = cap.read()
+            connected = bool(ok and frame is not None and frame.size > 0)
+    except Exception:
+        connected = False
+    finally:
+        if cap is not None:
+            cap.release()
+
+    status = "Connected" if connected else "Disconnected"
+    get_db().execute("UPDATE cameras SET status=? WHERE id=?", (status, camera_id))
+    get_db().commit()
+    if connected:
+        return jsonify(ok=True, status=status,
+                       message="RTSP connection successful; video frame received.")
+    return jsonify(
+        ok=False, status=status,
+        message="RTSP test failed. Check camera IP, port, credentials, stream path, and network."
+    ), 200
+
+
+@app.route("/api/cameras/<int:camera_id>")
+@login_required
+def camera_status_api(camera_id):
+    camera = get_db().execute("SELECT id,name,resolution,fps,status,enabled FROM cameras WHERE id=?", (camera_id,)).fetchone()
+    if not camera:
+        return jsonify(ok=False, message="Camera not found."), 404
+    return jsonify(ok=True, camera=dict(camera))
+
+
+@app.route("/api/liveness-status")
+def liveness_status():
+    """Diagnostic endpoint: reports whether the anti-spoof model is installed."""
+    try:
+        info = get_liveness_info() if get_liveness_info else {"model_available": False, "model_loaded": False}
+    except Exception as exc:
+        info = {"model_available": False, "model_loaded": False, "error": str(exc)}
+    return jsonify(info)
+
+
+@app.route("/api/runtime-status")
+@admin_required
+def runtime_status():
+    """Admin diagnostics: which provider (CPU/CUDA) each model really uses and inference time."""
+    try:
+        info = get_face_runtime_info() if get_face_runtime_info else {"error": "face_detection module unavailable"}
+    except Exception as exc:
+        info = {"error": str(exc)}
+    info.update({
+        "detection_fps_limit": DETECTION_FPS,
+        "video_hw_decode_enabled": VIDEO_HW_DECODE,
+        "opencv_version": getattr(cv2, "__version__", None) if cv2 is not None else None,
+        "camera_workers": camera_worker_status(),
+        "person_detection": get_person_info() if get_person_info else {"error": "person_detection.py not available"},
+        "opencv_threads": OPENCV_THREADS,
+        "event_video_encoder": EVENT_VIDEO_ENCODER or "not used yet",
+    })
+    return jsonify(info)
+
+
+# Active event clips are written from the moment a Blocked/Unknown face is detected.
+# Each camera can have one active clip at a time to avoid duplicate overlapping files.
+ACTIVE_EVENT_VIDEOS = {}
+EVENT_VIDEO_LOCK = __import__("threading").RLock()
+# Suppress duplicate log writes when a browser reconnects or more than one page
+# briefly observes the same face. Identity/status changes remain separate events.
+EVENT_DEDUPE_LOCK = __import__("threading").RLock()
+RECENT_RECOGNITION_EVENTS = {}
+RECOGNITION_EVENT_COOLDOWN_SECONDS = 4.0
+UNKNOWN_EVENT_COOLDOWN_SECONDS = 60.0
+# Clip length is a setting (Settings -> Event -> Event Video Length), global or
+# per camera. EVENT_VIDEO_SECONDS is only the fallback when the setting is missing.
+EVENT_VIDEO_CHOICES = ("5", "10", "20", "30")
+EVENT_VIDEO_SECONDS = 10.0
+# Recording FPS is also a setting (Settings -> Event -> Event Video FPS), global or
+# per camera. EVENT_VIDEO_FPS is only the fallback when the setting is missing.
+EVENT_VIDEO_FPS_CHOICES = ("8", "10", "12", "15")
+EVENT_VIDEO_FPS = 12.0
+
+
+def event_video_seconds(value, default=EVENT_VIDEO_SECONDS):
+    """Clip length in seconds from a stored setting value, with a safe fallback."""
+    text = str(value if value is not None else "")
+    return float(text) if text in EVENT_VIDEO_CHOICES else float(default)
+
+
+def event_video_fps(value, default=EVENT_VIDEO_FPS):
+    """Clip recording FPS from a stored setting value, with a safe fallback."""
+    text = str(value if value is not None else "")
+    return float(text) if text in EVENT_VIDEO_FPS_CHOICES else float(default)
+
+# Downscale event recordings to reduce CPU load and disk usage on multi-camera systems.
+EVENT_VIDEO_MAX_WIDTH = 960
+
+# ---------------- Performance settings ----------------
+def _env_float(name, default, low, high):
+    try:
+        return max(low, min(high, float(os.environ.get(name, default))))
+    except (TypeError, ValueError):
+        return default
+
+
+# Face detection runs at most this many times per second per camera stream.
+# Tracking smooths the boxes between detections. Set DETECTION_FPS=12 to run more often.
+DETECTION_FPS = _env_float("DETECTION_FPS", 10.0, 2.0, 30.0)
+# GPU (hardware, D3D11) video decoding for RTSP. OFF by default: on this machine the
+# single 2 GB GTX 960 already drives the display and runs every AI model through CUDA;
+# adding D3D11 decoding on top pushed it into a Windows driver reset ("device removed",
+# 887A0005), which killed both the decoder and the CUDA models (CUDA failure 999).
+# Set VIDEO_HW_DECODE=1 to try hardware decoding again.
+VIDEO_HW_DECODE = os.environ.get("VIDEO_HW_DECODE", "0") == "1"
+
+
+def _hw_decode_params():
+    """OpenCV open() parameters requesting any available hardware video decoder."""
+    if cv2 is None:
+        return None
+    accel_prop = getattr(cv2, "CAP_PROP_HW_ACCELERATION", None)
+    accel_any = getattr(cv2, "VIDEO_ACCELERATION_ANY", None)
+    if accel_prop is None or accel_any is None:
+        return None  # OpenCV build too old for hardware decode parameters
+    return [accel_prop, accel_any,
+            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
+            cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000]
+
+
+# ---------------- IN/OUT line counting ----------------
+# A tracked face that crosses the IN line and then the OUT line is counted as IN.
+# A tracked face that crosses the OUT line and then the IN line is counted as OUT.
+LINE_PENDING_TIMEOUT_SECONDS = 20.0   # max time allowed between crossing the first and second line
+LINE_ORPHAN_SECONDS = 3.0             # a lost track's pending crossing can be inherited for this long
+LINE_COUNT_LOCK = __import__("threading").RLock()
+
+# How long a just-dropped track's AUTHORIZED identity can still be handed straight
+# to a brand-new body_reid track that pops up in roughly the same spot (see
+# identity_orphans below). This closes the "sometimes authorized, sometimes
+# Unknown" flicker reported for Re-ID tracking: once a track with a confirmed
+# identity is lost for a couple of cycles (a momentary YOLO miss, brief
+# occlusion, stepping just outside the Tracking Area boundary for a beat) and a
+# brand-new body_reid track has to be created from scratch, that new track used
+# to be judged purely on whether ONE single fresh appearance sample happened to
+# clear the full authorized-match threshold - and a single OSNet sample is noisy
+# enough (pose, lighting, motion blur) that this coin-flip is exactly what the
+# user saw as intermittent Unknown. Nobody else can realistically have swapped
+# into the same spot within this short a window, so a close-enough position
+# match here is treated as the same person, same reasoning as the position-only
+# continuity bridge used for tracks that are still alive.
+IDENTITY_ORPHAN_SECONDS = 4.0
+
+# Multi-frame consistency window for a newly-created, UNMATCHED faceless/body_reid
+# track (Unknown or anonymous B-code): how long it keeps getting a fresh chance at
+# match_authorized_appearance_verified() against the registered-person gallery, on
+# every later cycle it's still tracked by position, instead of being judged ONCE
+# (at creation, from a single possibly-noisy OSNet sample) and then frozen as
+# Unknown forever after. Without this, a track that happens to miss the threshold
+# on its first sample never gets re-checked: subsequent cycles bridge it to itself
+# by appearance/position (see the fpairs loop below), which never re-queries the
+# authorized gallery for a track that has no recognized_id yet - so one bad first
+# frame could mean "Unknown" for the entire rest of that visit even though later
+# frames would have matched fine (0.6-0.9+ similarity is common a couple of frames
+# later, once the body is fully in view / less motion-blurred). This never lowers
+# the match threshold itself - only gives a few more, independent chances to clear
+# the SAME threshold, so it cannot turn a genuine stranger into a false Authorized
+# any more easily than a single lucky frame already could.
+BODY_REID_RETRY_SECONDS = 3.0
+
+
+# How long a track that already carries a confirmed identity (Authorized/Blocked)
+# may keep being extended by POSITION ALONE - nearest faceless body box, zero
+# appearance check - while its face is out of view and nothing else supports the
+# match this cycle. Without a cap this never expires: if the real person walks
+# out of frame through this exact spot and a completely different, unrelated
+# person later happens to pass through the same spot, that stranger would
+# silently inherit the first person's Authorized identity forever, because
+# "nearest box to the last known position" is the ONLY criterion this fallback
+# uses. Capping it to a short window (same order of magnitude as
+# IDENTITY_ORPHAN_SECONDS) keeps the intended behaviour - brief face-away
+# continuity, like turning around or walking normally - while forcing the track
+# to go back through a REAL appearance/face check (or get evicted) once it's
+# been riding on position alone for this long with zero fresh appearance
+# evidence. See tr["last_verified_hit"], which this window is measured against
+# (only genuine face matches and OSNet appearance-threshold matches touch it -
+# position-only bridging itself never does).
+POSITION_ONLY_BRIDGE_SECONDS = 4.0
+
+# A sanity floor for the position-only bridge above: when a fresh appearance
+# sample IS available for the candidate body this cycle, the candidate must
+# clear at least this much self-similarity to the track's own stored
+# appearance before position-only bridging may hand it the track's identity.
+# This is deliberately far below the real matching thresholds (min_sim /
+# authorized_body_reid_threshold) - it isn't trying to CONFIRM the match, only
+# to catch an obviously different person (different coloured clothing, build)
+# standing nearby. Needed because "nearest body box within 1.8x size" is not a
+# safe assumption on its own when TWO people are close together and the
+# authorized one steps out of frame right as the other person happens to be
+# standing near their last known spot - without this check, the stranger's own
+# body (even though its own appearance clearly doesn't match) would silently
+# inherit the authorized identity on pure proximity.
+POSITION_BRIDGE_SANITY_SIM = 0.30
+
+# Search radius for the position-only bridge above, as a multiple of the
+# track's own box size. Deliberately much tighter than the 1.8x radius the
+# appearance-VERIFIED continuity loop uses - that loop's generous radius is
+# safe because it still requires the candidate to clear a real similarity
+# threshold afterward, but position-only bridging has nothing else to go on
+# once POSITION_BRIDGE_SANITY_SIM can't run (no appearance sample this
+# cycle) and the box-ownership guard can't run either (the neighbour's own
+# track already got pruned). At 1.8x, a neighbour standing at ordinary social
+# distance easily falls inside the search radius and gets grabbed; this
+# tighter radius only allows the kind of small frame-to-frame jitter the SAME
+# body naturally has, not a different person standing nearby.
+POSITION_ONLY_BRIDGE_RADIUS_MULT = 1.15
+
+# How often (seconds) the explicit duplicate-identity merge sweep runs, inside
+# update_tracks(), per camera. This is a deliberate, independent safety net on
+# top of the per-cycle guards above (position-only nearest-owner check, the
+# "already an identified track's box" guard at new-track creation, etc): once
+# a second, every CURRENT track is grouped by its confirmed identity
+# (recognized_id, when it's Authorized/Blocked) and if more than one track
+# ever ends up claiming the SAME person at once - a brief race between two of
+# the guards above, a track surviving across a code upgrade, anything not yet
+# anticipated - they are folded back into a single box immediately, instead
+# of only ever being prevented from happening in the first place.
+DUPLICATE_MERGE_INTERVAL_SECONDS = 1.0
+
+
+def _valid_count_line(obj):
+    """Return a normalized {x1,y1,x2,y2} line or None."""
+    try:
+        line = {k: float(obj[k]) for k in ("x1", "y1", "x2", "y2")}
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(0.0 <= v <= 1.0 for v in line.values()):
+        return None
+    if ((line["x2"] - line["x1"]) ** 2 + (line["y2"] - line["y1"]) ** 2) ** 0.5 < 0.02:
+        return None  # too short to be useful
+    return {k: round(v, 5) for k, v in line.items()}
+
+
+def _parse_count_lines(row):
+    """Convert a camera_lines row into {'IN': line, 'OUT': line} or None."""
+    if not row:
+        return None
+    try:
+        line_in = _valid_count_line(json.loads(row[0] or "null"))
+        line_out = _valid_count_line(json.loads(row[1] or "null"))
+    except (ValueError, TypeError):
+        return None
+    if not line_in or not line_out:
+        return None
+    return {"IN": line_in, "OUT": line_out}
+
+
+def _segment_cross_t(p, q, a, b):
+    """Return t (0<t<=1) where movement p->q crosses segment a-b, else None."""
+    rx, ry = q[0] - p[0], q[1] - p[1]
+    sx, sy = b[0] - a[0], b[1] - a[1]
+    denom = rx * sy - ry * sx
+    if abs(denom) < 1e-9:
+        return None
+    apx, apy = a[0] - p[0], a[1] - p[1]
+    t = (apx * sy - apy * sx) / denom
+    u = (apx * ry - apy * rx) / denom
+    if 0.0 < t <= 1.0 and 0.0 <= u <= 1.0:
+        return t
+    return None
+
+
+def record_line_crossing(camera_id, camera_name, direction, track):
+    """Store one IN/OUT count.
+
+    Each camera has exactly one background worker and one tracker, so every
+    tracked person is counted once; no cross-stream de-duplication is needed.
+    """
+    direction = "IN" if direction == "IN" else "OUT"
+    person_id = str(track.get("recognized_id") or "").strip()
+    person_name = str(track.get("recognized_name") or "Unknown").strip() or "Unknown"
+    status = str(track.get("recognized_status") or "Unknown").strip() or "Unknown"
+    db = None
+    try:
+        db = sqlite3.connect(DB_PATH, timeout=2)
+        db.execute(
+            """INSERT INTO line_crossings(camera_id,camera_name,direction,person_id,person_name,status,event_time)
+               VALUES(?,?,?,?,?,?,datetime('now','localtime'))""",
+            (int(camera_id), camera_name or "", direction, person_id, person_name, status)
+        )
+        db.commit()
+        print(f"[LineCount] Camera {camera_id}: {direction} ({person_name})")
+        return True
+    except sqlite3.Error as exc:
+        print(f"[LineCount] Could not save crossing: {exc}")
+        return False
+    finally:
+        if db is not None:
+            db.close()
+
+
+# ---------------- Access History (IN time / OUT time per person) ----------------
+ACCESS_PAIR_WINDOW_HOURS = 24          # an OUT is paired with an open IN from the last 24 hours
+UNKNOWN_MATCH_THRESHOLD = 0.42         # same cosine threshold as registered-face recognition
+UNKNOWN_GALLERY_DAYS = 30              # unknown visitor IDs are remembered for 30 days
+# Same-camera continuity when a tracked face disappears (turned away, hood, mask):
+# bridge the track onto a faceless YOLO person box using clothing/body similarity
+# (OSNet) plus position - position alone is too weak once the face is gone, and
+# appearance alone is too weak to ever assign a NEW identity, so this only ever
+# keeps an EXISTING track's box moving. It never creates a track, never changes a
+# name, and never writes to Access History - that still requires a face.
+#
+# FACELESS_BRIDGE_THRESHOLD is the FALLBACK only - the live value always comes from
+# the "Body/Clothing Match Sensitivity" setting (Settings -> Tracking), read fresh
+# from current_settings every cycle in _camera_worker_loop, so it can be tuned
+# without restarting. The same setting also controls BODY_TRACK_THRESHOLD below -
+# one dial for "how sure does an appearance match need to be," used everywhere
+# appearance (not a face) is the only evidence for who someone is.
+BODY_MATCH_THRESHOLD_CHOICES = ("0.45", "0.55", "0.65")
+FACELESS_BRIDGE_THRESHOLD = 0.55
+
+
+def body_match_threshold(value, default=FACELESS_BRIDGE_THRESHOLD):
+    """Parse the "Body/Clothing Match Sensitivity" setting into a cosine threshold."""
+    text = str(value if value is not None else "")
+    return float(text) if text in BODY_MATCH_THRESHOLD_CHOICES else float(default)
+
+
+# Authorized Appearance Re-ID (Settings -> Tracking -> "Recognize Authorized Persons
+# by Body/Clothing", ON by default): lets a REGISTERED person keep their real name,
+# status and box colour even when their face is not visible at all - turned away, far
+# from camera, or a different camera entirely - by matching clothing/body appearance
+# (OSNet) against a profile built automatically from that SAME person's own earlier
+# FACE confirmations. Deliberately separate from, and stricter than,
+# BODY_MATCH_THRESHOLD_CHOICES above: that dial only ever keeps an EXISTING track's
+# box moving (bridging / assign_body_code), it never assigns a brand-new identity, so
+# a looser threshold there is low-risk. This one can hand a REGISTERED person's name to
+# a track that had no evidence at all a moment ago, so a false match is a bigger
+# mistake than losing an anonymous box - hence a stricter default (0.65 vs 0.55).
+AUTHORIZED_BODY_REID_THRESHOLD_CHOICES = ("0.55", "0.65", "0.75")
+AUTHORIZED_APPEARANCE_DEFAULT_THRESHOLD = 0.65
+# A face confirmation only ever teaches the appearance profile when it is comfortably
+# above the ordinary recognition threshold (not just barely over it) - this margin is
+# that safety buffer. It keeps a borderline face match from ever seeding (or drifting)
+# a profile that body-only matching would later have to trust unsupervised.
+AUTHORIZED_APPEARANCE_MIN_SIMILARITY_MARGIN = 0.08
+AUTHORIZED_APPEARANCE_PERSIST_SECONDS = 20.0  # throttle DB writes; the in-memory gallery updates every call
+# How often an EXISTING, already-face-tracked person's OSNet appearance signature is
+# refreshed, in seconds. Clothing does not change frame-to-frame, so re-running OSNet
+# on every detection cycle (DETECTION_FPS, e.g. 10/s) for a track that already has a
+# perfectly good recent signature is wasted CPU for no accuracy gain. This is PURELY
+# about how often the embedding is refreshed - it has no effect on the box's visual
+# smoothness, which is computed separately (get_smoothed_boxes, purely geometric) at
+# the full detection rate either way.
+APPEARANCE_UPDATE_INTERVAL = 1.0
+AUTHORIZED_APPEARANCE_LOCK = __import__("threading").Lock()
+_authorized_appearance_gallery = None   # {person_id: {"appearance": np.ndarray}}; loaded lazily
+_last_authorized_persist = {}           # {person_id: monotonic_time of last DB write}
+
+
+def authorized_body_reid_threshold(value, default=AUTHORIZED_APPEARANCE_DEFAULT_THRESHOLD):
+    """Parse the "Authorized Match Sensitivity" setting into a cosine threshold."""
+    text = str(value if value is not None else "")
+    return float(text) if text in AUTHORIZED_BODY_REID_THRESHOLD_CHOICES else float(default)
+
+
+# Refresh window for the long-term clothing/body profile (Settings -> Tracking ->
+# "Clothing Profile Refresh"). Replaces continuously blending every sighting (the
+# old update_authorized_appearance() behaviour - still defined below and still used
+# by the manual-enrollment unit tests, but no longer fed from a live camera) with a
+# single, STABLE vector per outfit: once a clean sample (face confirmed, full
+# upper+lower body actually visible - see _full_body_visible) is saved, it is left
+# untouched until either this many days pass, or a later clean sample genuinely
+# looks like a different outfit - whichever happens first. "Nothing changed" never
+# rewrites the DB, so the "samples" count shown in the admin UI again means what it
+# says (how many times the profile actually changed), not "how many sightings have
+# been blended into one drifting average".
+AUTHORIZED_PROFILE_REFRESH_CHOICES = ("1", "2", "3", "7")
+# A clean sample scoring BELOW this against the CURRENT stored profile is treated as
+# a genuinely different outfit, not just normal matching noise - deliberately looser
+# than AUTHORIZED_BODY_REID_THRESHOLD_CHOICES' strictest option so ordinary day-to-
+# day variation (slightly different lighting/pose) never looks like a clothing change.
+AUTHORIZED_PROFILE_SAME_OUTFIT_THRESHOLD = 0.55
+# How many face-heights tall the YOLO person box must be for BOTH the upper body and
+# the legs/lower body to be confidently in view (not just a head-and-shoulders crop).
+AUTHORIZED_PROFILE_FULL_BODY_RATIO = 4.5
+
+
+def authorized_profile_refresh_days(value, default="1"):
+    """Parse the "Clothing Profile Refresh" setting into a whole number of days."""
+    text = str(value if value is not None else "")
+    return int(text) if text in AUTHORIZED_PROFILE_REFRESH_CHOICES else int(default)
+
+
+def _full_body_visible(face, person_box):
+    """True only when the YOLO person box below this face is tall enough to show
+    BOTH the upper body/torso AND the legs/lower body - not just a head-and-
+    shoulders crop. Gates automatic profile saves/refreshes (see
+    maybe_refresh_authorized_profile) to clean, full-view samples only - the same
+    "full body/torso visible works best" guidance the manual-enrollment photo
+    upload already gives, just applied automatically."""
+    if not person_box:
+        return False
+    try:
+        face_h = max(1.0, float(face.get("y2", 0)) - float(face.get("y1", 0)))
+        box_h = float(person_box["y2"]) - float(person_box["y1"])
+    except (TypeError, ValueError, KeyError):
+        return False
+    return box_h >= face_h * AUTHORIZED_PROFILE_FULL_BODY_RATIO
+
+
+def _roi_contains_point(polygon, cx, cy):
+    """True/False once an ROI shape is actually drawn on the Admin Dashboard Live
+    View (cv2.pointPolygonTest; the boundary itself counts as inside); None when no
+    shape is drawn at all, meaning "no restriction" to the caller - same convention
+    every other ROI-gated feature in this app already uses. Used to only ever teach
+    the automatic clothing/body profile (see maybe_refresh_authorized_profile) from
+    a sighting inside the ROI - e.g. a doorway checkpoint, where the face confirmation
+    itself is most reliable - instead of from a random, possibly distant or
+    poorly-lit sighting anywhere in the frame."""
+    if polygon is None:
+        return None
+    return cv2.pointPolygonTest(polygon, (int(cx), int(cy)), False) >= 0
+
+
+def maybe_refresh_authorized_profile(person_id, appearance, camera_id, db=None,
+                                      upper_color=None, lower_color=None):
+    """Keep ONE stable clothing/body vector per registered person, refreshed only
+    when it is actually due - instead of continuously blending every sighting into a
+    drifting running average (update_authorized_appearance's old behaviour, which
+    after enough days becomes a blurry average of every outfit the person has ever
+    worn - see the AUTHORIZED_SESSION_* fix history for the full diagnosis). Only
+    ever called with a CLEAN sample (face confirmed, full body in view - see
+    _full_body_visible, checked by the caller).
+
+      - No profile saved yet for this person -> save this one. The very first clean
+        sample becomes the whole profile, no averaging needed.
+      - A profile already exists, it is still within its refresh window (Settings ->
+        Tracking -> "Clothing Profile Refresh"), AND this sample still looks like
+        the SAME outfit -> do nothing at all. No write, no blend, no drift -
+        unchanged clothes mean an unchanged profile.
+      - Otherwise (the refresh window has passed, or this clean sample looks like a
+        genuinely different outfit) -> REPLACE the stored vector with this one.
+        Never blend two different outfits together - a new vector always wins
+        outright, same principle as the manual enrollment feature.
+    """
+    import numpy as np
+    global _authorized_appearance_gallery
+    if cross_cam_reid is None or appearance is None or not person_id:
+        return
+    own_db = db if db is not None else sqlite3.connect(DB_PATH, timeout=2)
+    try:
+        refresh_days = authorized_profile_refresh_days(
+            effective_setting(own_db, camera_id, "authorized_profile_refresh_days", "1"))
+        refresh_seconds = refresh_days * 86400.0
+        row = own_db.execute(
+            "SELECT appearance_embedding, updated_at FROM authorized_appearance WHERE person_id=?",
+            (person_id,)).fetchone()
+        if row is not None and row[0]:
+            stored = _norm_vec(np.frombuffer(row[0], dtype=np.float32))
+            age_seconds = None
+            try:
+                updated_dt = datetime.strptime(str(row[1]), "%Y-%m-%d %H:%M:%S")
+                age_seconds = (datetime.utcnow() - updated_dt).total_seconds()
+            except (TypeError, ValueError):
+                age_seconds = None
+            same_outfit = (stored is not None
+                            and cross_cam_reid.cosine(stored, appearance) >= AUTHORIZED_PROFILE_SAME_OUTFIT_THRESHOLD)
+            still_fresh = age_seconds is not None and age_seconds < refresh_seconds
+            if same_outfit and still_fresh:
+                return False  # nothing changed - leave the saved profile exactly as it is
+        emb_bytes = np.asarray(appearance, dtype=np.float32).tobytes()
+        own_db.execute(
+            """INSERT INTO authorized_appearance(person_id, appearance_embedding, samples, updated_at,
+                                                  upper_color, lower_color)
+               VALUES(?,?,1,CURRENT_TIMESTAMP,?,?)
+               ON CONFLICT(person_id) DO UPDATE SET
+                 appearance_embedding=excluded.appearance_embedding,
+                 samples=1, updated_at=CURRENT_TIMESTAMP,
+                 upper_color=excluded.upper_color, lower_color=excluded.lower_color""",
+            (person_id, emb_bytes, str(upper_color or ""), str(lower_color or "")))
+        if db is None:
+            own_db.commit()
+        with AUTHORIZED_APPEARANCE_LOCK:
+            _authorized_appearance_gallery = None  # reload on next match - picks up the fresh vector
+        return True  # a real save/replace happened - caller may want to log this (see _log_profile_saved_event)
+    except sqlite3.Error as exc:
+        print(f"[AuthorizedReID] Could not refresh appearance profile for {person_id}: {exc}")
+        return False
+    finally:
+        if db is None:
+            own_db.close()
+
+
+BODY_SHAPE_PROFILE_LOCK = __import__("threading").Lock()
+_body_shape_gallery = None   # {person_id: {"vector": np.ndarray, "quality": float}}; loaded lazily
+_body_shape_diag_last = {}   # {person_id: monotonic} - throttles the "why isn't this saving" console hint
+BODY_SHAPE_DIAG_INTERVAL = 20.0  # seconds between repeat diagnostic prints for the SAME person
+
+
+def invalidate_body_shape_gallery():
+    """Call after any write to body_shape_features so the next match reload picks
+    it up - same convention as invalidate_authorized_appearance_gallery()."""
+    global _body_shape_gallery
+    with BODY_SHAPE_PROFILE_LOCK:
+        _body_shape_gallery = None
+
+
+def maybe_refresh_body_shape_profile(person_id, person_box, camera_id, db=None):
+    """Save/replace ONE person's body-shape (silhouette-ratio) vector - Branch B
+    of the Hybrid Re-ID design, mirroring maybe_refresh_authorized_profile()
+    exactly: only ever called from a FACE-confirmed, full-body-visible sample
+    (same caller, same gates - see _learn_profile_continuously), a higher-
+    quality new sample always replaces a lower-quality stored one, and this
+    never runs at all unless "body_shape_reid" is explicitly turned on.
+    Off by default and entirely independent of the OSNet appearance profile
+    above - a failure here never affects it.
+    """
+    if body_shape_extractor is None or not person_id or not person_box:
+        return False
+    own_db = db if db is not None else sqlite3.connect(DB_PATH, timeout=2)
+    try:
+        vector, quality = body_shape_extractor.extract_shape_vector(person_box)
+        if vector is None:
+            # The toggle is ON but nothing is being saved - tell the admin WHY,
+            # throttled per person so it doesn't spam the console every cycle.
+            now = time.monotonic()
+            if now - _body_shape_diag_last.get(person_id, 0.0) >= BODY_SHAPE_DIAG_INTERVAL:
+                _body_shape_diag_last[person_id] = now
+                if person_box.get("mask") is None:
+                    print(f"[BodyShape] {person_id}: no body SHAPE signal this cycle - the YOLO person box has "
+                          f"no segmentation mask. Turn ON Settings -> Detection -> 'Person Detection (YOLO11n-seg)' "
+                          f"first; without it there is nothing for Body-Shape Profile Learning to measure.")
+                else:
+                    box_h = float(person_box.get("y2", 0)) - float(person_box.get("y1", 0))
+                    print(f"[BodyShape] {person_id}: no body SHAPE signal this cycle - person box height "
+                          f"{box_h:.0f}px / needs >= {body_shape_extractor.MIN_BOX_HEIGHT_PX}px, or fewer than "
+                          f"{body_shape_extractor.MIN_LEVELS} of 4 body-width levels were measurable "
+                          f"(too far from camera, mostly cropped out of frame, or heavily occluded).")
+            return False
+        row = own_db.execute(
+            "SELECT quality FROM body_shape_features WHERE person_id=?", (person_id,)).fetchone()
+        if row is not None and float(row[0] or 0.0) >= quality:
+            return False  # the stored sample is already as good or better - leave it
+        own_db.execute(
+            """INSERT INTO body_shape_features(person_id, shape_vector, quality, samples, updated_at)
+               VALUES(?,?,?,1,CURRENT_TIMESTAMP)
+               ON CONFLICT(person_id) DO UPDATE SET
+                 shape_vector=excluded.shape_vector, quality=excluded.quality,
+                 samples=samples+1, updated_at=CURRENT_TIMESTAMP""",
+            (person_id, vector.tobytes(), quality))
+        if db is None:
+            own_db.commit()
+        invalidate_body_shape_gallery()
+        return True
+    except sqlite3.Error as exc:
+        print(f"[BodyShape] Could not refresh shape profile for {person_id}: {exc}")
+        return False
+    finally:
+        if db is None:
+            own_db.close()
+
+
+POSE_PROFILE_LOCK = __import__("threading").Lock()
+_pose_gallery = None   # {person_id: {"vector": np.ndarray, "quality": float}}; loaded lazily
+_pose_diag_last = {}   # {person_id: monotonic} - throttles the "why isn't this saving" console hint
+_pose_diag_model_warned = False  # the "no model file" reason never changes cycle to cycle - print it once
+POSE_DIAG_INTERVAL = 20.0  # seconds between repeat diagnostic prints for the SAME person
+
+
+def invalidate_pose_gallery():
+    """Call after any write to pose_features - same convention as
+    invalidate_authorized_appearance_gallery() / invalidate_body_shape_gallery()."""
+    global _pose_gallery
+    with POSE_PROFILE_LOCK:
+        _pose_gallery = None
+
+
+def maybe_refresh_pose_profile(person_id, frame, person_box, camera_id, db=None):
+    """Save/replace ONE person's pose-proportion vector - Branch C of the
+    Hybrid Re-ID design, mirroring maybe_refresh_body_shape_profile() exactly:
+    only ever called from a FACE-confirmed, full-body-visible sample, a
+    higher-quality new sample always replaces a lower-quality stored one, and
+    this never runs at all unless "pose_reid" is explicitly turned on.
+    Entirely independent of the appearance and body-shape profiles - a
+    failure here never affects either of them.
+    """
+    global _pose_diag_model_warned
+    if pose_estimator is None or pose_feature_extractor is None or not person_id or not person_box:
+        return False
+    own_db = db if db is not None else sqlite3.connect(DB_PATH, timeout=2)
+    try:
+        pose = pose_estimator.estimate_pose_from_box(frame, person_box)
+        if pose is None:
+            if not pose_estimator.pose_available():
+                if not _pose_diag_model_warned:
+                    _pose_diag_model_warned = True
+                    print(f"[PoseEstimator] Pose Profile Learning is ON but {pose_estimator.MODEL_PATH} was not "
+                          f"found - nothing will ever be saved until that model file is added (or turn the "
+                          f"setting back OFF). This message prints once.")
+            else:
+                now = time.monotonic()
+                if now - _pose_diag_last.get(person_id, 0.0) >= POSE_DIAG_INTERVAL:
+                    _pose_diag_last[person_id] = now
+                    print(f"[PoseEstimator] {person_id}: no pose signal this cycle - the model could not find a "
+                          f"confident person pose in this box (too far away, heavily occluded, or an unusual "
+                          f"angle). Not an error; will keep trying.")
+            return False
+        vector, quality = pose_feature_extractor.extract_pose_vector(pose["keypoints"], pose["box_h"])
+        if vector is None:
+            now = time.monotonic()
+            if now - _pose_diag_last.get(person_id, 0.0) >= POSE_DIAG_INTERVAL:
+                _pose_diag_last[person_id] = now
+                print(f"[PoseEstimator] {person_id}: pose detected but not enough core keypoints (both shoulders "
+                      f"+ both hips) were confidently visible this cycle - no pose vector to save.")
+            return False
+        row = own_db.execute(
+            "SELECT quality FROM pose_features WHERE person_id=?", (person_id,)).fetchone()
+        if row is not None and float(row[0] or 0.0) >= quality:
+            return False  # the stored sample is already as good or better - leave it
+        own_db.execute(
+            """INSERT INTO pose_features(person_id, pose_vector, quality, samples, updated_at)
+               VALUES(?,?,?,1,CURRENT_TIMESTAMP)
+               ON CONFLICT(person_id) DO UPDATE SET
+                 pose_vector=excluded.pose_vector, quality=excluded.quality,
+                 samples=samples+1, updated_at=CURRENT_TIMESTAMP""",
+            (person_id, vector.tobytes(), quality))
+        if db is None:
+            own_db.commit()
+        invalidate_pose_gallery()
+        return True
+    except sqlite3.Error as exc:
+        print(f"[PoseEstimator] Could not refresh pose profile for {person_id}: {exc}")
+        return False
+    finally:
+        if db is None:
+            own_db.close()
+
+
+def _log_profile_saved_event(camera_id, camera_name, person_id, person_name, db=None,
+                              label="Profile Saved", match_source="profile_saved"):
+    """Write a visible row into Event Logs the moment an automatic clothing/body
+    profile (see maybe_refresh_authorized_profile) actually saves or replaces a
+    vector - requested so the save itself can be watched/confirmed from the
+    Events page, instead of being an invisible background write. Status is set
+    to a distinct label (not Authorized/Blocked/Unknown) so it is never confused
+    with an ordinary recognition event, and carries no image - this is a
+    profile-learning marker, not a detection.
+
+    `label`/`match_source` let the SAME marker mechanism be reused for the
+    Hybrid Re-ID shape/pose branches ("Shape Profile Saved" / "Pose Profile
+    Saved") so "monawada welawa save unada" has a visible, timestamped answer
+    on the Events page for those too, not only for the original OSNet
+    appearance profile."""
+    try:
+        own_db = db if db is not None else sqlite3.connect(DB_PATH, timeout=1)
+        try:
+            own_db.execute(
+                """INSERT INTO events(person_name,camera_name,status,event_time,person_id,camera_id,
+                                       image_filename,video_filename,match_source)
+                   VALUES(?,?,?,datetime('now','localtime'),?,?,?,?,?)""",
+                (person_name, camera_name or "", label, person_id, camera_id, "", "", match_source))
+            if db is None:
+                own_db.commit()
+        finally:
+            if db is None:
+                own_db.close()
+    except sqlite3.Error as exc:
+        print(f"[AuthorizedReID] Could not log profile-saved event for {person_id}: {exc}")
+
+
+# Throttles how often _learn_profile_continuously (below) re-checks the same
+# person's profile - it is called every detection cycle (10/sec by default),
+# and while it never extracts its own OSNet embedding (see below), the SELECT
+# it runs via maybe_refresh_authorized_profile is still a DB round trip not
+# worth repeating faster than this.
+CONTINUOUS_PROFILE_CHECK_SECONDS = 1.0
+_last_continuous_profile_check = {}   # {person_id: monotonic time of last attempt}
+
+
+def _learn_profile_continuously(camera_id, det, person_box, polygon, appearance, frame=None, camera_name=None, db=None):
+    """Teach/refresh an authorized person's clothing/body profile the instant a
+    clean, full face+top+bottom sample appears - every detection cycle this
+    person is tracked, not only at the discrete moments record_recognition_event
+    happens to log a new event (first sighting, identity change, or the next
+    scheduled relog). Event logging can be many seconds apart (Settings ->
+    Tracking -> relog interval) or, on the confirm-delay path, pass no person
+    box at all to its own profile-learning check (finalize_pending's captured
+    frame is from an earlier moment with nothing to safely pair a person box
+    to) - either way the automatic profile could sit stale, or never get
+    taught at all, well past the moment a perfectly clean view was available.
+    This runs independently of event logging so that gap never matters: as
+    long as this person is being actively tracked by face, every cycle is
+    another chance to check "is a clean, in-ROI, full face+top+bottom sample
+    available RIGHT NOW" and save it the moment one is - continuously, not
+    once. See maybe_refresh_authorized_profile for why a "due" check (not
+    continuous blending) still only ever actually rewrites the DB when the
+    outfit genuinely changed or the refresh window passed.
+
+    `appearance` must be an embedding ALREADY extracted this cycle by the
+    caller (the normal, APPEARANCE_UPDATE_INTERVAL-throttled OSNet extraction
+    every track already does) - this never extracts its own, so turning this
+    check on costs no extra OSNet inference at all, only the cheap recognition-
+    threshold/visibility/ROI checks below and (once those pass) one DB read.
+    """
+    if cross_cam_reid is None or appearance is None or not det:
+        return
+    person_id = str(det.get("recognized_id") or "").strip()
+    person_name = str(det.get("recognized_name") or "").strip()
+    if not person_id or person_name.lower() in ("", "unknown", "none", "null"):
+        return
+    now_mono = time.monotonic()
+    last_check = _last_continuous_profile_check.get(person_id, 0.0)
+    if now_mono - last_check < CONTINUOUS_PROFILE_CHECK_SECONDS:
+        return
+    own_db = db if db is not None else sqlite3.connect(DB_PATH, timeout=1)
+    try:
+        if effective_setting(own_db, camera_id, "authorized_body_reid", "1") != "1":
+            return
+        # face + top + bottom all genuinely visible - not just a head-and-
+        # shoulders crop - same gate as the event-time check, run every cycle.
+        if not _full_body_visible(det, person_box):
+            return
+        if person_box.get("crowded"):
+            return  # body box overlaps someone else's: the crop holds a neighbour too
+        in_roi = _roi_contains_point(polygon, (det["x1"] + det["x2"]) / 2.0, (det["y1"] + det["y2"]) / 2.0)
+        if in_roi is False:
+            return
+        recognition_threshold = max(0.25, min(0.80, float(
+            effective_setting(own_db, camera_id, "recognition_threshold", "0.42"))))
+        similarity = float(det.get("recognized_similarity", 0.0))
+        if similarity < recognition_threshold + AUTHORIZED_APPEARANCE_MIN_SIMILARITY_MARGIN:
+            return
+        _last_continuous_profile_check[person_id] = now_mono
+        update_authorized_session_appearance(person_id, appearance)
+        upper_color, lower_color = None, None
+        if sample_clothes_person is not None and frame is not None:
+            try:
+                sample = sample_clothes_person(frame, person_box, face=det)
+                upper_color = (sample.get("upper") or {}).get("name")
+                lower_color = (sample.get("lower") or {}).get("name")
+            except Exception:
+                pass
+        saved = maybe_refresh_authorized_profile(person_id, appearance, camera_id, db=own_db,
+                                                  upper_color=upper_color, lower_color=lower_color)
+        if saved:
+            _log_profile_saved_event(camera_id, camera_name, person_id, det.get("recognized_name", person_name), db=own_db)
+        # Hybrid Re-ID Branch B - entirely optional, off by default (see the
+        # "body_shape_reid" setting), and never allowed to affect the existing
+        # appearance-profile save above even if it fails.
+        if body_shape_extractor is not None and effective_setting(own_db, camera_id, "body_shape_reid", "0") == "1":
+            try:
+                if maybe_refresh_body_shape_profile(person_id, person_box, camera_id, db=own_db):
+                    _log_profile_saved_event(camera_id, camera_name, person_id, det.get("recognized_name", person_name),
+                                              db=own_db, label="Shape Profile Saved", match_source="shape_profile_saved")
+            except Exception as shape_exc:
+                print(f"[BodyShape] Profile learning skipped for {person_id}: {shape_exc}")
+        # Hybrid Re-ID Branch C - same independence rule: optional, off by
+        # default, and a failure here never affects the appearance or
+        # body-shape saves above.
+        if pose_estimator is not None and effective_setting(own_db, camera_id, "pose_reid", "0") == "1":
+            try:
+                if maybe_refresh_pose_profile(person_id, frame, person_box, camera_id, db=own_db):
+                    _log_profile_saved_event(camera_id, camera_name, person_id, det.get("recognized_name", person_name),
+                                              db=own_db, label="Pose Profile Saved", match_source="pose_profile_saved")
+            except Exception as pose_exc:
+                print(f"[PoseEstimator] Profile learning skipped for {person_id}: {pose_exc}")
+        if db is None:
+            own_db.commit()
+    except Exception as exc:
+        print(f"[AuthorizedReID] Continuous profile check failed for {person_id}: {exc}")
+    finally:
+        if db is None:
+            own_db.close()
+
+
+# A clothing/body match is a SILHOUETTE/texture match, not an outfit-recognition
+# one - someone's FRONT (shirt front, buttons/logo/pattern) and BACK can look
+# visibly different to OSNet. The primary profile above is only ever learned from a
+# face-confirmed sample, which by definition shows the person's FRONT (you can't see
+# a face from behind) - so someone who walks in already back-turned, face never
+# visible at all, can fail to match even though they are perfectly recognisable once
+# their front has been seen. This second, "alt view" slot fixes that: it is learned
+# opportunistically (see maybe_learn_alt_view, called only from a position-only
+# continuity bridge in update_tracks - a track whose identity is ALREADY certain
+# from an earlier face confirmation THIS visit, just not facing the camera THIS
+# cycle) and checked alongside the primary view by match_authorized_appearance().
+AUTHORIZED_ALT_VIEW_MIN_SIMILARITY = 0.15   # below this vs the primary view: likely a bad/partial crop, not a real second view - skip
+AUTHORIZED_ALT_VIEW_MAX_SIMILARITY = 0.50   # at/above this vs the primary view: already matches fine as-is - nothing new to learn
+AUTHORIZED_ALT_VIEW_PERSIST_SECONDS = 30.0  # throttle DB writes; this runs on a per-frame continuity path, not just confirmed events
+_last_alt_persist = {}                      # {person_id: monotonic time of last DB write}
+
+
+def maybe_learn_alt_view(person_id, appearance, db=None):
+    """Opportunistically learn a SECOND clothing/body view (e.g. this person's BACK)
+    for a registered person who already has a primary (front) profile - see the
+    module comment above. Deliberately narrow: only a sample that looks neither like
+    "the same view" (nothing new to learn) nor "a completely different thing"
+    (probably a bad crop, not a real second view) is saved, and only once a primary
+    profile already exists to compare against.
+    """
+    import numpy as np
+    global _authorized_appearance_gallery
+    if cross_cam_reid is None or appearance is None or not person_id:
+        return
+    now = time.monotonic()
+    if now - _last_alt_persist.get(person_id, 0.0) < AUTHORIZED_ALT_VIEW_PERSIST_SECONDS:
+        return
+    own_db = db if db is not None else sqlite3.connect(DB_PATH, timeout=2)
+    try:
+        row = own_db.execute(
+            "SELECT appearance_embedding FROM authorized_appearance WHERE person_id=?",
+            (person_id,)).fetchone()
+        if row is None or not row[0]:
+            return  # no primary (front) profile yet to learn a second view alongside
+        primary = _norm_vec(np.frombuffer(row[0], dtype=np.float32))
+        sim = cross_cam_reid.cosine(primary, appearance)
+        if not (AUTHORIZED_ALT_VIEW_MIN_SIMILARITY <= sim < AUTHORIZED_ALT_VIEW_MAX_SIMILARITY):
+            return
+        emb_bytes = np.asarray(appearance, dtype=np.float32).tobytes()
+        own_db.execute("UPDATE authorized_appearance SET appearance_embedding_alt=? WHERE person_id=?",
+                       (emb_bytes, person_id))
+        if db is None:
+            own_db.commit()
+        _last_alt_persist[person_id] = now
+        with AUTHORIZED_APPEARANCE_LOCK:
+            _authorized_appearance_gallery = None  # reload on next match - picks up the alt view
+    except sqlite3.Error as exc:
+        print(f"[AuthorizedReID] Could not learn alt view for {person_id}: {exc}")
+    finally:
+        if db is None:
+            own_db.close()
+
+
+def _load_authorized_appearance_gallery(db):
+    """{person_id: {"appearance": vec, "appearance_alt": vec_or_None}} for every
+    registered person with a stored clothing/body profile. "appearance_alt" is a
+    second, opportunistically-learned view (e.g. this person's back - see
+    maybe_learn_alt_view), checked alongside the primary view by
+    match_authorized_appearance(). name/status are deliberately NOT cached here -
+    they are looked up live from `people` (via JOIN) each time this reloads, so a
+    rename or a status change (Authorized <-> Blocked) only needs
+    invalidate_authorized_appearance_gallery(), never a profile rebuild."""
+    import numpy as np
+    gallery = {}
+    rows = db.execute(
+        """SELECT aa.person_id, aa.appearance_embedding, aa.appearance_embedding_alt,
+                  aa.upper_color, aa.lower_color
+           FROM authorized_appearance aa JOIN people p ON p.person_id = aa.person_id""").fetchall()
+    for person_id, blob, alt_blob, upper_color, lower_color in rows:
+        vec = _norm_vec(np.frombuffer(blob, dtype=np.float32)) if blob else None
+        alt_vec = _norm_vec(np.frombuffer(alt_blob, dtype=np.float32)) if alt_blob else None
+        if person_id and vec is not None:
+            gallery[person_id] = {"appearance": vec, "appearance_alt": alt_vec,
+                                   "upper_color": str(upper_color or ""), "lower_color": str(lower_color or "")}
+    return gallery
+
+
+def invalidate_authorized_appearance_gallery():
+    """Call after a person is added/edited/deleted (same pattern as invalidate_gallery()
+    for the face gallery) so a renamed person, a status flip, or a deletion is reflected
+    the next time an authorized-appearance match is attempted, instead of waiting for
+    an app restart."""
+    global _authorized_appearance_gallery
+    with AUTHORIZED_APPEARANCE_LOCK:
+        _authorized_appearance_gallery = None
+
+
+def update_authorized_appearance(person_id, appearance, db=None):
+    """Blend one confirmed-by-face sighting's OSNet vector into person_id's stored
+    appearance profile (running average, same blend_embeddings() used everywhere else
+    in this file for appearance vectors). The in-memory gallery updates on every call
+    so a match can use it immediately; the database write is throttled
+    (AUTHORIZED_APPEARANCE_PERSIST_SECONDS) since this runs on every confirmed face
+    event, not every frame.
+
+    Pass an already-open `db` connection when the caller has one (as
+    record_recognition_event does) - sharing it avoids a second connection racing the
+    caller's own open, uncommitted transaction on the same SQLite file ("database is
+    locked"). The caller commits in that case, same convention as record_global_sighting().
+    With no `db`, a short-lived connection of its own is opened and committed here instead.
+    """
+    global _authorized_appearance_gallery
+    if cross_cam_reid is None or appearance is None or not person_id:
+        return
+    import numpy as np
+    with AUTHORIZED_APPEARANCE_LOCK:
+        if _authorized_appearance_gallery is None:
+            try:
+                load_db = db if db is not None else sqlite3.connect(DB_PATH, timeout=2)
+                try:
+                    _authorized_appearance_gallery = _load_authorized_appearance_gallery(load_db)
+                finally:
+                    if db is None:
+                        load_db.close()
+            except sqlite3.Error:
+                _authorized_appearance_gallery = {}
+        entry = _authorized_appearance_gallery.get(person_id)
+        blended = cross_cam_reid.blend_embeddings(entry["appearance"] if entry else None, appearance)
+        _authorized_appearance_gallery[person_id] = {"appearance": blended}
+        now = time.monotonic()
+        should_persist = now - _last_authorized_persist.get(person_id, 0.0) >= AUTHORIZED_APPEARANCE_PERSIST_SECONDS
+        if should_persist:
+            _last_authorized_persist[person_id] = now
+    if not should_persist:
+        return
+    emb_bytes = np.asarray(blended, dtype=np.float32).tobytes()
+    sql = """INSERT INTO authorized_appearance(person_id, appearance_embedding, samples, updated_at)
+             VALUES(?,?,1,CURRENT_TIMESTAMP)
+             ON CONFLICT(person_id) DO UPDATE SET
+               appearance_embedding=excluded.appearance_embedding,
+               samples=samples+1, updated_at=CURRENT_TIMESTAMP"""
+    try:
+        if db is not None:
+            db.execute(sql, (person_id, emb_bytes))
+        else:
+            with sqlite3.connect(DB_PATH, timeout=2) as own_db:
+                own_db.execute(sql, (person_id, emb_bytes))
+                own_db.commit()
+    except sqlite3.Error as exc:
+        print(f"[AuthorizedReID] Could not persist appearance profile for {person_id}: {exc}")
+
+
+def match_authorized_appearance(appearance, threshold):
+    """Best registered-person match for a faceless person's OSNet vector, or None.
+
+    Only ever returns an identity that a real face confirmation already put into the
+    authorized_appearance gallery (see update_authorized_appearance) - so an
+    unregistered, never-face-confirmed visitor can NEVER be given a name this way,
+    satisfying "only recognize people who have been previously registered." Returns
+    the matched person's live name/status (read from `people` right now, not cached),
+    their person_id, and the similarity that won.
+    """
+    global _authorized_appearance_gallery
+    if cross_cam_reid is None or appearance is None:
+        return None
+    with AUTHORIZED_APPEARANCE_LOCK:
+        if _authorized_appearance_gallery is None:
+            try:
+                with sqlite3.connect(DB_PATH, timeout=2) as load_db:
+                    _authorized_appearance_gallery = _load_authorized_appearance_gallery(load_db)
+            except sqlite3.Error:
+                _authorized_appearance_gallery = {}
+        best_id, best_sim, best_entry = None, 0.0, None
+        for pid, entry in _authorized_appearance_gallery.items():
+            sim = cross_cam_reid.cosine(entry["appearance"], appearance)
+            # A second ("alt") view, e.g. this person's BACK, learned opportunistically
+            # while their identity was already certain from an earlier face confirmation
+            # this visit (see maybe_learn_alt_view) - checked too, so someone who walks
+            # in already back-turned, face never visible at all, can still match on a
+            # day their primary (front) profile alone would have missed them.
+            alt = entry.get("appearance_alt")
+            if alt is not None:
+                sim = max(sim, cross_cam_reid.cosine(alt, appearance))
+            if sim > best_sim:
+                best_id, best_sim, best_entry = pid, sim, entry
+    if best_id is None or best_sim < float(threshold):
+        return None
+    try:
+        with sqlite3.connect(DB_PATH, timeout=2) as db:
+            row = db.execute("SELECT name, status FROM people WHERE person_id=?", (best_id,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    if not row:
+        return None  # person was deleted since the gallery last loaded; invalidate will catch up
+    return {"person_id": best_id, "name": row[0], "status": row[1], "similarity": best_sim,
+            "upper_color": (best_entry or {}).get("upper_color", ""),
+            "lower_color": (best_entry or {}).get("lower_color", "")}
+
+
+# Clothing/body appearance is only ever a reliable signal within ONE continuous visit
+# - an outfit does not usually change in the middle of a day, but it very much changes
+# from one day/visit to the next. update_authorized_appearance()/match_authorized_appearance()
+# above have no concept of "day" or "visit" at all: every confirmed sighting, on any day,
+# gets blended (EMA) into ONE long-lived profile per person forever. After enough days
+# that stops being any single outfit's signature and becomes a blurry average of ALL of
+# them - lower body-match accuracy over time is the EXPECTED result of that design, not
+# something a threshold tweak can fix.
+#
+# This session-only layer fixes the common case: a SEPARATE, in-memory-only (never
+# written to disk) appearance vector per person that RESETS instead of blending once
+# that person has not been seen for AUTHORIZED_SESSION_GAP_SECONDS - a new visit starts
+# a fresh, same-outfit-only signature from scratch. Faceless matching tries this first
+# (see match_authorized_appearance_best below) - a same-outfit match is a much stronger,
+# more accurate signal - and only falls back to the long-term cross-day gallery above
+# when there is no recent session for that person yet (e.g. the app restarted a minute
+# ago, before any face confirmation this visit).
+AUTHORIZED_SESSION_GAP_SECONDS = 180.0  # no sighting for this long = treat the next one as a new visit
+AUTHORIZED_SESSION_BLEND_ALPHA = 0.3     # faster than the cross-day blend (0.2) - only ever the SAME outfit
+AUTHORIZED_SESSION_LOCK = __import__("threading").Lock()
+_authorized_session_profiles = {}        # {person_id: {"appearance": vec, "samples": int, "last_seen": monotonic}}
+
+
+def update_authorized_session_appearance(person_id, appearance):
+    """Same-visit-only appearance signature for person_id - never persisted, and reset
+    (not blended) across any gap longer than AUTHORIZED_SESSION_GAP_SECONDS. See the
+    module comment above."""
+    if cross_cam_reid is None or appearance is None or not person_id:
+        return
+    now = time.monotonic()
+    with AUTHORIZED_SESSION_LOCK:
+        entry = _authorized_session_profiles.get(person_id)
+        if entry is None or now - entry["last_seen"] > AUTHORIZED_SESSION_GAP_SECONDS:
+            _authorized_session_profiles[person_id] = {"appearance": appearance, "samples": 1, "last_seen": now}
+        else:
+            entry["appearance"] = cross_cam_reid.blend_embeddings(entry["appearance"], appearance,
+                                                                   alpha=AUTHORIZED_SESSION_BLEND_ALPHA)
+            entry["samples"] += 1
+            entry["last_seen"] = now
+
+
+def match_authorized_session_appearance(appearance, threshold):
+    """Best match against the CURRENT-VISIT-ONLY profiles above, or None. See the
+    module comment above for why this is tried before the long-term gallery."""
+    if cross_cam_reid is None or appearance is None:
+        return None
+    now = time.monotonic()
+    with AUTHORIZED_SESSION_LOCK:
+        for pid in [pid for pid, e in _authorized_session_profiles.items()
+                    if now - e["last_seen"] > AUTHORIZED_SESSION_GAP_SECONDS]:
+            del _authorized_session_profiles[pid]  # visit ended; do not let it match (or leak) forever
+        best_id, best_sim = None, 0.0
+        for pid, entry in _authorized_session_profiles.items():
+            sim = cross_cam_reid.cosine(entry["appearance"], appearance)
+            if sim > best_sim:
+                best_id, best_sim = pid, sim
+    if best_id is None or best_sim < float(threshold):
+        return None
+    try:
+        with sqlite3.connect(DB_PATH, timeout=2) as db:
+            row = db.execute("SELECT name, status FROM people WHERE person_id=?", (best_id,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    if not row:
+        return None
+    return {"person_id": best_id, "name": row[0], "status": row[1], "similarity": best_sim}
+
+
+def match_authorized_appearance_best(appearance, threshold):
+    """The right entry point for matching a faceless sighting to a registered identity:
+    tries today's/this-visit's own signature first (match_authorized_session_appearance -
+    same outfit, most accurate), then falls back to the long-term cross-day gallery
+    (match_authorized_appearance) only when there is no recent session yet."""
+    return (match_authorized_session_appearance(appearance, threshold)
+            or match_authorized_appearance(appearance, threshold))
+
+
+def _query_person_colors(person_id, db=None):
+    """Top/bottom clothing colour saved alongside person_id's long-term profile (see
+    upper_color/lower_color on authorized_appearance), or ('', '') when there is none
+    yet - e.g. the match came from the session-only layer before any face confirmation
+    this visit had a chance to save one."""
+    try:
+        if db is not None:
+            row = db.execute(
+                "SELECT upper_color, lower_color FROM authorized_appearance WHERE person_id=?",
+                (person_id,)).fetchone()
+        else:
+            with sqlite3.connect(DB_PATH, timeout=1) as own_db:
+                row = own_db.execute(
+                    "SELECT upper_color, lower_color FROM authorized_appearance WHERE person_id=?",
+                    (person_id,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    if not row:
+        return "", ""
+    return str(row[0] or ""), str(row[1] or "")
+
+
+def _colors_conflict(current_upper, current_lower, stored_upper, stored_lower):
+    """True only when BOTH sides have a genuinely NAMED colour for the SAME body part
+    and they disagree. An empty/unknown reading on either side - no appearance.py, a
+    night/IR frame, that part not in view this cycle, or no colour saved yet - is never
+    treated as a conflict; only an actual named-colour disagreement (e.g. saved 'blue',
+    current 'red') is."""
+    def differ(a, b):
+        a, b = str(a or "").strip().lower(), str(b or "").strip().lower()
+        return bool(a) and bool(b) and a != "unknown" and b != "unknown" and a != b
+    return differ(current_upper, stored_upper) or differ(current_lower, stored_lower)
+
+
+def _load_one_body_shape_vector(person_id, db=None):
+    """One registered person's stored body-shape vector (Hybrid Re-ID Branch B),
+    or None. A single-row lookup, not a full in-memory gallery - this is only
+    ever called once a specific candidate has already been proposed by the
+    OSNet appearance match, so there is nothing to gain from caching every
+    registered person's vector for this path."""
+    import numpy as np
+    try:
+        if db is not None:
+            row = db.execute("SELECT shape_vector FROM body_shape_features WHERE person_id=?", (person_id,)).fetchone()
+        else:
+            with sqlite3.connect(DB_PATH, timeout=1) as own_db:
+                row = own_db.execute("SELECT shape_vector FROM body_shape_features WHERE person_id=?", (person_id,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    if not row or not row[0]:
+        return None
+    return np.frombuffer(row[0], dtype=np.float32)
+
+
+def _load_one_pose_vector(person_id, db=None):
+    """One registered person's stored pose vector (Hybrid Re-ID Branch C), or
+    None. Same convention as _load_one_body_shape_vector()."""
+    import numpy as np
+    try:
+        if db is not None:
+            row = db.execute("SELECT pose_vector FROM pose_features WHERE person_id=?", (person_id,)).fetchone()
+        else:
+            with sqlite3.connect(DB_PATH, timeout=1) as own_db:
+                row = own_db.execute("SELECT pose_vector FROM pose_features WHERE person_id=?", (person_id,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    if not row or not row[0]:
+        return None
+    return np.frombuffer(row[0], dtype=np.float32)
+
+
+def _authorized_fusion_confirm(matched, appearance_sim, frame, person_box, camera_id, current_settings, db=None):
+    """Hybrid Re-ID Phase 5: once an authorized candidate has already been
+    proposed by the OSNet appearance match (`matched`), optionally strengthen
+    or reject that SAME candidate using their own stored body-shape and/or
+    pose profile - this can only confirm/reject a candidate already proposed,
+    it never picks a different person. Exactly the same idiom as the
+    clothing-colour check right above this call in
+    match_authorized_appearance_verified().
+
+    Returns `matched` (with "similarity" replaced by the fused score) when the
+    combined evidence still clears the threshold, or None to reject - treated
+    as "no match" by every caller, same as a colour conflict.
+
+    Off by default and fully backward compatible: with body_shape_reid and
+    pose_reid both OFF (the default), or feature_fusion.py / the extractors
+    unavailable, or no mask/pose readable this cycle, this changes nothing -
+    the appearance-only similarity passes straight through unchanged, exactly
+    as it did before Phase 5.
+    """
+    if feature_fusion is None or matched is None or current_settings is None:
+        return matched
+    person_id = matched["person_id"]
+    shape_entry = None
+    pose_entry = None
+    if (body_shape_extractor is not None and person_box is not None
+            and current_settings.get("body_shape_reid", "0") == "1"):
+        try:
+            live_vec, live_quality = body_shape_extractor.extract_shape_vector(person_box)
+            if live_vec is not None:
+                stored_vec = _load_one_body_shape_vector(person_id, db=db)
+                if stored_vec is not None:
+                    shape_entry = (max(0.0, float(body_shape_extractor.cosine(stored_vec, live_vec))), live_quality)
+        except Exception:
+            pass
+    if (pose_estimator is not None and pose_feature_extractor is not None
+            and frame is not None and person_box is not None
+            and current_settings.get("pose_reid", "0") == "1"):
+        try:
+            pose = pose_estimator.estimate_pose_from_box(frame, person_box)
+            if pose is not None:
+                live_vec, live_quality = pose_feature_extractor.extract_pose_vector(pose["keypoints"], pose["box_h"])
+                if live_vec is not None:
+                    stored_vec = _load_one_pose_vector(person_id, db=db)
+                    if stored_vec is not None:
+                        pose_entry = (max(0.0, float(pose_feature_extractor.cosine(stored_vec, live_vec))), live_quality)
+        except Exception:
+            pass
+    if shape_entry is None and pose_entry is None:
+        return matched  # nothing new to add this cycle - unchanged, same as before Phase 5
+    weights = feature_fusion.weights_from_settings(lambda key, default: current_settings.get(key, default))
+    fused, _used_weights = feature_fusion.compute_fused_score(
+        appearance=float(appearance_sim), body_shape=shape_entry, pose=pose_entry, weights=weights)
+    if fused is None:
+        return matched
+    threshold = authorized_body_reid_threshold(current_settings.get("authorized_body_reid_threshold"))
+    if fused < threshold:
+        return None  # combined evidence no longer clears the bar - reject, same as a colour conflict
+    matched["similarity"] = fused
+    return matched
+
+
+def match_authorized_appearance_verified(appearance, threshold, frame=None, person_box=None, face=None, db=None,
+                                          camera_id=None, current_settings=None):
+    """Same as match_authorized_appearance_best, but rejects (returns None for) a
+    candidate whose CURRENT top/bottom clothing colour clearly disagrees with the
+    colour saved alongside that person's profile. Requested after "top and bottom
+    color eka check karanna, check karala track karanna": the OSNet vector alone is a
+    silhouette/texture match, so a stranger in similarly-cut clothing can occasionally
+    clear the threshold anyway - a genuinely different shirt/trouser colour is a much
+    harder thing to coincidentally match too, so checking it catches exactly that case
+    and keeps tracking Unknown instead of a wrong Authorized identity.
+
+    frame/person_box are optional - without them, or without appearance.py available,
+    or when the colour simply can't be read this cycle (night/IR, that part not in
+    view), there is nothing to check against and the vector match is returned as-is;
+    this never rejects a match for lack of colour data, only for an actual mismatch.
+
+    Hybrid Re-ID Phase 5: once colour has not rejected the candidate, pass it
+    through _authorized_fusion_confirm() - that step is a no-op unless the caller
+    also passes camera_id and current_settings AND body_shape_reid/pose_reid are
+    turned on, so every existing caller that does not pass them keeps behaving
+    exactly as before.
+    """
+    matched = match_authorized_appearance_best(appearance, threshold)
+    if matched is not None and sample_clothes_person is not None and frame is not None and person_box is not None:
+        try:
+            sample = sample_clothes_person(frame, person_box, face=face)
+            current_upper = (sample.get("upper") or {}).get("name", "")
+            current_lower = (sample.get("lower") or {}).get("name", "")
+            stored_upper, stored_lower = matched.get("upper_color", ""), matched.get("lower_color", "")
+            if not stored_upper and not stored_lower:
+                stored_upper, stored_lower = _query_person_colors(matched["person_id"], db=db)
+            if _colors_conflict(current_upper, current_lower, stored_upper, stored_lower):
+                matched = None
+        except Exception:
+            pass
+    if matched is None:
+        return None
+    return _authorized_fusion_confirm(matched, matched["similarity"], frame, person_box, camera_id, current_settings, db=db)
+
+
+REID_DIAG_INTERVAL = 5.0  # seconds between Re-ID diagnostic prints per camera (see reid_diag)
+
+
+# "Track People Without Faces" (Settings -> Tracking -> body_tracking, OFF by default):
+# an appearance-ONLY (OSNet) identity for a person who is never recognised by face at
+# all - back turned, mask, or just facing away the whole time. This is weaker evidence
+# than a face match (two people in similar clothes can be confused), so it is opt-in
+# and never writes to Access History - it only gives each faceless person a stable
+# number and colour, shared across every camera, so the same person can be followed
+# camera to camera by eye. BODY_TRACK_GALLERY holds short-lived entries (pruned after
+# BODY_TRACK_MAX_AGE_SECONDS of not being seen on ANY camera) rather than a permanent
+# database table, since this is a live-view aid, not a durable record.
+#
+# It DOES check the Unknown-visitor face gallery first (see assign_body_code): if this
+# body's appearance matches someone who was already given a U-code by a clear face
+# sighting (on this camera or another), that SAME U-code is reused instead of minting a
+# new B-code - so "seen clearly once, then only their back/body after that, including
+# on a different camera" stays one identity, start to finish, as asked for. A brand
+# new B-code is only minted for a body that has never been matched to any face at all.
+BODY_TRACK_THRESHOLD = 0.55  # fallback only; assign_body_code()'s threshold= argument wins when given
+BODY_TRACK_MAX_AGE_SECONDS = 45.0
+BODY_TRACK_GALLERY_LOCK = __import__("threading").Lock()
+BODY_TRACK_GALLERY = []                # [{"code", "appearance", "last_seen", "camera_id"}]
+_next_body_track_code = 1
+
+
+def track_display_color(code):
+    """Deterministic, visually-distinct BGR colour for a track/body code.
+
+    Accepts either a plain int (local track id) or a "B0007"-style body code -
+    a string is hashed (crc32) to a number first. Golden-ratio hue spacing keeps
+    consecutive codes looking different from each other even though the formula
+    is simple - no lookup table to run out of.
+    """
+    number = zlib.crc32(str(code).encode("utf-8")) if isinstance(code, str) else int(code)
+    hue = (number * 0.6180339887498949) % 1.0
+    r, g, b = colorsys.hsv_to_rgb(hue, 0.65, 0.95)
+    return (int(b * 255), int(g * 255), int(r * 255))  # BGR, for cv2
+
+
+_body_code_seeded = False
+GLOBAL_SIGHTING_THROTTLE_SECONDS = 10.0   # one DB row per identity per camera at most this often
+_last_sighting_write = {}                 # {(global_id, camera_id): monotonic_time}
+_sighting_lock = __import__("threading").Lock()
+
+
+def _record_camera_transition(global_id, transition, db=None):
+    """Persist one global_id_manager.note_sighting() transition to
+    camera_transitions. Never raises - a dashboard-only log, not worth
+    losing a sighting or an event over (same stance as record_global_sighting
+    itself)."""
+    try:
+        own_db = db if db is not None else sqlite3.connect(DB_PATH, timeout=2)
+        try:
+            own_db.execute(
+                """INSERT INTO camera_transitions(global_id, from_camera_id, to_camera_id,
+                                                    transit_seconds, plausible)
+                   VALUES(?,?,?,?,?)""",
+                (str(global_id), transition["from_camera_id"], transition["to_camera_id"],
+                 float(transition["transit_seconds"]), 1 if transition["plausible"] else 0))
+            if db is None:
+                own_db.commit()
+        finally:
+            if db is None:
+                own_db.close()
+    except sqlite3.Error as exc:
+        print(f"[GlobalIDManager] Could not log camera transition for {global_id}: {exc}")
+
+
+def record_global_sighting(global_id, kind, label, camera_id, camera_name="", db=None):
+    """Log one (throttled) sighting row for the Global Person Tracking view.
+
+    Cheap on purpose: at most one row per (identity, camera) every
+    GLOBAL_SIGHTING_THROTTLE_SECONDS, so a person standing in frame for minutes
+    does not flood global_person_sightings. Never raises - this is a nice-to-have
+    dashboard view, not something worth losing a track or an event over.
+
+    Pass an already-open `db` connection when the caller has one (assign_unknown_code,
+    record_recognition_event) - sharing it avoids a second connection racing the
+    caller's own uncommitted write on the same SQLite file ("database is locked").
+    The caller commits in that case. With no `db`, a short-lived connection of its
+    own is opened and committed here instead.
+    """
+    if not global_id:
+        return
+    key = (str(global_id), int(camera_id) if camera_id is not None else -1)
+    now = time.monotonic()
+    with _sighting_lock:
+        last = _last_sighting_write.get(key, 0.0)
+        if now - last < GLOBAL_SIGHTING_THROTTLE_SECONDS:
+            return
+        _last_sighting_write[key] = now
+    # Global Person ID Manager: does this sighting move `global_id` onto a
+    # DIFFERENT camera than its last known one? A pure in-memory check (see
+    # global_id_manager.py) - never allowed to affect the sighting write
+    # above or raise; a failure here only means this one transition goes
+    # unlogged, nothing else.
+    if global_id_manager is not None:
+        try:
+            transition = global_id_manager.note_sighting(global_id, camera_id, now=now)
+            if transition is not None:
+                _record_camera_transition(global_id, transition, db=db)
+        except Exception as exc:
+            print(f"[GlobalIDManager] Transition check failed for {global_id}: {exc}")
+    try:
+        if db is not None:
+            db.execute("""INSERT INTO global_person_sightings
+                          (global_id, kind, label, camera_id, camera_name)
+                          VALUES (?,?,?,?,?)""",
+                       (str(global_id), kind, label or "", camera_id, camera_name or ""))
+        else:
+            with sqlite3.connect(DB_PATH, timeout=2) as own_db:
+                own_db.execute("""INSERT INTO global_person_sightings
+                              (global_id, kind, label, camera_id, camera_name)
+                              VALUES (?,?,?,?,?)""",
+                           (str(global_id), kind, label or "", camera_id, camera_name or ""))
+                own_db.commit()
+    except sqlite3.Error as exc:
+        print(f"[GlobalPersons] Could not log sighting for {global_id}: {exc}")
+
+
+def _seed_next_body_code(db):
+    """Resume numbering after B0042 instead of restarting at B0001 (keeps codes
+    seen in Access History / the live view meaningful across app restarts)."""
+    global _next_body_track_code
+    try:
+        row = db.execute("SELECT code FROM body_persons ORDER BY id DESC LIMIT 1").fetchone()
+        if row and row[0]:
+            digits = "".join(ch for ch in str(row[0]) if ch.isdigit())
+            if digits:
+                _next_body_track_code = int(digits) + 1
+    except sqlite3.Error:
+        pass
+
+
+def assign_body_code(appearance, camera_id, camera_name="", threshold=None):
+    """Appearance-only identity for a faceless person, shared across every camera
+    thread so the same code (and colour) follows them from camera to camera.
+
+    threshold overrides BODY_TRACK_THRESHOLD for this call - the live camera-worker
+    loop passes the current "Body/Clothing Match Sensitivity" setting value here
+    (see body_match_threshold()); callers that omit it (older call sites, tests)
+    keep the fixed BODY_TRACK_THRESHOLD, unchanged.
+
+    Returns None if there is no appearance vector to match with. Checks the
+    Unknown-visitor face gallery FIRST (see the module comment above
+    BODY_TRACK_THRESHOLD): a match there reuses that U-code so one identity
+    carries through "clear face once, faceless after that." Only when nothing
+    there matches does it fall back to BODY_TRACK_GALLERY (any camera, reuses
+    a code above the threshold) or mint a brand-new B-code, persisted to
+    body_persons so it survives an app restart and shows up in the Global
+    Person Tracking view (see record_global_sighting()).
+    """
+    global _next_body_track_code, _body_code_seeded, _unknown_gallery
+    if appearance is None:
+        return None
+    import numpy as np
+    now = time.monotonic()
+    min_sim = float(threshold) if threshold is not None else BODY_TRACK_THRESHOLD
+
+    # 1) Does this body match a visitor who already has a face-based U-code?
+    with ACCESS_HISTORY_LOCK:
+        if _unknown_gallery is None:
+            try:
+                with sqlite3.connect(DB_PATH, timeout=2) as load_db:
+                    _unknown_gallery = _load_unknown_gallery(load_db)
+            except sqlite3.Error:
+                _unknown_gallery = []
+        best_u, best_u_sim = None, 0.0
+        for g in _unknown_gallery:
+            if g.get("appearance") is None:
+                continue
+            sim = cross_cam_reid.cosine(g["appearance"], appearance)
+            if sim > best_u_sim:
+                best_u, best_u_sim = g, sim
+        u_matched = best_u is not None and best_u_sim >= min_sim
+        if u_matched:
+            best_u["appearance"] = cross_cam_reid.blend_embeddings(best_u["appearance"], appearance)
+            u_code = best_u["code"]
+            u_appearance = best_u["appearance"]
+    if u_matched:
+        try:
+            with sqlite3.connect(DB_PATH, timeout=2) as db:
+                emb_bytes = np.asarray(u_appearance, dtype=np.float32).tobytes()
+                db.execute("""UPDATE unknown_faces SET appearance_embedding=?, last_seen=CURRENT_TIMESTAMP
+                              WHERE code=?""", (emb_bytes, u_code))
+                db.commit()
+        except sqlite3.Error as exc:
+            print(f"[CrossCamReID] Could not refresh appearance for {u_code}: {exc}")
+        record_global_sighting(u_code, "unknown", "", camera_id, camera_name)
+        return u_code
+
+    # 2) No face-based match: fall back to the faceless-only body gallery.
+    is_new = False
+    with BODY_TRACK_GALLERY_LOCK:
+        if not _body_code_seeded:
+            _body_code_seeded = True
+            try:
+                with sqlite3.connect(DB_PATH, timeout=2) as seed_db:
+                    _seed_next_body_code(seed_db)
+            except sqlite3.Error:
+                pass
+        BODY_TRACK_GALLERY[:] = [g for g in BODY_TRACK_GALLERY
+                                  if now - g["last_seen"] <= BODY_TRACK_MAX_AGE_SECONDS]
+        best, best_sim = None, 0.0
+        for g in BODY_TRACK_GALLERY:
+            sim = cross_cam_reid.cosine(g["appearance"], appearance)
+            if sim > best_sim:
+                best, best_sim = g, sim
+        if best is not None and best_sim >= min_sim:
+            best["appearance"] = cross_cam_reid.blend_embeddings(best["appearance"], appearance)
+            best["last_seen"] = now
+            best["camera_id"] = camera_id
+            code = best["code"]
+        else:
+            code = f"B{_next_body_track_code:04d}"
+            _next_body_track_code += 1
+            BODY_TRACK_GALLERY.append({"code": code, "appearance": appearance,
+                                        "last_seen": now, "camera_id": camera_id})
+            is_new = True
+    try:
+        with sqlite3.connect(DB_PATH, timeout=2) as db:
+            if is_new:
+                emb_bytes = appearance.tobytes() if hasattr(appearance, "tobytes") else bytes(appearance)
+                db.execute("""INSERT OR IGNORE INTO body_persons (code, appearance_embedding)
+                              VALUES (?,?)""", (code, emb_bytes))
+            else:
+                db.execute("UPDATE body_persons SET last_seen=CURRENT_TIMESTAMP WHERE code=?", (code,))
+            db.commit()
+    except sqlite3.Error as exc:
+        print(f"[CrossCamReID] Could not persist body code {code}: {exc}")
+    record_global_sighting(code, "body", "", camera_id, camera_name)
+    return code
+
+
+ACCESS_HISTORY_LOCK = __import__("threading").RLock()
+_unknown_gallery = None                # list of {"code", "vec"}; loaded lazily from unknown_faces
+
+
+def _access_setting_int(db, key, default, low, high):
+    """Read an integer Access Setting directly from SQLite (worker threads have no Flask context)."""
+    try:
+        row = db.execute("SELECT setting_value FROM app_settings WHERE setting_key=?", (key,)).fetchone()
+        return max(low, min(high, int(row[0]))) if row else default
+    except (sqlite3.Error, TypeError, ValueError):
+        return default
+
+
+def _access_setting_str(db, key, default):
+    """Read a text Access Setting directly from SQLite (worker threads have no Flask context)."""
+    try:
+        row = db.execute("SELECT setting_value FROM app_settings WHERE setting_key=?", (key,)).fetchone()
+        return str(row[0]) if row and row[0] is not None else default
+    except sqlite3.Error:
+        return default
+
+
+def _norm_vec(embedding):
+    import numpy as np
+    if embedding is None:
+        return None
+    arr = np.asarray(embedding, dtype=np.float32).reshape(-1)
+    n = float(np.linalg.norm(arr))
+    return arr / n if arr.size and n > 1e-8 else None
+
+
+def _load_unknown_gallery(db):
+    import numpy as np
+    gallery = []
+    rows = db.execute(
+        "SELECT code, embedding, appearance_embedding FROM unknown_faces WHERE last_seen >= datetime('now','localtime',?)",
+        (f"-{_access_setting_int(db, 'unknown_memory_days', UNKNOWN_GALLERY_DAYS, 1, 365)} days",)).fetchall()
+    for code, blob, appearance_blob in rows:
+        vec = _norm_vec(np.frombuffer(blob, dtype=np.float32))
+        appearance = np.frombuffer(appearance_blob, dtype=np.float32) if appearance_blob else None
+        if code and vec is not None:
+            gallery.append({"code": code, "vec": vec, "appearance": appearance})
+    return gallery
+
+
+def assign_unknown_code(db, embedding, appearance=None, camera_id=None, camera_name=""):
+    """Return a stable temporary ID (U001...) for an unregistered face.
+
+    appearance is an optional clothing-colour vector (cross_cam_reid.extract_embedding)
+    for the same detection. When the "Cross-Camera Matching" setting is on, it is
+    blended with the face similarity (cross_cam_reid_weight), so a face seen at a
+    different angle/light on another camera - normally just below the match
+    threshold on its own - can still be confirmed as the same visitor by clothing.
+    Appearance is never used by itself: with no face vector there is no match at all.
+    camera_id/camera_name are optional and only used to log a Global Person Tracking
+    sighting row (record_global_sighting) - omit them and that row is simply skipped.
+    """
+    global _unknown_gallery
+    import numpy as np
+    vec = _norm_vec(embedding)
+    use_reid = cross_cam_reid is not None and _access_setting_str(db, "cross_cam_reid", "1") == "1"
+    weight = cross_cam_reid.parse_weight(_access_setting_str(db, "cross_cam_reid_weight", "0.25")) if use_reid else 0.0
+    with ACCESS_HISTORY_LOCK:
+        if _unknown_gallery is None:
+            _unknown_gallery = _load_unknown_gallery(db)
+        if vec is not None and _unknown_gallery:
+            same_shape = [g for g in _unknown_gallery if g["vec"].shape == vec.shape]
+            if same_shape:
+                face_scores = np.stack([g["vec"] for g in same_shape]) @ vec
+                if use_reid and appearance is not None:
+                    blended = [cross_cam_reid.blend(float(face_scores[i]), cross_cam_reid.cosine(appearance, g["appearance"]), weight)
+                               if g["appearance"] is not None else float(face_scores[i])
+                               for i, g in enumerate(same_shape)]
+                else:
+                    blended = face_scores.tolist()
+                best = int(np.argmax(blended))
+                if float(blended[best]) >= UNKNOWN_MATCH_THRESHOLD:
+                    match = same_shape[best]
+                    # Blend in the new view so the ID follows small appearance changes.
+                    match["vec"] = _norm_vec(match["vec"] * 0.8 + vec * 0.2)
+                    if appearance is not None:
+                        match["appearance"] = cross_cam_reid.blend_embeddings(match.get("appearance"), appearance) if cross_cam_reid is not None else match.get("appearance")
+                    db.execute("UPDATE unknown_faces SET embedding=?, appearance_embedding=?, last_seen=datetime('now','localtime') WHERE code=?",
+                               (match["vec"].astype(np.float32).tobytes(),
+                                match["appearance"].astype(np.float32).tobytes() if match.get("appearance") is not None else None,
+                                match["code"]))
+                    record_global_sighting(match["code"], "unknown", "", camera_id, camera_name, db=db)
+                    return match["code"]
+        stored = vec if vec is not None else np.zeros(1, dtype=np.float32)
+        cur = db.execute("""INSERT INTO unknown_faces(embedding, appearance_embedding, first_seen, last_seen)
+                             VALUES(?, ?, datetime('now','localtime'), datetime('now','localtime'))""",
+                         (stored.astype(np.float32).tobytes(),
+                          appearance.astype(np.float32).tobytes() if appearance is not None else None))
+        code = f"U{cur.lastrowid:03d}"
+        db.execute("UPDATE unknown_faces SET code=? WHERE id=?", (code, cur.lastrowid))
+        if vec is not None:
+            _unknown_gallery.append({"code": code, "vec": vec, "appearance": appearance})
+        record_global_sighting(code, "unknown", "", camera_id, camera_name, db=db)
+        return code
+
+
+def _save_access_snapshot(camera_id, track, frame):
+    """Save a padded face crop for the Access History row; returns a static-relative path."""
+    if frame is None or cv2 is None:
+        return ""
+    try:
+        h, w = frame.shape[:2]
+        x1 = float(track.get("target_x1", track.get("x1", 0)))
+        y1 = float(track.get("target_y1", track.get("y1", 0)))
+        x2 = float(track.get("target_x2", track.get("x2", 0)))
+        y2 = float(track.get("target_y2", track.get("y2", 0)))
+        pad_x, pad_y = (x2 - x1) * 0.25, (y2 - y1) * 0.25
+        x1, y1 = max(0, int(x1 - pad_x)), max(0, int(y1 - pad_y))
+        x2, y2 = min(w, int(x2 + pad_x)), min(h, int(y2 + pad_y))
+        if x2 <= x1 or y2 <= y1:
+            return ""
+        folder = os.path.join(app.static_folder or "static", "uploads", "access")
+        os.makedirs(folder, exist_ok=True)
+        name = "access_{}_{}.jpg".format(camera_id, datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+        if cv2.imwrite(os.path.join(folder, name), frame[y1:y2, x1:x2], [cv2.IMWRITE_JPEG_QUALITY, 88]):
+            return "uploads/access/" + name
+    except Exception as exc:
+        print(f"[AccessHistory] Snapshot failed: {exc}")
+    return ""
+
+
+def record_access_history(camera_id, camera_name, direction, track, frame=None):
+    """IN opens a visit row for the person; OUT closes that person's latest open visit."""
+    direction = "IN" if direction == "IN" else "OUT"
+    person_id = str(track.get("recognized_id") or "").strip()
+    person_name = str(track.get("recognized_name") or "").strip()
+    status = str(track.get("recognized_status") or "").strip().lower()
+    known = bool(person_id) and person_name.lower() not in ("", "unknown", "none", "null")
+    now_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    snapshot = _save_access_snapshot(camera_id, track, frame)
+    db = None
+    try:
+        db = sqlite3.connect(DB_PATH, timeout=3)
+        if known:
+            if status in ("blocked", "denied", "unauthorized"):
+                person_type = "Blocked"
+            elif status == "authorized":
+                person_type = "Authorized"
+            else:
+                person_type = "Unknown"
+            person_key = "P:" + person_id
+        else:
+            code = track.get("unknown_code") or assign_unknown_code(db, track.get("embedding"), track.get("appearance"),
+                                                                      camera_id, camera_name)
+            track["unknown_code"] = code
+            person_id, person_name, person_type = code, "Unknown", "Unknown"
+            person_key = "U:" + code
+        with ACCESS_HISTORY_LOCK:
+            if direction == "IN":
+                # An older visit with no OUT means the exit was missed; stop showing it as "Inside".
+                db.execute("""UPDATE access_history SET status_note='no_exit'
+                              WHERE person_key=? AND in_time IS NOT NULL AND out_time IS NULL AND status_note=''""",
+                           (person_key,))
+                db.execute("""INSERT INTO access_history(person_key,person_id,person_name,person_type,
+                              in_camera_id,in_camera_name,in_time,in_snapshot)
+                              VALUES(?,?,?,?,?,?,?,?)""",
+                           (person_key, person_id, person_name, person_type,
+                            int(camera_id), camera_name or "", now_text, snapshot))
+            else:
+                open_row = db.execute(
+                    """SELECT id FROM access_history
+                       WHERE person_key=? AND in_time IS NOT NULL AND out_time IS NULL AND status_note=''
+                         AND in_time >= datetime(?, ?)
+                       ORDER BY in_time DESC, id DESC LIMIT 1""",
+                    (person_key, now_text, f"-{_access_setting_int(db, 'access_pair_hours', ACCESS_PAIR_WINDOW_HOURS, 1, 168)} hours")).fetchone()
+                if open_row:
+                    db.execute("""UPDATE access_history SET out_camera_id=?, out_camera_name=?, out_time=?, out_snapshot=?
+                                  WHERE id=?""", (int(camera_id), camera_name or "", now_text, snapshot, open_row[0]))
+                else:
+                    # OUT with no matching IN (e.g. entered before the system started).
+                    db.execute("""INSERT INTO access_history(person_key,person_id,person_name,person_type,
+                                  out_camera_id,out_camera_name,out_time,out_snapshot)
+                                  VALUES(?,?,?,?,?,?,?,?)""",
+                               (person_key, person_id, person_name, person_type,
+                                int(camera_id), camera_name or "", now_text, snapshot))
+            db.commit()
+        print(f"[AccessHistory] Camera {camera_id}: {direction} {person_name} ({person_id})")
+        return True
+    except sqlite3.Error as exc:
+        print(f"[AccessHistory] Database error: {exc}")
+        return False
+    finally:
+        if db is not None:
+            db.close()
+
+
+def _timestamp_frame(frame):
+    """Return a copy with a readable local date/time overlay."""
+    output = frame.copy()
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cv2.putText(output, stamp, (18, 34), cv2.FONT_HERSHEY_SIMPLEX,
+                0.8, (0, 255, 255), 2, cv2.LINE_AA)
+    return output
+
+
+def update_active_event_video(camera_id, frame):
+    """Write a constant-frame-rate clip so slow camera loops do not speed up playback.
+
+    OpenCV VideoWriter stores a fixed FPS, not per-frame timestamps. If the RTSP
+    loop falls below EVENT_VIDEO_FPS, writing only one frame per call makes a
+    real-time capture play too quickly. Fill missing output slots by repeating
+    the latest frame; cap output at the clip's own duration (the setting value
+    that was in effect when this clip started).
+    """
+    if cv2 is None or frame is None:
+        return
+    now = time.monotonic()
+    with EVENT_VIDEO_LOCK:
+        active = ACTIVE_EVENT_VIDEOS.get(int(camera_id))
+        if not active:
+            return
+        duration = float(active.get("duration") or EVENT_VIDEO_SECONDS)
+        fps = float(active.get("fps") or EVENT_VIDEO_FPS)
+        try:
+            out_frame = frame
+            if out_frame.shape[1] != active["width"] or out_frame.shape[0] != active["height"]:
+                out_frame = cv2.resize(out_frame, (active["width"], active["height"]), interpolation=cv2.INTER_AREA)
+            elapsed = max(0.0, now - active["started_at"])
+            max_frames = max(1, int(round(duration * fps)))
+            # Include the first frame already written at event start.
+            target_frames = min(max_frames, int(elapsed * fps) + 1)
+            while active["frames_written"] < target_frames:
+                active["writer"].write(_timestamp_frame(out_frame))
+                active["frames_written"] += 1
+            active["last_write_at"] = now
+        except Exception as exc:
+            print("[EventVideo] Frame write failed: {}".format(exc))
+        if now - active["started_at"] >= duration:
+            try:
+                active["writer"].release()
+                if not os.path.exists(active["path"]) or os.path.getsize(active["path"]) <= 0:
+                    print("[EventVideo] Clip file was not created: {}".format(active["path"]))
+                else:
+                    print("[EventVideo] Saved {:.1f}s clip ({} frames at {:.1f} FPS): {}".format(
+                        active["frames_written"] / fps,
+                        active["frames_written"], fps, active["path"]))
+            except Exception as exc:
+                print("[EventVideo] Could not finalize clip: {}".format(exc))
+            ACTIVE_EVENT_VIDEOS.pop(int(camera_id), None)
+
+
+EVENT_VIDEO_ENCODER = ""
+
+
+def _event_video_encoders():
+    """(extension, fourcc, backend, label) in order of preference.
+
+    EVENT_VIDEO_ENCODER=h264|vp8|mp4v forces one (h264 = Windows Media Foundation).
+    """
+    msmf = getattr(cv2, "CAP_MSMF", None)
+    options = []
+    if os.name == "nt" and msmf is not None:
+        options.append(("mp4", "H264", msmf, "H.264 (Windows Media Foundation)"))
+    options += [("mp4", "avc1", None, "H.264 (FFmpeg)"), ("webm", "VP80", None, "VP8 WebM (CPU)"),
+                ("webm", "VP90", None, "VP9 WebM (CPU)"), ("mp4", "mp4v", None, "MPEG-4 (may not play in browsers)")]
+    forced = os.environ.get("EVENT_VIDEO_ENCODER", "").strip().lower()
+    if forced:
+        key = {"h264": "H.264", "vp8": "VP8", "mp4v": "MPEG-4"}.get(forced, "")
+        options = [o for o in options if o[3].startswith(key)] + [o for o in options if not o[3].startswith(key)]
+    return options
+
+
+def _start_event_video(camera_id, frame, event_dir, duration=None, fps=None):
+    """Start a timestamped clip; caller checks the video toggle/status and length.
+
+    duration is the chosen clip length in seconds and fps the chosen recording
+    rate (Settings -> Event -> Event Video Length / Event Video FPS, global or
+    per camera). Both are stored on the clip, so changing a setting never cuts
+    short, extends, or changes the speed of a recording already in progress.
+    """
+    if cv2 is None or frame is None:
+        return ""
+    duration = event_video_seconds(duration)
+    fps = event_video_fps(fps)
+    with EVENT_VIDEO_LOCK:
+        if int(camera_id) in ACTIVE_EVENT_VIDEOS:
+            # Keep one clip per camera at a time; this prevents every frame from
+            # creating a new clip while the same unknown face remains visible.
+            return ACTIVE_EVENT_VIDEOS[int(camera_id)]["relative_path"]
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        h, w = frame.shape[:2]
+        # Keep source aspect ratio but cap event clips at 960px wide. This reduces
+        # encoding cost and file size while preserving enough detail for review.
+        scale = min(1.0, EVENT_VIDEO_MAX_WIDTH / float(max(1, w)))
+        out_w = max(2, int(w * scale))
+        out_h = max(2, int(h * scale))
+        out_w -= out_w % 2
+        out_h -= out_h % 2
+        writer = None
+        clip_name = ""
+        clip_path = ""
+        # Browser-friendly encoders, cheapest first. VP8 (WebM) is encoded on the CPU and
+        # costs about half a CPU core for a 960 px clip; Windows Media Foundation H.264
+        # is much cheaper (often hardware-accelerated) and plays in every browser.
+        global EVENT_VIDEO_ENCODER
+        for extension, codec, backend, label in _event_video_encoders():
+            candidate_name = "event_{}_{}.{}".format(camera_id, stamp, extension)
+            candidate_path = os.path.join(event_dir, candidate_name)
+            try:
+                if backend is None:
+                    candidate_writer = cv2.VideoWriter(candidate_path, cv2.VideoWriter_fourcc(*codec),
+                                                       fps, (out_w, out_h))
+                else:
+                    candidate_writer = cv2.VideoWriter(candidate_path, backend, cv2.VideoWriter_fourcc(*codec),
+                                                       fps, (out_w, out_h))
+            except cv2.error:
+                candidate_writer = cv2.VideoWriter()
+            if candidate_writer.isOpened():
+                writer, clip_name, clip_path = candidate_writer, candidate_name, candidate_path
+                if EVENT_VIDEO_ENCODER != label:
+                    print(f"[EventVideo] Encoder: {label}")
+                EVENT_VIDEO_ENCODER = label
+                break
+            candidate_writer.release()
+            try:
+                if os.path.exists(candidate_path):
+                    os.remove(candidate_path)
+            except OSError:
+                pass
+        if writer is None:
+            print("[EventVideo] No supported video encoder. Install an FFmpeg-enabled OpenCV build.")
+            return ""
+        relative_path = "uploads/events/" + clip_name
+        ACTIVE_EVENT_VIDEOS[int(camera_id)] = {
+            "writer": writer, "path": clip_path, "relative_path": relative_path,
+            "started_at": time.monotonic(), "last_write_at": 0.0,
+            "frames_written": 0, "duration": duration, "fps": fps,
+            "width": out_w, "height": out_h,
+        }
+        # Write the detection frame immediately so the clip begins at detection time.
+        try:
+            first = frame
+            if first.shape[1] != out_w or first.shape[0] != out_h:
+                first = cv2.resize(first, (out_w, out_h))
+            writer.write(_timestamp_frame(first))
+            ACTIVE_EVENT_VIDEOS[int(camera_id)]["frames_written"] = 1
+            ACTIVE_EVENT_VIDEOS[int(camera_id)]["last_write_at"] = time.monotonic()
+        except Exception as exc:
+            print("[EventVideo] Initial frame write failed: {}".format(exc))
+        return relative_path
+
+
+EVENT_CONFIRM_CHOICES = ("0", "1", "2", "3", "5")
+EVENT_RELOG_CHOICES = ("5", "10", "20", "30", "60")
+EVENT_MIN_SAMPLES_ON_EXIT = 2   # a track that leaves before the confirmation time is still logged if seen this often
+UNDECIDED_EXTRA_SECONDS = 6.0
+HEAD_CROP_HOLD_SECONDS = 1.5    # keep a head-crop-only track alive between person-detection runs   # extra wait when every frame so far was "uncertain" (person still far away)
+
+
+def face_quality(frame, face, polygon=None):
+    """How good this detection is for an event snapshot / identity / appearance.
+
+    Higher is better. Combines face size, detector score, sharpness, whether the
+    face is cut by the frame edge, whether it is fully inside the ROI, and how
+    much of the body is visible. A face that is only partly visible (edge / ROI
+    border) or blurred gets a low score, so it is not chosen while a better frame
+    of the same person follows within the confirmation time.
+    """
+    try:
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = (int(face[k]) for k in ("x1", "y1", "x2", "y2"))
+        fw, fh = max(1, x2 - x1), max(1, y2 - y1)
+        quality = (fw * fh) ** 0.5 * max(0.05, float(face.get("score", 0.5)))
+        if x1 <= 2 or y1 <= 2 or x2 >= w - 2 or y2 >= h - 2:
+            quality *= 0.35  # face cut by the frame edge
+        if polygon is not None and cv2 is not None:
+            points = [(x1, y1), (x2, y1), (x1, y2), (x2, y2), ((x1 + x2) // 2, (y1 + y2) // 2)]
+            inside = sum(1 for p in points if cv2.pointPolygonTest(polygon, (float(p[0]), float(p[1])), False) >= 0)
+            quality *= (inside / 5.0) ** 2  # partly outside the ROI
+        crop = frame[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
+        if crop.size and cv2 is not None:
+            grey = cv2.cvtColor(cv2.resize(crop, (64, 64), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+            sharp = float(cv2.Laplacian(grey, cv2.CV_64F).var())
+            quality *= min(1.0, 0.35 + sharp / 300.0)  # motion blur / out of focus
+        sample = face.get("color_sample") or {}
+        if sample.get("upper"):
+            quality *= 1.15  # chest visible
+        if sample.get("lower"):
+            quality *= 1.10  # legs visible
+        return float(quality)
+    except Exception:
+        return 0.0
+
+
+# Age / gender are only trustworthy on a reasonably large, roughly frontal face.
+# These gates drop tiny and turned-away faces before they vote. When a track has
+# no sample that passes them, refine_appearance keeps the best-frame value, so a
+# result is never lost - the floor is the single best frame.
+AGE_MIN_FACE_PX = 52
+GENDER_MIN_FACE_PX = 60
+FRONTAL_MIN = 0.40
+
+
+def _frontal_score(det):
+    """0..1 estimate of how frontal a face is, from the 5 detector landmarks
+    (left eye, right eye, nose, mouth corners). 1 = looking at the camera,
+    lower = turned to the side. Returns 1.0 when landmarks are unavailable so
+    behaviour is unchanged for faces without them."""
+    kps = det.get("kps")
+    if not kps or len(kps) < 3:
+        return 1.0
+    try:
+        le, re, nose = kps[0], kps[1], kps[2]
+        eye_mid_x = (float(le[0]) + float(re[0])) / 2.0
+        eye_dist = ((float(re[0]) - float(le[0])) ** 2 + (float(re[1]) - float(le[1])) ** 2) ** 0.5
+        if eye_dist <= 1.0:
+            return 1.0
+        # Nose sits between the eyes on a frontal face; it drifts sideways as the
+        # head turns. off ~0 frontal, ~0.6+ near profile.
+        off = abs(float(nose[0]) - eye_mid_x) / eye_dist
+        return max(0.0, 1.0 - off / 0.6)
+    except (TypeError, IndexError, ValueError):
+        return 1.0
+
+
+def _scale_person_box(p, inv):
+    """A person detection from the small inference frame, scaled to full-frame
+    pixels - INCLUDING its segmentation mask (resized to the new box size).
+    Previously only x1..y2 + score were copied, so every live person box had no
+    mask: body-shape learning/matching never got a signal and kept printing
+    "no segmentation mask" even with Person Detection ON."""
+    out = {k: int(round(p[k] * inv)) for k in ("x1", "y1", "x2", "y2")}
+    out["score"] = p.get("score", 0.0)
+    mask = p.get("mask")
+    bw, bh = out["x2"] - out["x1"], out["y2"] - out["y1"]
+    if mask is not None and cv2 is not None and bw > 0 and bh > 0:
+        try:
+            out["mask"] = cv2.resize(mask, (bw, bh), interpolation=cv2.INTER_NEAREST)
+        except Exception:
+            pass
+    return out
+
+
+# Two person boxes overlapping at least this much (IoU), or one covering this
+# share of the other's width at a similar height, are "crowded": the crop of
+# either one contains part of the other person. Such a crop must never TEACH an
+# identity anything (clothing/shape/pose profile, a track's appearance), and a
+# face sitting inside it can't be trusted to belong to it without a clear winner.
+CROWD_IOU = 0.10
+CROWD_X_OVERLAP = 0.35
+
+
+def _mark_crowded_people(people_full):
+    """Set p["crowded"] = True on every person box that overlaps another one."""
+    for p in people_full:
+        p["crowded"] = False
+    for i, a in enumerate(people_full):
+        for b in people_full[i + 1:]:
+            x_ov = min(a["x2"], b["x2"]) - max(a["x1"], b["x1"])
+            y_ov = min(a["y2"], b["y2"]) - max(a["y1"], b["y1"])
+            if x_ov <= 0 or y_ov <= 0:
+                continue
+            area_a = max(1.0, (a["x2"] - a["x1"]) * (a["y2"] - a["y1"]))
+            area_b = max(1.0, (b["x2"] - b["x1"]) * (b["y2"] - b["y1"]))
+            iou = (x_ov * y_ov) / (area_a + area_b - x_ov * y_ov)
+            narrow = max(1.0, min(a["x2"] - a["x1"], b["x2"] - b["x1"]))
+            short = max(1.0, min(a["y2"] - a["y1"], b["y2"] - b["y1"]))
+            if iou >= CROWD_IOU or (x_ov / narrow >= CROWD_X_OVERLAP and y_ov / short >= 0.5):
+                a["crowded"] = b["crowded"] = True
+
+
+def _person_box_for_face(face, people_full):
+    """The YOLO person box (head-to-feet, same framing extract_embedding_from_box()
+    uses) that contains this face detection THIS cycle, or None.
+
+    Passed through so an appearance embedding taken at a genuine face confirmation
+    uses the exact same crop region/function that faceless/body-only matching will
+    later compare it against (extract_embedding_from_box on a full person box),
+    instead of extract_embedding()'s different, face-anchored torso-only crop. That
+    crop mismatch between "profile built while the face was visible" and "profile
+    matched once the face was gone" was why Authorized Appearance Re-ID only
+    matched intermittently - see record_recognition_event() and the faceless
+    bridging block in update_tracks() below, which both now prefer this.
+    """
+    if not people_full or match_face_to_person is None or face is None:
+        return None
+    try:
+        if face_person_scores is None:
+            return match_face_to_person(face, people_full)
+        ranked = face_person_scores(face, people_full)
+        if not ranked:
+            return None
+        best_score, best = ranked[0]
+        # In a group, if a second body box explains this face almost as well,
+        # we genuinely don't know whose body it is - better no body than the
+        # wrong one (a wrong body teaches the face's identity a neighbour's
+        # clothing, and the green box later follows that neighbour).
+        if len(ranked) > 1 and best.get("crowded") and ranked[1][0] - best_score < FACE_BODY_AMBIGUITY_MARGIN:
+            return None
+        return best
+    except Exception:
+        return None
+
+
+FACE_BODY_AMBIGUITY_MARGIN = 0.35
+
+
+def record_recognition_event(camera_id, camera_name, face, frame=None, frame_history=None, person_box=None, in_roi=None):
+    """Save an event, a face crop, and a short video of frames around detection.
+
+    person_box: optional YOLO person box (same frame as `frame`) covering this
+    face this cycle - see _person_box_for_face(). When given, it is preferred
+    over the face-anchored torso crop for the Authorized Appearance Re-ID
+    profile update below, so the profile is built from the same crop region
+    that faceless matching will later query with.
+
+    in_roi: True/False when the caller already checked this face's position
+    against a drawn ROI shape (see _roi_contains_point), None when there is no
+    ROI drawn or the caller didn't check. The automatic clothing/body profile
+    (maybe_refresh_authorized_profile) is only ever taught when in_roi is True
+    or None (unknown/no restriction) - never when it's explicitly False, so a
+    drawn ROI can be used as the one trusted spot a profile is learned from.
+
+    Returns the new event id, or None when no event was written (logging OFF,
+    duplicate within the cooldown, or a database error).
+    """
+    image_filename = ""
+    video_filename = ""
+    match_source = str(face.get("match_source") or "face")
+    try:
+        with sqlite3.connect(DB_PATH, timeout=1) as db:
+            if effective_setting(db, camera_id, "event_logging", "1") != "1":
+                return
+            # Deduplicate repeated detections across reconnecting/parallel browser streams.
+            # Known faces key on identity + status; Unknown faces also include a coarse
+            # image location so separate people in the same frame can still be logged.
+            person_name_key = str(face.get("recognized_name") or "Unknown").strip().lower()
+            person_id_key = str(face.get("recognized_id") or "").strip().lower()
+            status_key = str(face.get("recognized_status") or "Unknown").strip().lower()
+            if person_name_key in ("", "none", "null"):
+                person_name_key = "unknown"
+            event_key = (int(camera_id), person_id_key or person_name_key, status_key)
+            # How long the same person must be gone before they are logged as a new
+            # event (so someone standing in front of a camera is not logged every few
+            # seconds). Adjustable per camera in Event Settings; default 10 s.
+            try:
+                cooldown = float(effective_setting(db, camera_id, "event_relog_seconds", "10"))
+            except (TypeError, ValueError):
+                cooldown = float(RECOGNITION_EVENT_COOLDOWN_SECONDS)
+            if re.fullmatch(r"u\d+", person_id_key):
+                # Same unknown visitor (same U-ID from the face): one event per minute per camera,
+                # however often the tracker loses and finds the face again.
+                cooldown = UNKNOWN_EVENT_COOLDOWN_SECONDS
+            elif person_name_key == "unknown" or not person_id_key:
+                try:
+                    cx = (float(face.get("x1", 0)) + float(face.get("x2", 0))) / 2.0
+                    cy = (float(face.get("y1", 0)) + float(face.get("y2", 0))) / 2.0
+                    event_key += (int(cx // 160), int(cy // 160))
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            now_mono = time.monotonic()
+            with EVENT_DEDUPE_LOCK:
+                last_seen = RECENT_RECOGNITION_EVENTS.get(event_key, 0.0)
+                if now_mono - last_seen < cooldown:
+                    return
+                RECENT_RECOGNITION_EVENTS[event_key] = now_mono
+                # Keep this in-memory cache bounded on long-running deployments.
+                if len(RECENT_RECOGNITION_EVENTS) > 2000:
+                    cutoff = now_mono - max(RECOGNITION_EVENT_COOLDOWN_SECONDS, UNKNOWN_EVENT_COOLDOWN_SECONDS)
+                    for old_key, old_time in list(RECENT_RECOGNITION_EVENTS.items()):
+                        if old_time < cutoff:
+                            RECENT_RECOGNITION_EVENTS.pop(old_key, None)
+            if frame is not None and cv2 is not None:
+                event_dir = os.path.join(app.static_folder or "static", "uploads", "events")
+                os.makedirs(event_dir, exist_ok=True)
+                # Save the detected face box, widened to include the matching YOLO
+                # person box when one lined up this cycle (person_box) - so a
+                # "Save to Re-ID" action later (admin Events page) has the body/
+                # clothes actually visible in the saved image, not just the tight
+                # face box. Falls back to the face box alone (padded) exactly as
+                # before when no person box is available this cycle.
+                try:
+                    h, w = frame.shape[:2]
+                    x1 = max(0, min(w, int(float(face.get("x1", 0)))))
+                    y1 = max(0, min(h, int(float(face.get("y1", 0)))))
+                    x2 = max(0, min(w, int(float(face.get("x2", 0)))))
+                    y2 = max(0, min(h, int(float(face.get("y2", 0)))))
+                    if person_box is not None:
+                        px1 = max(0, min(w, int(float(person_box.get("x1", x1)))))
+                        py1 = max(0, min(h, int(float(person_box.get("y1", y1)))))
+                        px2 = max(0, min(w, int(float(person_box.get("x2", x2)))))
+                        py2 = max(0, min(h, int(float(person_box.get("y2", y2)))))
+                        x1, y1 = min(x1, px1), min(y1, py1)
+                        x2, y2 = max(x2, px2), max(y2, py2)
+                    if x2 > x1 and y2 > y1:
+                        pad_x = int((x2 - x1) * 0.12)
+                        pad_y = int((y2 - y1) * 0.12)
+                        x1, y1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
+                        x2, y2 = min(w, x2 + pad_x), min(h, y2 + pad_y)
+                        face_crop = frame[y1:y2, x1:x2]
+                        if face_crop.size:
+                            image_name = "event_{}_{}.jpg".format(camera_id, datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+                            if cv2.imwrite(os.path.join(event_dir, image_name), face_crop, [cv2.IMWRITE_JPEG_QUALITY, 90]):
+                                image_filename = "uploads/events/" + image_name
+                except (TypeError, ValueError, OverflowError):
+                    image_filename = ""
+            # Save timestamped clips only for Blocked/Unknown detections, and only
+            # while the video-saving switch is enabled. The clip length and FPS come
+            # from Settings -> Event -> Event Video Length / FPS (global or per camera).
+            video_enabled = effective_setting(db, camera_id, "video_logging", "0") == "1"
+            clip_seconds = effective_setting(db, camera_id, "event_video_seconds", "10")
+            clip_fps = effective_setting(db, camera_id, "event_video_fps", "12")
+            event_name = str(face.get("recognized_name") or "Unknown").strip()
+            event_status = str(face.get("recognized_status") or "Unknown").strip().lower()
+            is_unknown = event_name.lower() in ("unknown", "", "none", "null") or event_status in ("unknown", "not found", "")
+            is_blocked = event_status in ("blocked", "unauthorized", "denied")
+            if video_enabled and (is_unknown or is_blocked) and frame is not None and cv2 is not None:
+                try:
+                    video_filename = _start_event_video(camera_id, frame, event_dir, clip_seconds, clip_fps)
+                except Exception as clip_exc:
+                    print("[EventVideo] Could not start clip: {}".format(clip_exc))
+            person_name = str(face.get("recognized_name") or "Unknown")
+            person_id = str(face.get("recognized_id") or "")
+            status = str(face.get("recognized_status") or "Unknown")
+            if person_name.lower() == "unknown" or status.lower() in ("", "unknown", "not found"):
+                status = "Unknown"
+            cur = db.execute(
+                """INSERT INTO events(person_name,camera_name,status,event_time,person_id,camera_id,image_filename,video_filename,match_source)
+                   VALUES(?,?,?,datetime('now','localtime'),?,?,?,?,?)""",
+                (person_name, camera_name, status, person_id, camera_id, image_filename, video_filename, match_source)
+            )
+            event_id = cur.lastrowid
+            # Appearance (age / gender / clothes colour). Runs on the clean frame before
+            # boxes are drawn; a few milliseconds per event, never per frame. Skipped for a
+            # body_reid event: the box here is a person/clothing region, not a face, so
+            # running face-oriented age/gender analysis on it would just save noise.
+            if (match_source == "face" and analyze_appearance is not None
+                    and effective_setting(db, camera_id, "appearance_analysis", "1") == "1"):
+                try:
+                    info = analyze_appearance(frame, face)
+                    db.execute(
+                        """INSERT OR REPLACE INTO person_appearance(event_id,camera_id,camera_name,person_id,person_name,status,
+                               seen_at,age,age_range,gender,upper_color,upper_hex,lower_color,lower_hex,
+                               upper_visible,lower_visible,age_samples,description,source)
+                           VALUES(?,?,?,?,?,?,(SELECT event_time FROM events WHERE id=?),?,?,?,?,?,?,?,?,?,?,?,'local')""",
+                        (event_id, camera_id, camera_name, person_id, person_name, status, event_id,
+                         info["age"], info["age_range"], info["gender"], info["upper_color"], info["upper_hex"],
+                         info["lower_color"], info["lower_hex"], info["upper_visible"], info["lower_visible"],
+                         1 if info["age"] is not None else 0, describe_appearance(info)))
+                except (sqlite3.Error, KeyError, TypeError, ValueError) as app_exc:
+                    print("[Appearance] Could not save appearance: {}".format(app_exc))
+            db.commit()
+            # Global Person Tracking: only for a registered (named) person - Unknown
+            # visitors and faceless bodies log their own sighting at assign_unknown_code()
+            # / assign_body_code() instead, keyed on their U-/B-code rather than here.
+            if person_id and person_name.lower() not in ("", "unknown", "none", "null"):
+                record_global_sighting(person_id, "known", person_name, camera_id, camera_name, db=db)
+            # Authorized Appearance Re-ID: teach this person's clothing/body profile from
+            # a genuine, CLEAR face confirmation only - never from a body_reid event (that
+            # would let a borderline body match reinforce or drift its own profile) and
+            # never from a merely-passable face match (the margin below keeps a shaky
+            # recognition from seeding a profile that body-only matching will later trust
+            # unsupervised). Blocked people are not excluded: a Blocked person's clothing
+            # is just as useful to recognise consistently (and flag) when their face isn't visible.
+            if (match_source == "face" and cross_cam_reid is not None and person_id
+                    and person_name.lower() not in ("", "unknown", "none", "null")
+                    and effective_setting(db, camera_id, "authorized_body_reid", "1") == "1"):
+                try:
+                    recognition_threshold = max(0.25, min(0.80, float(
+                        effective_setting(db, camera_id, "recognition_threshold", "0.42"))))
+                    similarity = float(face.get("recognized_similarity", 0.0))
+                    crowded_box = person_box is not None and person_box.get("crowded")
+                    if (similarity >= recognition_threshold + AUTHORIZED_APPEARANCE_MIN_SIMILARITY_MARGIN
+                            and not crowded_box):  # a crowded crop mixes in a neighbour's clothing
+                        # Prefer the full person box (same framing faceless matching
+                        # uses) when one was passed in; only fall back to the
+                        # face-anchored torso crop when no YOLO box lined up this
+                        # cycle (e.g. Person Detection off, or it briefly missed).
+                        appearance = (cross_cam_reid.extract_embedding_from_box(frame, person_box)
+                                      if person_box is not None else None)
+                        if appearance is None:
+                            appearance = cross_cam_reid.extract_embedding(frame, face)
+                        if appearance is not None:
+                            # Same sample always refreshes this visit's own (same-
+                            # outfit) short-term signature - see
+                            # match_authorized_appearance_best(). Cheap, and this is
+                            # a live, confirmed face either way.
+                            update_authorized_session_appearance(person_id, appearance)
+                            # The long-term, persisted profile (Settings -> Tracking
+                            # -> "Clothing Profile Refresh") is only ever taught from
+                            # a CLEAN, full-body sample - face confirmed AND the full
+                            # upper+lower body actually in view, not a half-body or
+                            # headshot crop - and even then only replaces the stored
+                            # vector when it's actually due (new outfit, or the
+                            # refresh window passed) - see
+                            # maybe_refresh_authorized_profile for why this replaced
+                            # the old continuous-blending update_authorized_appearance().
+                            if _full_body_visible(face, person_box) and in_roi is not False:
+                                upper_color, lower_color = None, None
+                                if sample_clothes_person is not None and person_box is not None:
+                                    try:
+                                        color_sample = sample_clothes_person(frame, person_box, face=face)
+                                        upper_color = (color_sample.get("upper") or {}).get("name")
+                                        lower_color = (color_sample.get("lower") or {}).get("name")
+                                    except Exception:
+                                        pass
+                                saved = maybe_refresh_authorized_profile(person_id, appearance, camera_id, db=db,
+                                                                          upper_color=upper_color, lower_color=lower_color)
+                                if saved:
+                                    _log_profile_saved_event(camera_id, camera_name, person_id, person_name, db=db)
+                except Exception as ap_exc:
+                    print(f"[AuthorizedReID] Could not update appearance profile for {person_id}: {ap_exc}")
+            return event_id
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        print("[EventLog] Could not record event: {}".format(exc))
+    return None
+
+
+def refine_appearance(event_id, ages, genders, color_samples):
+    """Replace single-frame values with values from many frames of the same track.
+
+    * age    -> median of the samples (one frame can be off by 10+ years)
+    * gender -> majority vote
+    * colour -> weighted vote (vote_colors); frames where the background mask was
+                usable count double. One bad frame no longer decides the colour.
+    """
+    if not event_id or not (ages or color_samples):
+        return
+    try:
+        with sqlite3.connect(DB_PATH, timeout=1) as db:
+            row = db.execute("""SELECT age, age_range, gender, upper_color, upper_hex, lower_color, lower_hex
+                                FROM person_appearance WHERE event_id=?""", (event_id,)).fetchone()
+            if row is None:
+                return
+            age, age_rng, gender, up, up_hex, low, low_hex = row
+            if ages:
+                ordered = sorted(int(a) for a in ages)
+                n = len(ordered)
+                if n >= 6:
+                    # Drop the most extreme low/high ages before taking the median,
+                    # so a few badly-estimated frames cannot pull the result.
+                    cut = max(1, int(n * 0.15))
+                    ordered = ordered[cut:n - cut] or ordered
+                age = ordered[len(ordered) // 2]
+                age_rng = appearance_age_range(age) if appearance_age_range else age_rng
+            if genders:
+                # Weighted vote. Accepts both ("Male", weight) tuples (current) and plain
+                # "Male"/"Female" strings (older callers), so it is backward compatible.
+                tally = {}
+                for item in genders:
+                    if isinstance(item, (tuple, list)):
+                        label, weight = item[0], float(item[1])
+                    else:
+                        label, weight = item, 1.0
+                    tally[label] = tally.get(label, 0.0) + weight
+                if tally:
+                    gender = max(tally, key=tally.get)
+            if color_samples and vote_colors is not None:
+                v_up, v_up_hex = vote_colors(color_samples, "upper")
+                v_low, v_low_hex = vote_colors(color_samples, "lower")
+                if v_up:
+                    up, up_hex = v_up, v_up_hex
+                if v_low:
+                    low, low_hex = v_low, v_low_hex
+            info = {"gender": gender, "age_range": age_rng, "upper_color": up, "lower_color": low}
+            db.execute("""UPDATE person_appearance SET age=?, age_range=?, gender=?, upper_color=?, upper_hex=?,
+                              lower_color=?, lower_hex=?, age_samples=?, description=? WHERE event_id=?""",
+                       (age, age_rng, gender, up, up_hex, low, low_hex, max(len(ages), len(color_samples)),
+                        describe_appearance(info) if describe_appearance else "", event_id))
+            db.commit()
+    except (sqlite3.Error, TypeError, ValueError) as exc:
+        print("[Appearance] Could not refine appearance: {}".format(exc))
+
+
+def _camera_worker_loop(worker):
+    """One processing session for a camera, run inside its CameraWorker thread.
+
+    This is the former per-browser /camera-stream generator. It now runs once per
+    camera in the background: RTSP read/decode, face detection, recognition,
+    anti-spoofing, tracking, IN/OUT counting, event logging and ESP32 output all
+    happen here whether or not any dashboard is open. Browsers only receive the
+    finished JPEG frames through worker.publish().
+    """
+    camera_id = worker.camera_id
+    camera = {"name": worker.name}
+    rtsp_url = worker.rtsp_url
+
+    def read_runtime_config():
+        try:
+            with sqlite3.connect(DB_PATH, timeout=1) as settings_db:
+                current = dict(settings_db.execute(
+                    "SELECT setting_key, setting_value FROM app_settings"
+                ).fetchall())
+                # Per-camera overrides win over the global defaults for this worker's camera.
+                try:
+                    overrides = settings_db.execute(
+                        "SELECT setting_key, setting_value FROM camera_settings WHERE camera_id=?",
+                        (camera_id,)
+                    ).fetchall()
+                    for k, v in overrides:
+                        if k in PER_CAMERA_KEYS:
+                            current[k] = v
+                except sqlite3.Error:
+                    pass
+                roi_row = settings_db.execute(
+                    "SELECT points_json FROM camera_rois WHERE camera_id=?", (camera_id,)
+                ).fetchone()
+                try:
+                    line_row = settings_db.execute(
+                        "SELECT line_in_json, line_out_json FROM camera_lines WHERE camera_id=?", (camera_id,)
+                    ).fetchone()
+                except sqlite3.Error:
+                    line_row = None
+            roi = json.loads(roi_row[0] or "[]") if roi_row else []
+            return current, roi, _parse_count_lines(line_row)
+        except (sqlite3.Error, ValueError, TypeError):
+            return {"face_detection": "0", "confidence": "0.40",
+                    "detection_area": "ROI Only", "min_person_size": "50"}, [], None
+
+    def run():
+        cap = None
+        frame_index = 0
+        cached_at = 0.0
+        last_output_at = 0.0
+        # Cap browser MJPEG output to reduce JPEG encoding and network load.
+        # Camera reads, tracking, event recording and scheduled inference continue normally.
+        output_interval = 1.0 / 15.0
+        detect_interval = 1.0 / DETECTION_FPS
+        last_detect_at = 0.0
+        last_dup_merge_at = 0.0
+        current_settings, roi_points = {}, []
+        last_detections = []
+        last_area_mode = "ROI Only"
+        # Per-stream lightweight tracker. Coordinates are smoothed every output frame,
+        # not only when the detector runs, to reduce visible bounding-box jumps.
+        tracks = []
+        next_track_id = 1
+        # True on detection cycles where the head-crop search could run (YOLO ran).
+        # A face found only in head crops is not "missed" on cycles where it was not searched.
+        head_crop_state = {"ran": False}
+        # Rate-limited OSNet/Re-ID diagnostics (see update_tracks' faceless-bridging
+        # block) - prints at most once every REID_DIAG_INTERVAL seconds per camera,
+        # so turning this on costs nothing once it has told you what you need.
+        reid_diag = {"last_at": 0.0}
+        count_lines = None      # {'IN': line, 'OUT': line} for this camera, or None
+        line_orphans = []       # pending crossings from recently lost tracks
+        identity_orphans = []   # recently-lost tracks' confirmed identities (see IDENTITY_ORPHAN_SECONDS)
+        # Background model of the fixed camera view (appearance colours). Pixels that
+        # match the empty scene (wall/floor) are ignored when reading clothes colour.
+        bg_model = None
+        appearance_cycle = 0
+        # YOLO person detections in full-frame coordinates (for drawing), refreshed at person_fps.
+        people_full = []
+        last_people_at = 0.0
+        # {id(person_dict): (bgr_color, label)} for the faceless people_full boxes this
+        # cycle, filled in by update_tracks() when "Track People Without Faces" is ON -
+        # keyed by object identity since it only needs to last one drawing pass.
+        faceless_display = {}
+
+        def line_counting_active():
+            """Crossings are checked when IN/OUT counting or Access History is ON."""
+            return (count_lines is not None
+                    and current_settings.get("face_detection", "1") == "1"
+                    and (current_settings.get("line_counting", "0") == "1"
+                         or current_settings.get("access_history", "0") == "1"))
+
+        def handle_crossing(direction, tr):
+            if current_settings.get("line_counting", "0") == "1":
+                record_line_crossing(camera_id, camera["name"], direction, tr)
+            if current_settings.get("access_history", "0") == "1":
+                try:
+                    record_access_history(camera_id, camera["name"], direction, tr, frame)
+                except Exception as history_exc:
+                    print(f"[AccessHistory] Could not record crossing: {history_exc}")
+
+        def process_line_crossing(tr, prev_pt, new_pt):
+            """Check whether this track's movement crossed the IN/OUT lines."""
+            height, width = frame.shape[:2]
+            hits = []
+            for line_name in ("IN", "OUT"):
+                ln = count_lines[line_name]
+                a = (ln["x1"] * width, ln["y1"] * height)
+                b = (ln["x2"] * width, ln["y2"] * height)
+                t = _segment_cross_t(prev_pt, new_pt, a, b)
+                if t is not None:
+                    hits.append((t, line_name))
+            hits.sort()
+            now_mono = time.monotonic()
+            for _, line_name in hits:
+                pending = tr.get("line_pending")
+                if pending and now_mono - tr.get("line_pending_at", 0.0) > LINE_PENDING_TIMEOUT_SECONDS:
+                    pending = None
+                if pending and pending != line_name:
+                    # IN line first -> OUT line = IN.  OUT line first -> IN line = OUT.
+                    handle_crossing(pending, tr)
+                    tr["line_pending"] = None
+                    tr["line_pending_at"] = 0.0
+                else:
+                    tr["line_pending"] = line_name
+                    tr["line_pending_at"] = now_mono
+
+        def box_iou(a, b):
+            ax1, ay1, ax2, ay2 = (a["x1"], a["y1"], a["x2"], a["y2"])
+            bx1, by1, bx2, by2 = (b["x1"], b["y1"], b["x2"], b["y2"])
+            ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+            ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+            area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
+            area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
+            union = area_a + area_b - inter
+            return inter / union if union > 0 else 0.0
+
+        def add_age_sample(tr, det):
+            """Collect age / gender / colour samples per track; refine the event at 5, 15 and 30.
+
+            Samples are also collected while the track is still pending (before its
+            event exists), so the event starts with several frames of data.
+            """
+            ages, genders, colours = tr.setdefault("ages", []), tr.setdefault("genders", []), tr.setdefault("color_samples", [])
+            before = max(len(ages), len(colours))
+            if det.get("age") is not None and len(ages) < 30:
+                try:
+                    fw = max(1.0, float(det["x2"]) - float(det["x1"]))
+                    fh = max(1.0, float(det["y2"]) - float(det["y1"]))
+                except (TypeError, ValueError, KeyError):
+                    fw = fh = 50.0
+                face_px = max(fw, fh)
+                frontal = _frontal_score(det)
+                score = max(0.2, float(det.get("score", 0.5)))
+                # Age: large, roughly frontal faces only. Small or turned-away faces
+                # give wildly wrong ages and would skew the median.
+                if face_px >= AGE_MIN_FACE_PX and frontal >= FRONTAL_MIN:
+                    try:
+                        ages.append(int(round(float(det["age"]))))
+                    except (TypeError, ValueError):
+                        pass
+                gender = str(det.get("gender") or "").upper()
+                if gender in ("M", "F") and face_px >= GENDER_MIN_FACE_PX and frontal >= FRONTAL_MIN:
+                    # Weight each gender vote by face area, detector score AND how frontal
+                    # the face is. A large, sharp, straight-on face is far more reliable
+                    # for male/female than a small or turned-away one. The winner is the
+                    # heaviest side, not a plain head-count.
+                    weight = (fw * fh) ** 0.5 * score * frontal
+                    genders.append(("Male" if gender == "M" else "Female", weight))
+            sample = det.get("color_sample")
+            if sample and (sample.get("upper") or sample.get("lower")) and len(colours) < 30:
+                colours.append(sample)
+            after = max(len(ages), len(colours))
+            if tr.get("event_id") and after != before and after in (5, 15, 30):
+                refine_appearance(tr["event_id"], list(ages), list(genders), list(colours))
+
+        def confirm_seconds():
+            value = str(current_settings.get("event_confirm_seconds", "2"))
+            return float(value) if value in EVENT_CONFIRM_CHOICES else 2.0
+
+        def relog_seconds():
+            value = str(current_settings.get("event_relog_seconds", "10"))
+            return float(value) if value in EVENT_RELOG_CHOICES else 10.0
+
+        def start_pending(tr):
+            """Wait before logging: collect the best frame and identity votes first."""
+            tr["pending"] = {"since": time.monotonic(), "samples": 0, "votes": {},
+                             "decisive": 0, "uncertain": 0,
+                             "best_q": -1.0, "best_det": None, "best_frame": None}
+
+        def consider_sample(tr, det):
+            pending = tr.get("pending")
+            if not pending:
+                return
+            pending["samples"] += 1
+            quality = float(det.get("quality", 0.0))
+            key = (str(det.get("recognized_name") or "Unknown"), str(det.get("recognized_id") or ""),
+                   str(det.get("recognized_status") or "Unknown"))
+            # Identity vote, weighted by frame quality (a clear frame counts more) and by
+            # source (an enlarged head-crop face counts less). An "uncertain" frame - just
+            # below the recognition threshold - does not vote at all, so a household member
+            # seen far away is not out-voted by blurry "Unknown" frames.
+            if distant_faces is None or distant_faces.is_decisive(det):
+                weight = distant_faces.vote_weight(det, quality) if distant_faces is not None else max(0.1, quality)
+                pending["votes"][key] = pending["votes"].get(key, 0.0) + weight
+                pending["decisive"] = pending.get("decisive", 0) + 1
+            else:
+                pending["uncertain"] = pending.get("uncertain", 0) + 1
+            if quality > pending["best_q"]:
+                pending["best_q"] = quality
+                pending["best_det"] = dict(det)
+                pending["best_frame"] = frame.copy()
+
+        def flush_pending_events(reason):
+            """Log pending events that already have enough frames (camera lost / worker stopping)."""
+            for tr in tracks:
+                pending = tr.get("pending")
+                if not pending:
+                    continue
+                if pending["samples"] >= EVENT_MIN_SAMPLES_ON_EXIT:
+                    try:
+                        finalize_pending(tr)
+                        print(f"[EventLog] Camera {camera_id}: pending event saved ({reason}).")
+                    except Exception as exc:
+                        print(f"[EventLog] Could not save pending event: {exc}")
+                else:
+                    tr.pop("pending", None)
+
+        def finalize_pending(tr):
+            """Log one event using the best frame and the winning identity."""
+            pending = tr.pop("pending", None)
+            if not pending or pending["best_det"] is None:
+                return
+            votes = pending["votes"]
+            total = sum(votes.values()) or 1.0
+            known = {k: v for k, v in votes.items() if k[0].strip().lower() not in ("", "unknown", "none", "null")}
+            # A known identity wins when it has at least 30% of the (quality-weighted) votes:
+            # far / blurred frames are often "Unknown" before the face is clear.
+            if known and max(known.values()) >= 0.30 * total:
+                key = max(known, key=known.get)
+            else:
+                key = ("Unknown", "", "Unknown")
+            if tr.get("logged_key") == key:
+                return  # same identity as the event already logged for this track
+            det = dict(pending["best_det"])
+            det["recognized_name"], det["recognized_id"], det["recognized_status"] = key
+            if key[0] == "Unknown":
+                # Same temporary U-ID as Access History, so one unknown visitor = one ID everywhere.
+                code = tr.get("unknown_code")
+                embedding = det.get("embedding") if det.get("embedding") is not None else tr.get("embedding")
+                if not code and embedding is not None:
+                    try:
+                        with sqlite3.connect(DB_PATH, timeout=2) as code_db:
+                            code = assign_unknown_code(code_db, embedding, tr.get("appearance"), camera_id, camera["name"])
+                            code_db.commit()
+                        tr["unknown_code"] = code
+                    except sqlite3.Error as exc:
+                        print(f"[EventLog] Could not assign unknown ID: {exc}")
+                if code:
+                    det["recognized_id"] = code
+            event_id = record_recognition_event(
+                camera_id, camera["name"], det, pending["best_frame"],
+                in_roi=_roi_contains_point(polygon, (det["x1"] + det["x2"]) / 2, (det["y1"] + det["y2"]) / 2))
+            if event_id:
+                tr["event_id"], tr["logged_key"] = event_id, key
+                tr["last_logged_at"] = time.monotonic()
+                if tr.get("ages") or tr.get("color_samples"):
+                    refine_appearance(event_id, list(tr.get("ages", [])), list(tr.get("genders", [])),
+                                      list(tr.get("color_samples", [])))
+
+        def update_tracks(detections, faceless_people=None):
+            nonlocal tracks, next_track_id, line_orphans, identity_orphans, faceless_display, last_dup_merge_at
+            faceless_people = faceless_people or []
+            faceless_display = {}
+            person_appearance, used_faceless = {}, set()
+            # Match using predicted/target box and center distance as well as IoU.
+            # This avoids losing a face when it moves far between detector frames.
+            pairs = []
+            for ti, tr in enumerate(tracks):
+                old = {k: tr.get("target_" + k, tr[k]) for k in ("x1", "y1", "x2", "y2")}
+                ocx, ocy = (old["x1"] + old["x2"]) / 2, (old["y1"] + old["y2"]) / 2
+                ow, oh = max(1.0, old["x2"] - old["x1"]), max(1.0, old["y2"] - old["y1"])
+                for di, det in enumerate(detections):
+                    iou = box_iou(old, det)
+                    dcx, dcy = (det["x1"] + det["x2"]) / 2, (det["y1"] + det["y2"]) / 2
+                    dw, dh = max(1.0, det["x2"] - det["x1"]), max(1.0, det["y2"] - det["y1"])
+                    distance = ((dcx - ocx) ** 2 + (dcy - ocy) ** 2) ** 0.5
+                    limit = max(ow, oh, dw, dh) * 1.8
+                    if iou >= 0.05 or distance <= limit:
+                        # Favor overlap but allow fast-moving faces to match by center distance.
+                        score = iou + max(0.0, 1.0 - distance / max(1.0, limit)) * 0.35
+                        pairs.append((score, ti, di))
+            pairs.sort(reverse=True)
+            used_tracks, used_dets = set(), set()
+            for score, ti, di in pairs:
+                if ti in used_tracks or di in used_dets:
+                    continue
+                tr, det = tracks[ti], detections[di]
+                # _person_box_for_face() is an O(n) linear scan over people_full; this same
+                # det/people_full pair can be needed below in two places in the same cycle
+                # (an identity-change event log, and the OSNet-appearance extraction) - cache
+                # it once per det instead of re-scanning twice for an identical result.
+                _person_box_cache = {"done": False, "value": None}
+                def _cached_person_box_for_det():
+                    if not _person_box_cache["done"]:
+                        _person_box_cache["value"] = _person_box_for_face(det, people_full)
+                        _person_box_cache["done"] = True
+                    return _person_box_cache["value"]
+                # Faster target response for large movements; displayed box remains interpolated.
+                oldcx = (tr.get("target_x1", tr["x1"]) + tr.get("target_x2", tr["x2"])) / 2
+                oldcy = (tr.get("target_y1", tr["y1"]) + tr.get("target_y2", tr["y2"])) / 2
+                newcx, newcy = (det["x1"] + det["x2"]) / 2, (det["y1"] + det["y2"]) / 2
+                movement = ((newcx - oldcx) ** 2 + (newcy - oldcy) ** 2) ** 0.5
+                box_size = max(1.0, det["x2"] - det["x1"], det["y2"] - det["y1"])
+                target_alpha = 1.0  # Keep the target on the newest detector result; smooth only the displayed box.
+                for key in ("x1", "y1", "x2", "y2"):
+                    tr["target_" + key] = (1.0 - target_alpha) * tr.get("target_" + key, tr[key]) + target_alpha * float(det[key])
+                tr["score"] = float(det.get("score", tr.get("score", 0.0)))
+                tr["liveness"] = det.get("liveness", tr.get("liveness", "UNKNOWN"))
+                tr["live_score"] = float(det.get("live_score", tr.get("live_score", 0.0)))
+                tr["print_score"] = float(det.get("print_score", tr.get("print_score", 0.0)))
+                tr["replay_score"] = float(det.get("replay_score", tr.get("replay_score", 0.0)))
+                # Weak evidence (an "uncertain" frame, or an enlarged head-crop face that came out
+                # Unknown) cannot overwrite a name this track has already earned.
+                hold_identity = distant_faces is not None and distant_faces.holds_identity(det, tr)
+                if "recognized_name" in det and not hold_identity:
+                    previous_status = str(tr.get("recognized_status", "Unknown")).strip().lower()
+                    previous_name = str(tr.get("recognized_name", "Unknown")).strip().lower()
+                    new_status = str(det.get("recognized_status", "Unknown")).strip().lower()
+                    new_name = str(det.get("recognized_name", "Unknown")).strip().lower()
+                    tr["recognized_name"] = det.get("recognized_name", "Unknown")
+                    tr["recognized_id"] = det.get("recognized_id", "")
+                    tr["recognized_status"] = det.get("recognized_status", "Unknown")
+                    tr["recognized_similarity"] = float(det.get("recognized_similarity", 0.0))
+                    # Log a second event when the same tracked face changes identity/status
+                    # (e.g. face covered => Unauthorized/Unknown, then uncovered => Authorized).
+                    if (new_status != previous_status or new_name != previous_name) and (new_status or new_name):
+                        if confirm_seconds() <= 0:
+                            new_event = record_recognition_event(
+                                camera_id, camera["name"], det, frame,
+                                person_box=_cached_person_box_for_det(),
+                                in_roi=_roi_contains_point(polygon, (det["x1"] + det["x2"]) / 2, (det["y1"] + det["y2"]) / 2))
+                            if new_event:
+                                tr["event_id"], tr["ages"], tr["genders"], tr["color_samples"] = new_event, [], [], []
+                                tr["last_logged_at"] = time.monotonic()
+                        elif not tr.get("pending") and current_settings.get("face_recognition", "1") == "1":
+                            # Identity changed: confirm it over the next frames instead of logging at once.
+                            start_pending(tr)
+                consider_sample(tr, det)
+                add_age_sample(tr, det)
+                tr["missed"] = 0
+                tr["source"] = det.get("source", "main")
+                tr["last_hit"] = time.monotonic()
+                tr["last_verified_hit"] = tr["last_hit"]  # genuine evidence (a face match) this cycle
+                if det.get("embedding") is not None:
+                    tr["embedding"] = det.get("embedding")  # latest face vector (Access History unknown IDs)
+                    # Only spend the OSNet inference when something that actually needs it
+                    # is ON - OFF for both means zero extra CPU, not "computed but ignored".
+                    # authorized_body_reid alone (cross_cam_reid OFF) must still accumulate
+                    # tr["appearance"] here, or an authorized person's track can never be
+                    # bridged onto their own faceless body a moment later (see use_faceless
+                    # below) and instead has to wait for a brand-new body_reid track -
+                    # exactly the gap that showed up as a flash of "Unknown".
+                    now_app = time.monotonic()
+                    if (cross_cam_reid is not None and (current_settings.get("cross_cam_reid", "1") == "1"
+                                                         or current_settings.get("authorized_body_reid", "1") == "1")
+                            and (tr.get("appearance") is None
+                                 or now_app - tr.get("appearance_updated_at", 0.0) >= APPEARANCE_UPDATE_INTERVAL)):
+                        try:
+                            # Same framing as the faceless bridging query vector below
+                            # (full YOLO person box) when one lines up this cycle, so a
+                            # track's appearance isn't built from a different crop while
+                            # its face is visible than while it's gone.
+                            person_box = _cached_person_box_for_det()
+                            # In a group (box overlaps a neighbour, or no clear body for
+                            # this face) the crop holds other people's clothing. Once this
+                            # track already has a clean appearance, keep it rather than
+                            # blending a neighbour in - that drift is what later made the
+                            # green box follow the wrong person when the face turned away.
+                            clean_box = person_box is not None and not person_box.get("crowded")
+                            if not clean_box and tr.get("appearance") is not None:
+                                appearance = None
+                            else:
+                                appearance = (cross_cam_reid.extract_embedding_from_box(frame, person_box)
+                                              if person_box is not None else None)
+                                if appearance is None:
+                                    appearance = cross_cam_reid.extract_embedding(frame, det)
+                            if appearance is not None and clean_box and tr.pop("appearance_crowded", False):
+                                tr["appearance"] = appearance  # first clean view replaces a crowded start
+                            elif appearance is not None:
+                                tr["appearance"] = cross_cam_reid.blend_embeddings(tr.get("appearance"), appearance)
+                                tr["appearance_updated_at"] = now_app
+                                # Continuous profile learning (see _learn_profile_continuously):
+                                # reuses this exact freshly-extracted sample, so turning this on
+                                # costs no extra OSNet inference - a clean face+top+bottom view is
+                                # checked and saved the instant one is actually extracted, not only
+                                # at the discrete moments an event happens to be (re)logged.
+                                if "recognized_name" in det:
+                                    _learn_profile_continuously(camera_id, det, person_box, polygon, appearance,
+                                                                 frame=frame, camera_name=camera["name"])
+                        except Exception:
+                            pass  # clothing-appearance signal is a bonus, never worth losing the track over
+                if line_counting_active():
+                    try:
+                        process_line_crossing(tr, (oldcx, oldcy), (newcx, newcy))
+                    except Exception as line_exc:
+                        print(f"[LineCount] Crossing check failed: {line_exc}")
+                used_tracks.add(ti)
+                used_dets.add(di)
+            # Faceless continuity (OSNet): a track that just lost its face (turned away,
+            # hood, mask) is bridged onto a same-camera person box with no face of its
+            # own, using body/clothing similarity plus position. Position alone is too
+            # weak once the face is gone (two people can cross paths); appearance alone
+            # is too weak to ever assign a NEW identity. So this only ever keeps an
+            # EXISTING track's box moving - it never creates a track, never changes a
+            # name, and never touches Access History (that still needs a face).
+            use_faceless = (cross_cam_reid is not None and faceless_people
+                             and current_settings.get("person_detection", "0") == "1"
+                             and (current_settings.get("cross_cam_reid", "1") == "1"
+                                  or current_settings.get("authorized_body_reid", "1") == "1"))
+            min_sim = body_match_threshold(current_settings.get("body_match_threshold"))
+            authorized_reid_on = cross_cam_reid is not None and current_settings.get("authorized_body_reid", "1") == "1"
+            auth_threshold = authorized_body_reid_threshold(current_settings.get("authorized_body_reid_threshold"))
+            if use_faceless:
+                person_appearance = {}
+                extraction_ok = 0
+                for pi, person in enumerate(faceless_people):
+                    try:
+                        person_appearance[pi] = cross_cam_reid.extract_embedding_from_box(frame, person)
+                    except Exception:
+                        person_appearance[pi] = None
+                    if person_appearance[pi] is not None:
+                        extraction_ok += 1
+                # Lightweight stand-in for the full identity_holder_ti/claimed_identity_ids
+                # exclusivity guard built further below (after this faceless/body_reid
+                # continuity pass runs) - needed here too so a BODY_REID_RETRY_SECONDS
+                # promotion (see below) never claims an identity some OTHER track already
+                # holds this very cycle. Same two criteria: a truthy recognized_id with a
+                # non-Unknown status. Grown in place as a promotion claims an identity.
+                _cycle_claimed_ids = {str(t.get("recognized_id") or "").strip() for t in tracks
+                                       if str(t.get("recognized_id") or "").strip()
+                                       and str(t.get("recognized_status") or "").strip().lower() not in ("", "unknown")}
+                fpairs = []
+                # (ti, pi) pairs added by the low-similarity "keep a confirmed identity"
+                # fallback below. They may keep the box moving, but they are NOT evidence
+                # that this is the same person: they never refresh last_verified_hit (so
+                # POSITION_ONLY_BRIDGE_SECONDS really expires) and never blend the
+                # candidate's clothing into the track's appearance (so a wrong body
+                # can't slowly become "the" appearance and be matched from then on).
+                weak_fpairs = set()
+                _fb_centers = [((t2.get("target_x1", t2["x1"]) + t2.get("target_x2", t2["x2"])) / 2,
+                                (t2.get("target_y1", t2["y1"]) + t2.get("target_y2", t2["y2"])) / 2)
+                               for t2 in tracks]
+                bridge_candidates = 0
+                best_seen_sim = 0.0  # best similarity found this cycle, even if below min_sim - diagnostic only
+                for ti, tr in enumerate(tracks):
+                    if ti in used_tracks or tr.get("appearance") is None:
+                        continue
+                    bridge_candidates += 1
+                    old = {k: tr.get("target_" + k, tr[k]) for k in ("x1", "y1", "x2", "y2")}
+                    ocx, ocy = (old["x1"] + old["x2"]) / 2, (old["y1"] + old["y2"]) / 2
+                    ow, oh = max(1.0, old["x2"] - old["x1"]), max(1.0, old["y2"] - old["y1"])
+                    for pi, person in enumerate(faceless_people):
+                        appearance = person_appearance.get(pi)
+                        if appearance is None:
+                            continue
+                        pcx, pcy = (person["x1"] + person["x2"]) / 2, (person["y1"] + person["y2"]) / 2
+                        pw, ph = max(1.0, person["x2"] - person["x1"]), max(1.0, person["y2"] - person["y1"])
+                        distance = ((pcx - ocx) ** 2 + (pcy - ocy) ** 2) ** 0.5
+                        if distance > max(ow, oh, pw, ph) * 1.8:
+                            continue
+                        sim = cross_cam_reid.cosine(tr["appearance"], appearance)
+                        best_seen_sim = max(best_seen_sim, sim)
+                        if sim >= min_sim:
+                            fpairs.append((sim, ti, pi))
+                        elif authorized_reid_on:
+                            has_id = bool(str(tr.get("recognized_id") or "").strip())
+                            retry_until = tr.get("body_reid_retry_until")
+                            still_retrying = retry_until is not None and time.monotonic() <= retry_until
+                            if not has_id and not still_retrying:
+                                continue
+                            if person.get("crowded"):
+                                continue  # crop includes neighbours: the gallery can't vouch for it
+                            # This quick per-track check only compares against THIS visit's
+                            # own (possibly short, noisy) appearance sample. An already-
+                            # registered person also has their full historical profile
+                            # (many more samples - see update_authorized_appearance), so
+                            # give that a second chance before giving up on this track and
+                            # falling through to "create a brand-new body_reid track"
+                            # below, which is what caused the box to drop/flash Unknown
+                            # for a frame and restart its smoothing from scratch.
+                            matched_auth = match_authorized_appearance_verified(
+                                appearance, auth_threshold, frame=frame, person_box=person,
+                                camera_id=camera_id, current_settings=current_settings)
+                            if matched_auth is None:
+                                if has_id:
+                                    # "Face area eken tracking area ekata gihin authorized
+                                    # widiyata yana aya, mada welawakin Unknown box ekak
+                                    # widiyata penila giya identity eka nathi wenawa" - this
+                                    # track is ALREADY a confirmed registered identity, and
+                                    # the distance gate just above already established this
+                                    # faceless box is the closest one to where it just was
+                                    # (same continuous physical track, not a new person). One
+                                    # noisy cycle (motion blur, a brief pose/angle change, a
+                                    # transient colour misread) re-verifying against the
+                                    # gallery should never be enough, by itself, to drop an
+                                    # already-confirmed identity and spawn a brand-new
+                                    # Unknown/B-code box for the SAME person one frame later.
+                                    # Keep riding this track's own position continuity at a
+                                    # low, non-competing score (sim, which is already below
+                                    # min_sim) - any genuinely BETTER match this cycle (a
+                                    # real re-id/gallery hit, higher sim) still wins the sort
+                                    # below; this is purely a fallback against losing the
+                                    # identity outright while the box never actually left.
+                                    #
+                                    # Guards (an unknown person stepping in next to / in place
+                                    # of an authorized one used to inherit the green box here):
+                                    #  - only within POSITION_ONLY_BRIDGE_SECONDS of the last
+                                    #    REAL evidence (face or a genuine appearance match);
+                                    #  - clothing must still clear the same sanity floor the
+                                    #    position-only bridge uses;
+                                    #  - the body must not sit closer to another tracked person.
+                                    recent = time.monotonic() - tr.get("last_verified_hit", 0.0) <= POSITION_ONLY_BRIDGE_SECONDS
+                                    other_d = min((((pcx - ox) ** 2 + (pcy - oy) ** 2) ** 0.5
+                                                   for tj, (ox, oy) in enumerate(_fb_centers) if tj != ti),
+                                                  default=float("inf"))
+                                    if (recent and sim >= POSITION_BRIDGE_SANITY_SIM and other_d >= distance
+                                            and not person.get("crowded")):
+                                        fpairs.append((sim, ti, pi))
+                                        weak_fpairs.add((ti, pi))
+                                continue
+                            if has_id:
+                                if matched_auth["person_id"] == tr.get("recognized_id"):
+                                    fpairs.append((max(sim, matched_auth["similarity"]), ti, pi))
+                            elif matched_auth["person_id"] not in _cycle_claimed_ids:
+                                # BODY_REID_RETRY_SECONDS multi-frame consistency check: this
+                                # track was created Unknown/B-code because its FIRST sample
+                                # missed the threshold, but a LATER sample (this cycle) clears
+                                # it against the registered gallery - promote it to its real
+                                # identity instead of staying Unknown for the rest of the visit.
+                                tr["recognized_name"] = matched_auth["name"]
+                                tr["recognized_id"] = matched_auth["person_id"]
+                                tr["recognized_status"] = matched_auth["status"]
+                                tr["recognized_similarity"] = float(matched_auth["similarity"])
+                                tr.pop("body_reid_retry_until", None)
+                                tr.pop("body_code", None)
+                                _cycle_claimed_ids.add(matched_auth["person_id"])
+                                record_global_sighting(matched_auth["person_id"], "known", matched_auth["name"],
+                                                        camera_id, camera["name"])
+                                if current_settings.get("face_recognition", "1") == "1":
+                                    promo_det = dict(tr, match_source="body_reid", quality=0.5, recognized_band="known")
+                                    if confirm_seconds() <= 0:
+                                        tr["event_id"] = record_recognition_event(camera_id, camera["name"], promo_det, frame)
+                                        tr["logged_key"] = (matched_auth["name"], matched_auth["person_id"], matched_auth["status"])
+                                        tr["last_logged_at"] = time.monotonic()
+                                    else:
+                                        start_pending(tr)
+                                        consider_sample(tr, promo_det)
+                                fpairs.append((max(sim, matched_auth["similarity"]), ti, pi))
+                fpairs.sort(reverse=True, key=lambda p: p[0])
+                used_faceless = set()
+                body_tracking_on = current_settings.get("body_tracking", "0") == "1"
+                for sim, ti, pi in fpairs:
+                    if ti in used_tracks or pi in used_faceless:
+                        continue
+                    tr, person = tracks[ti], faceless_people[pi]
+                    for key in ("x1", "y1", "x2", "y2"):
+                        tr["target_" + key] = float(person[key])
+                    weak_pair = (ti, pi) in weak_fpairs
+                    if not weak_pair:
+                        tr["appearance"] = cross_cam_reid.blend_embeddings(tr.get("appearance"), person_appearance[pi])
+                    tr["missed"] = 0
+                    tr["last_hit"] = time.monotonic()
+                    if not weak_pair:
+                        tr["last_verified_hit"] = tr["last_hit"]  # genuine evidence: an actual OSNet appearance match
+                    used_tracks.add(ti)
+                    used_faceless.add(pi)
+                    # BODY_REID_RETRY_SECONDS multi-frame consistency check: this track
+                    # bridged by ordinary position/appearance continuity above (that only
+                    # compares against ITS OWN earlier sample, so it almost always
+                    # succeeds for the same person standing in roughly the same spot -
+                    # it says nothing about whether this is a REGISTERED person). If it's
+                    # still Unknown/B-code and within its retry window, give it a fresh,
+                    # independent shot at the authorized gallery on THIS cycle's sample,
+                    # instead of only ever judging it once back when it was first created.
+                    if (authorized_reid_on and not str(tr.get("recognized_id") or "").strip()
+                            and time.monotonic() <= tr.get("body_reid_retry_until", 0.0)
+                            and not person.get("crowded")):
+                        matched_auth = match_authorized_appearance_verified(
+                            person_appearance[pi], auth_threshold, frame=frame, person_box=person,
+                            camera_id=camera_id, current_settings=current_settings)
+                        if matched_auth is not None and matched_auth["person_id"] not in _cycle_claimed_ids:
+                            tr["recognized_name"] = matched_auth["name"]
+                            tr["recognized_id"] = matched_auth["person_id"]
+                            tr["recognized_status"] = matched_auth["status"]
+                            tr["recognized_similarity"] = float(matched_auth["similarity"])
+                            tr.pop("body_reid_retry_until", None)
+                            tr.pop("body_code", None)
+                            _cycle_claimed_ids.add(matched_auth["person_id"])
+                            record_global_sighting(matched_auth["person_id"], "known", matched_auth["name"],
+                                                    camera_id, camera["name"])
+                            if current_settings.get("face_recognition", "1") == "1":
+                                promo_det = dict(tr, match_source="body_reid", quality=0.5, recognized_band="known")
+                                if confirm_seconds() <= 0:
+                                    tr["event_id"] = record_recognition_event(camera_id, camera["name"], promo_det, frame)
+                                    tr["logged_key"] = (matched_auth["name"], matched_auth["person_id"], matched_auth["status"])
+                                    tr["last_logged_at"] = time.monotonic()
+                                else:
+                                    start_pending(tr)
+                                    consider_sample(tr, promo_det)
+                    # Same person, just facing away for now - give them the same numbered,
+                    # colour-coded box they'd get on any other camera (see assign_body_code).
+                    if body_tracking_on:
+                        code = assign_body_code(tr["appearance"], camera_id, camera["name"], threshold=min_sim)
+                        if code is not None:
+                            tr["body_code"] = code
+                            known_name = str(tr.get("recognized_name", "Unknown")).strip()
+                            label = f"{known_name} ({code})" if known_name and known_name.lower() != "unknown" \
+                                else f"Person {code}"
+                            faceless_display[id(person)] = (track_display_color(code), label)
+                # Last resort for a track that is ALREADY an authorized/known identity
+                # (confirmed by face a moment ago): if appearance matching above didn't
+                # bridge it - no OSNet signal this cycle, or similarity just missed the
+                # threshold - keep following it by POSITION alone, same as ordinary face
+                # tracking does. Nobody else can realistically have swapped into this
+                # exact spot within one frame, and the whole point of this feature is
+                # that the green box keeps tracking this person once they are authorized,
+                # even while their face stays out of view for a while.
+                # POSITION_ONLY_BRIDGE_SECONDS caps this: only while it's been a SHORT
+                # time since the identity was last backed by real evidence (a face match
+                # or an OSNet appearance match, see tr["last_verified_hit"]). Past that
+                # window, a box sitting in the same spot is no longer good enough proof
+                # it's still the same person - stop extending it by position alone, so a
+                # genuinely different person who later passes through the same spot can
+                # never silently inherit the earlier person's Authorized identity.
+                now_pos_check = time.monotonic()
+                # Every OTHER track's own current centre, for the "already somebody
+                # else's body" guard below - a nearby neighbour that already has its own
+                # track (even an anonymous Unknown/B-code one) must never be stolen by
+                # THIS track's position-only fallback just because its own continuity
+                # match happened to miss on this one cycle (occlusion, brief blur, two
+                # people overlapping) - that body is already spoken for. This is a
+                # NEAREST-OWNER comparison (not "is the candidate's centre merely inside
+                # that other box"), because two people standing close together naturally
+                # have overlapping boxes - a strict containment test would end up
+                # rejecting someone's own correct, nearest body just for having drifted
+                # into their neighbour's box, and freeze THEM as unmatched instead.
+                _other_track_centers = [
+                    (ti2, ((t2.get("target_x1", t2["x1"]) + t2.get("target_x2", t2["x2"])) / 2,
+                           (t2.get("target_y1", t2["y1"]) + t2.get("target_y2", t2["y2"])) / 2))
+                    for ti2, t2 in enumerate(tracks)
+                ]
+                for ti, tr in enumerate(tracks):
+                    if ti in used_tracks:
+                        continue
+                    status_l = str(tr.get("recognized_status") or "").strip().lower()
+                    if status_l in ("", "unknown") or not str(tr.get("recognized_id") or "").strip():
+                        continue
+                    if now_pos_check - tr.get("last_verified_hit", 0.0) > POSITION_ONLY_BRIDGE_SECONDS:
+                        continue
+                    old = {k: tr.get("target_" + k, tr[k]) for k in ("x1", "y1", "x2", "y2")}
+                    ocx, ocy = (old["x1"] + old["x2"]) / 2, (old["y1"] + old["y2"]) / 2
+                    ow, oh = max(1.0, old["x2"] - old["x1"]), max(1.0, old["y2"] - old["y1"])
+                    candidates = []
+                    for pi, person in enumerate(faceless_people):
+                        if pi in used_faceless or person.get("crowded"):
+                            continue  # position alone proves nothing inside a group
+                        pcx, pcy = (person["x1"] + person["x2"]) / 2, (person["y1"] + person["y2"]) / 2
+                        pw, ph = max(1.0, person["x2"] - person["x1"]), max(1.0, person["y2"] - person["y1"])
+                        distance = ((pcx - ocx) ** 2 + (pcy - ocy) ** 2) ** 0.5
+                        if distance > max(ow, oh, pw, ph) * POSITION_ONLY_BRIDGE_RADIUS_MULT:
+                            continue
+                        other_distance = min(
+                            (((pcx - ox2) ** 2 + (pcy - oy2) ** 2) ** 0.5 for ti2, (ox2, oy2) in _other_track_centers
+                             if ti2 != ti), default=float("inf"))
+                        if other_distance < distance:
+                            continue  # this body sits closer to a DIFFERENT, still-tracked person - not ours
+                        candidates.append((distance, pi))
+                    candidates.sort()
+                    best_pi = None
+                    for distance, pi in candidates:
+                        # Proximity alone isn't proof when two people are standing close
+                        # together - if a genuine appearance sample exists for both sides,
+                        # the candidate must at least clear POSITION_BRIDGE_SANITY_SIM
+                        # before it can inherit this track's identity, so an obviously
+                        # DIFFERENT nearby person is skipped in favour of the next-nearest
+                        # candidate (or none at all) instead of being claimed outright.
+                        #
+                        # Exception: a candidate whose own box looks PARTIAL - cut off by
+                        # the top/bottom of the frame, or far shorter than a whole standing
+                        # body - gets a pass on this floor. The SAME person half-stepping
+                        # out of frame (entering/leaving at the edge) produces an OSNet
+                        # embedding from a half-body crop that can legitimately score low
+                        # against their own full-body stored appearance - that's a quality
+                        # problem with the sample, not evidence of a different person, and
+                        # rejecting it here was causing a brief, cosmetic flicker to
+                        # Unknown right at the frame edge (the real anti-leak protection
+                        # for a full, clearly-different nearby body is the "already someone
+                        # else's track" box-ownership check above, and the tightened
+                        # POSITION_ONLY_BRIDGE_RADIUS_MULT search radius - neither of those
+                        # depends on appearance quality).
+                        person = faceless_people[pi]
+                        pph = max(1.0, person["y2"] - person["y1"])
+                        ppw = max(1.0, person["x2"] - person["x1"])
+                        fh_frame = frame.shape[0] if frame is not None else None
+                        looks_partial = (pph < 1.5 * ppw) or (
+                            fh_frame is not None and (person["y2"] >= fh_frame - 2 or person["y1"] <= 2))
+                        cand_appearance = person_appearance.get(pi)
+                        if not looks_partial and cand_appearance is not None and tr.get("appearance") is not None:
+                            cand_sim = cross_cam_reid.cosine(tr["appearance"], cand_appearance)
+                            if cand_sim < POSITION_BRIDGE_SANITY_SIM:
+                                continue
+                        best_pi = pi
+                        break
+                    if best_pi is None:
+                        continue
+                    person = faceless_people[best_pi]
+                    for key in ("x1", "y1", "x2", "y2"):
+                        tr["target_" + key] = float(person[key])
+                    tr["missed"] = 0
+                    tr["last_hit"] = time.monotonic()
+                    appearance = person_appearance.get(best_pi)
+                    if appearance is not None:
+                        tr["appearance"] = cross_cam_reid.blend_embeddings(tr.get("appearance"), appearance)
+                        # This track's identity is already certain (confirmed by face
+                        # earlier this visit), it's being kept by position ALONE this
+                        # cycle (face not visible), and a fresh appearance sample just
+                        # came in - exactly the situation where this person's clothing
+                        # might look different from an angle their primary profile
+                        # never saw (e.g. their back). Safe opportunity to learn a
+                        # second ("alt") view - see maybe_learn_alt_view. Same ROI rule
+                        # as the primary profile: only ever learned from inside the
+                        # drawn ROI (or everywhere, if nothing is drawn).
+                        person_in_roi = _roi_contains_point(
+                            polygon, (person["x1"] + person["x2"]) / 2.0, (person["y1"] + person["y2"]) / 2.0)
+                        if person_in_roi is not False:
+                            try:
+                                maybe_learn_alt_view(tr.get("recognized_id"), appearance)
+                            except Exception:
+                                pass  # a second view is a bonus, never worth losing the track over
+                    used_tracks.add(ti)
+                    used_faceless.add(best_pi)
+                    # No faceless_display entry needed here: this is still the SAME track
+                    # (recognized_name/status/id all intact), so the normal per-track draw
+                    # below (via get_smoothed_boxes) already shows it with its real name and
+                    # status colour (green for Authorized) - this just keeps that track's
+                    # box moving with the person instead of letting it go stale and get
+                    # dropped.
+                # Re-ID diagnostics (Settings -> Tracking -> "Re-ID Diagnostics in Console"):
+                # explains EXACTLY why continuity did or didn't happen this cycle, instead of
+                # guessing. Rate-limited so leaving it on costs nothing once it has told you
+                # what you need - turn it off again once you've found the right sensitivity.
+                if current_settings.get("reid_diagnostics", "0") == "1":
+                    now_diag = time.monotonic()
+                    if now_diag - reid_diag["last_at"] >= REID_DIAG_INTERVAL:
+                        reid_diag["last_at"] = now_diag
+                        osnet_state = "loaded" if cross_cam_reid.osnet_available() else "NOT LOADED (see startup log)"
+                        print(f"[ReID-Diag] Cam {camera_id}: OSNet={osnet_state}  faceless_people={len(faceless_people)}  "
+                              f"appearance_extracted={extraction_ok}/{len(faceless_people)}  "
+                              f"candidate_tracks={bridge_candidates}  best_similarity_seen={best_seen_sim:.2f}  "
+                              f"threshold={min_sim:.2f}  bridged={len(used_faceless)}  body_tracking={'ON' if body_tracking_on else 'OFF'}")
+                        if extraction_ok == 0 and faceless_people:
+                            print("[ReID-Diag]   -> No appearance vector could be extracted at all this cycle. "
+                                  "Check the startup log for '[CrossCamReID] OSNet model loaded' - if it instead "
+                                  "says 'No OSNet model file yet', run export_osnet_onnx.py.")
+                        elif bridge_candidates and best_seen_sim < min_sim:
+                            print(f"[ReID-Diag]   -> Best match seen ({best_seen_sim:.2f}) was below the threshold "
+                                  f"({min_sim:.2f}). Lower 'Body/Clothing Match Sensitivity' in Settings -> Tracking "
+                                  "if this should have matched.")
+            # Exclusivity guard: once some track in this frame already carries a real
+            # person's identity (confirmed by face, or bridged just above), no OTHER,
+            # different track may ALSO claim that same identity this cycle. Without this,
+            # a second/unrelated person in similar clothing could appearance-match the
+            # same registered profile and get shown as the SAME authorized person at a
+            # different spot in the video at the same time. Seeded from every track that
+            # already carries a real identity after face-matching/bridging above; grown
+            # below as brand-new tracks claim an identity.
+            # identity_holder_ti maps person_id -> index into `tracks` of whoever
+            # currently holds that identity, so a conflict can be resolved by SOURCE:
+            # a face is hard evidence (someone was actually recognized by their face
+            # this very cycle) and always outranks a body/clothing-only claim, even one
+            # that is already sitting on the identity from a moment ago. A face claim
+            # therefore EVICTS a body-sourced holder (demotes it to Unknown) instead of
+            # being the one rejected.
+            identity_holder_ti = {}
+            for ti_h, t in enumerate(tracks):
+                rid_h = str(t.get("recognized_id") or "").strip()
+                if rid_h and str(t.get("recognized_status") or "").strip().lower() not in ("", "unknown"):
+                    identity_holder_ti[rid_h] = ti_h
+            claimed_identity_ids = set(identity_holder_ti.keys())
+
+            def _is_body_sourced(t):
+                return str(t.get("source") or "").strip().lower() in ("body_reid", "body")
+
+            def _demote_to_unknown(t):
+                t["recognized_name"], t["recognized_id"] = "Unknown", ""
+                t["recognized_status"], t["recognized_similarity"] = "Unknown", 0.0
+            for ti, tr in enumerate(tracks):
+                if ti not in used_tracks:
+                    # A face seen only through head crops is searched at the person-detection
+                    # rate, not on every cycle: skipping a cycle is not a miss (max 1.5 s).
+                    if (tr.get("source") == "head_crop" and not head_crop_state["ran"]
+                            and time.monotonic() - tr.get("last_hit", 0.0) < HEAD_CROP_HOLD_SECONDS):
+                        continue
+                    tr["missed"] += 1
+            for di, det in enumerate(detections):
+                if di in used_dets:
+                    continue
+                tr = {k: float(det[k]) for k in ("x1", "y1", "x2", "y2")}
+                for key in ("x1", "y1", "x2", "y2"):
+                    tr["target_" + key] = float(det[key])
+                tr.update({"id": next_track_id, "score": float(det.get("score", 0.0)),
+                           "liveness": det.get("liveness", "UNKNOWN"),
+                           "live_score": float(det.get("live_score", 0.0)),
+                           "print_score": float(det.get("print_score", 0.0)),
+                           "replay_score": float(det.get("replay_score", 0.0)),
+                           "recognized_name": det.get("recognized_name", "Unknown"),
+                           "recognized_id": det.get("recognized_id", ""),
+                           "recognized_status": det.get("recognized_status", "Unknown"),
+                           "recognized_similarity": float(det.get("recognized_similarity", 0.0)),
+                           "embedding": det.get("embedding"),
+                           "source": det.get("source", "main"), "last_hit": time.monotonic(),
+                           "last_verified_hit": time.monotonic(),  # brand-new track: this cycle's face IS the evidence
+                           "missed": 0})
+                person_box = None  # set below only when an OSNet extraction actually runs this cycle
+                # Same de-duplication as the existing-track branch above: this det/people_full
+                # pair can be scanned for a person box in two places below (OSNet extraction,
+                # then the immediate event-log call) - cache it once per det.
+                _person_box_cache = {"done": False, "value": None}
+                def _cached_person_box_for_det():
+                    if not _person_box_cache["done"]:
+                        _person_box_cache["value"] = _person_box_for_face(det, people_full)
+                        _person_box_cache["done"] = True
+                    return _person_box_cache["value"]
+                # Exclusivity guard (see identity_holder_ti above): a brand-new face
+                # track never gets to SHARE an identity that's already active on some
+                # OTHER track this cycle. A face is hard evidence though, so it wins the
+                # conflict rather than being rejected: if the current holder only got
+                # there via body/clothing matching, evict that holder (demote it to
+                # Unknown) and let this real face claim the identity instead. Only when
+                # the existing holder is ALSO a face-based track (genuine ambiguity -
+                # two live faces recognized as the same registered person at once) does
+                # this new one defer, to avoid flicker on an already-established track.
+                new_rid = str(tr.get("recognized_id") or "").strip()
+                new_status_l = str(tr.get("recognized_status") or "").strip().lower()
+                if new_rid and new_status_l not in ("", "unknown") and new_rid in identity_holder_ti:
+                    holder_tr = tracks[identity_holder_ti[new_rid]]
+                    if _is_body_sourced(holder_tr):
+                        _demote_to_unknown(holder_tr)
+                        identity_holder_ti[new_rid] = None  # reassigned to this new face track below
+                        claimed_identity_ids.discard(new_rid)
+                    else:
+                        det = dict(det, recognized_name="Unknown", recognized_id="", recognized_status="Unknown",
+                                   recognized_similarity=0.0)
+                        tr["recognized_name"], tr["recognized_id"] = "Unknown", ""
+                        tr["recognized_status"], tr["recognized_similarity"] = "Unknown", 0.0
+                        new_rid = ""  # already demoted; don't re-claim below
+                if new_rid and new_status_l not in ("", "unknown") and new_rid not in claimed_identity_ids:
+                    claimed_identity_ids.add(new_rid)
+                    identity_holder_ti[new_rid] = len(tracks)  # this track's index once appended just below
+                # Same gate as the existing-track branch above: OFF means zero extra
+                # CPU, not "computed but ignored".
+                if (det.get("embedding") is not None and cross_cam_reid is not None
+                        and (current_settings.get("cross_cam_reid", "1") == "1"
+                             or current_settings.get("authorized_body_reid", "1") == "1")):
+                    try:
+                        person_box = _cached_person_box_for_det()
+                        tr["appearance"] = (cross_cam_reid.extract_embedding_from_box(frame, person_box)
+                                            if person_box is not None else None)
+                        if tr["appearance"] is None:
+                            tr["appearance"] = cross_cam_reid.extract_embedding(frame, det)
+                        if person_box is None or person_box.get("crowded"):
+                            tr["appearance_crowded"] = True  # replaced by the first clean view later
+                    except Exception:
+                        tr["appearance"] = None
+                next_track_id += 1
+                # If a nearby track was lost between the two lines, continue its pending crossing.
+                if line_orphans:
+                    now_mono = time.monotonic()
+                    ncx, ncy = (tr["x1"] + tr["x2"]) / 2.0, (tr["y1"] + tr["y2"]) / 2.0
+                    nsize = max(1.0, tr["x2"] - tr["x1"], tr["y2"] - tr["y1"])
+                    best_index, best_dist = None, None
+                    for oi, orphan in enumerate(line_orphans):
+                        if now_mono - orphan["lost_at"] > LINE_ORPHAN_SECONDS:
+                            continue
+                        dist = ((orphan["cx"] - ncx) ** 2 + (orphan["cy"] - ncy) ** 2) ** 0.5
+                        if dist <= max(nsize, orphan["size"]) * 3.0 and (best_dist is None or dist < best_dist):
+                            best_index, best_dist = oi, dist
+                    if best_index is not None:
+                        orphan = line_orphans.pop(best_index)
+                        tr["line_pending"] = orphan["pending"]
+                        tr["line_pending_at"] = orphan["pending_at"]
+                tracks.append(tr)
+                tr["ages"], tr["genders"], tr["color_samples"] = [], [], []
+                if current_settings.get("face_recognition", "1") == "1":
+                    if confirm_seconds() <= 0:
+                        tr["event_id"] = record_recognition_event(
+                            camera_id, camera["name"], det, frame,
+                            person_box=_cached_person_box_for_det(),
+                            in_roi=_roi_contains_point(polygon, (det["x1"] + det["x2"]) / 2, (det["y1"] + det["y2"]) / 2))
+                        tr["logged_key"] = (str(det.get("recognized_name") or "Unknown"), str(det.get("recognized_id") or ""),
+                                            str(det.get("recognized_status") or "Unknown"))
+                        tr["last_logged_at"] = time.monotonic()
+                    else:
+                        start_pending(tr)
+                        consider_sample(tr, det)
+                add_age_sample(tr, det)
+                # Continuous profile learning (see _learn_profile_continuously), same
+                # as the existing-track branch above - a brand-new track's very first
+                # cycle is just as valid a chance to catch a clean face+top+bottom view.
+                # Reuses the appearance just extracted a few lines up (if any) - no
+                # extra OSNet inference.
+                _learn_profile_continuously(camera_id, det, person_box, polygon, tr.get("appearance"),
+                                             frame=frame, camera_name=camera["name"])
+            # Brand-new, appearance-only track for a person never recognised by face at
+            # all this cycle (back turned the whole time, mask, etc.). Two things can
+            # happen to them, in order:
+            #   1) Authorized Appearance Re-ID (default ON): their clothing/body is
+            #      checked against the profiles built from REGISTERED people's own past
+            #      face confirmations (match_authorized_appearance). A match reuses that
+            #      person's real name, status and box colour - exactly like a face match
+            #      would - and (if Face Recognition logging is on) logs an event tagged
+            #      match_source='body_reid'. No match is possible for anyone never
+            #      confirmed by face, so an unregistered visitor can never be named here.
+            #   2) Only if that finds no one AND "Track People Without Faces" is
+            #      explicitly ON does this fall back to the old behaviour: a brand-new,
+            #      anonymous B-code from clothing/body alone (assign_body_code).
+            # If this person's face later comes into view, the ordinary IoU/distance
+            # matching at the top of this function picks it up like any other track.
+            body_tracking_on = current_settings.get("body_tracking", "0") == "1"
+            if use_faceless and (authorized_reid_on or body_tracking_on):
+                # Any track that already carries a real identity (Authorized/Blocked),
+                # by its CURRENT box, regardless of whether it matched anything yet this
+                # cycle. A body that falls inside one of these is treated as "probably
+                # still that same track, just hasn't been claimed THIS cycle" rather than
+                # minting a brand-new (anonymous or re-matched) track for it on the spot -
+                # closes a one-cycle race where a degraded/partial appearance sample makes
+                # BOTH the appearance-continuity loop above and the position-only bridge
+                # momentarily miss, which used to let this loop spawn a competing ghost
+                # Unknown/B-code box for an instant before the real track's own continuity
+                # caught back up next cycle.
+                _identified_track_boxes = [
+                    {k: t2.get("target_" + k, t2[k]) for k in ("x1", "y1", "x2", "y2")}
+                    for t2 in tracks
+                    if str(t2.get("recognized_status") or "").strip().lower() not in ("", "unknown")
+                    and str(t2.get("recognized_id") or "").strip()
+                ]
+                for pi, person in enumerate(faceless_people):
+                    if pi in used_faceless:
+                        continue
+                    pcx = (person["x1"] + person["x2"]) / 2.0
+                    pcy = (person["y1"] + person["y2"]) / 2.0
+                    if any(ob["x1"] <= pcx <= ob["x2"] and ob["y1"] <= pcy <= ob["y2"]
+                           for ob in _identified_track_boxes):
+                        continue
+                    appearance = person_appearance.get(pi)
+                    if appearance is None:
+                        continue
+                    # A crowded box's crop also contains its neighbours - possibly the
+                    # authorized person themself - so it can't be NAMED from clothing
+                    # here (it would hand the green box to whoever stands next to them).
+                    # It still gets an anonymous B-code below if body tracking is on, and
+                    # is named as soon as its own face is seen or it steps clear.
+                    person_crowded = bool(person.get("crowded"))
+                    matched_auth = (match_authorized_appearance_verified(appearance, auth_threshold, frame=frame, person_box=person,
+                                                                           camera_id=camera_id, current_settings=current_settings)
+                                    if authorized_reid_on and not person_crowded else None)
+                    if matched_auth is None and authorized_reid_on and identity_orphans and not person_crowded:
+                        # A fresh appearance sample missing the threshold is exactly the
+                        # "sometimes authorized, sometimes Unknown" flicker reported for
+                        # Re-ID tracking: a track that was confirmed authorized a moment
+                        # ago got dropped for a cycle or two (brief occlusion, a missed
+                        # YOLO frame, a step across the Tracking Area boundary) and this
+                        # box is its replacement, being judged all over again on one
+                        # noisy sample. If a recently-lost authorized identity is sitting
+                        # right where this box now is, trust that instead of re-rolling
+                        # the appearance check - see IDENTITY_ORPHAN_SECONDS.
+                        pcx = (person["x1"] + person["x2"]) / 2.0
+                        pcy = (person["y1"] + person["y2"]) / 2.0
+                        psize = max(1.0, person["x2"] - person["x1"], person["y2"] - person["y1"])
+                        best_orphan, best_odist = None, None
+                        for orphan in identity_orphans:
+                            if orphan["person_id"] in claimed_identity_ids:
+                                continue
+                            odist = ((orphan["cx"] - pcx) ** 2 + (orphan["cy"] - pcy) ** 2) ** 0.5
+                            if odist > max(psize, orphan["size"]) * 1.8:
+                                continue
+                            if best_odist is None or odist < best_odist:
+                                best_orphan, best_odist = orphan, odist
+                        if best_orphan is not None:
+                            # Position alone is only proof when THIS is the only body near
+                            # where the identity was lost. With others standing around that
+                            # spot, any of them could be "the box that replaced it".
+                            radius = max(psize, best_orphan["size"]) * 1.8
+                            nearby_bodies = sum(
+                                1 for other in faceless_people
+                                if (((other["x1"] + other["x2"]) / 2.0 - best_orphan["cx"]) ** 2
+                                    + ((other["y1"] + other["y2"]) / 2.0 - best_orphan["cy"]) ** 2) ** 0.5 <= radius)
+                            if nearby_bodies > 1:
+                                best_orphan = None
+                        if best_orphan is not None:
+                            matched_auth = {"person_id": best_orphan["person_id"], "name": best_orphan["name"],
+                                             "status": best_orphan["status"], "similarity": best_orphan["similarity"]}
+                    if matched_auth is not None and matched_auth["person_id"] in claimed_identity_ids:
+                        # That identity already belongs to a different, already-active
+                        # track this cycle (confirmed by face, or body-matched a moment
+                        # earlier). Clothing/body similarity alone is never strong enough
+                        # to say the SAME person is also standing somewhere else, so don't
+                        # mint a second authorized box for them - fall through to
+                        # anonymous/body-code tracking (or nothing) for this box instead.
+                        matched_auth = None
+                    if matched_auth is not None:
+                        tr = {k: float(person[k]) for k in ("x1", "y1", "x2", "y2")}
+                        for key in ("x1", "y1", "x2", "y2"):
+                            tr["target_" + key] = float(person[key])
+                        tr.update({"id": next_track_id, "appearance": appearance,
+                                   "recognized_name": matched_auth["name"],
+                                   "recognized_id": matched_auth["person_id"],
+                                   "recognized_status": matched_auth["status"],
+                                   "recognized_similarity": float(matched_auth["similarity"]),
+                                   "embedding": None, "source": "body_reid",
+                                   "last_hit": time.monotonic(), "last_verified_hit": time.monotonic(),
+                                   "missed": 0,
+                                   "ages": [], "genders": [], "color_samples": []})
+                        next_track_id += 1
+                        tracks.append(tr)
+                        claimed_identity_ids.add(matched_auth["person_id"])
+                        record_global_sighting(matched_auth["person_id"], "known", matched_auth["name"],
+                                                camera_id, camera["name"])
+                        if current_settings.get("face_recognition", "1") == "1":
+                            det = dict(tr, match_source="body_reid", quality=0.5, recognized_band="known")
+                            if confirm_seconds() <= 0:
+                                tr["event_id"] = record_recognition_event(camera_id, camera["name"], det, frame)
+                                tr["logged_key"] = (matched_auth["name"], matched_auth["person_id"], matched_auth["status"])
+                                tr["last_logged_at"] = time.monotonic()
+                            else:
+                                start_pending(tr)
+                                consider_sample(tr, det)
+                        continue  # authorized match found: never also mint an anonymous B-code
+                    if not body_tracking_on:
+                        continue
+                    code = assign_body_code(appearance, camera_id, camera["name"], threshold=min_sim)
+                    if code is None:
+                        continue
+                    tr = {k: float(person[k]) for k in ("x1", "y1", "x2", "y2")}
+                    for key in ("x1", "y1", "x2", "y2"):
+                        tr["target_" + key] = float(person[key])
+                    tr.update({"id": next_track_id, "body_code": code, "appearance": appearance,
+                               "recognized_name": "Unknown", "recognized_id": "", "recognized_status": "Unknown",
+                               "recognized_similarity": 0.0, "embedding": None,
+                               "source": "body", "last_hit": time.monotonic(), "missed": 0,
+                               "ages": [], "genders": [], "color_samples": []})
+                    if authorized_reid_on:
+                        # BODY_REID_RETRY_SECONDS multi-frame consistency window: this
+                        # track's FIRST appearance sample missed the authorized-gallery
+                        # threshold (that's why it's Unknown/B-code here), but a single
+                        # sample can be noisy. Keep giving it fresh, independent chances
+                        # against the SAME threshold (see the fpairs loop above) instead
+                        # of freezing it as Unknown for the rest of its tracked lifetime.
+                        tr["body_reid_retry_until"] = time.monotonic() + BODY_REID_RETRY_SECONDS
+                    next_track_id += 1
+                    tracks.append(tr)
+                    faceless_display[id(person)] = (track_display_color(code), f"Person {code}")
+            now_mono = time.monotonic()
+            for tr in tracks:
+                if tr["missed"] > 2 and tr.get("line_pending"):
+                    line_orphans.append({
+                        "pending": tr["line_pending"], "pending_at": tr.get("line_pending_at", now_mono),
+                        "lost_at": now_mono,
+                        "cx": (tr.get("target_x1", tr["x1"]) + tr.get("target_x2", tr["x2"])) / 2.0,
+                        "cy": (tr.get("target_y1", tr["y1"]) + tr.get("target_y2", tr["y2"])) / 2.0,
+                        "size": max(1.0, tr.get("target_x2", tr["x2"]) - tr.get("target_x1", tr["x1"]),
+                                    tr.get("target_y2", tr["y2"]) - tr.get("target_y1", tr["y1"])),
+                    })
+                # Same idea, for a confirmed identity (not a line-crossing) that is
+                # about to be dropped: remember it briefly so a brand-new body_reid
+                # track in roughly the same spot a moment later doesn't have to win
+                # back the identity purely on one fresh, possibly noisy, appearance
+                # sample (see IDENTITY_ORPHAN_SECONDS).
+                if tr["missed"] > 2:
+                    rid = str(tr.get("recognized_id") or "").strip()
+                    status_l = str(tr.get("recognized_status") or "").strip().lower()
+                    if rid and status_l not in ("", "unknown"):
+                        identity_orphans.append({
+                            "person_id": rid, "name": tr.get("recognized_name", "Unknown"),
+                            "status": tr.get("recognized_status", "Unknown"),
+                            "similarity": float(tr.get("recognized_similarity", 0.0)),
+                            "lost_at": now_mono,
+                            "cx": (tr.get("target_x1", tr["x1"]) + tr.get("target_x2", tr["x2"])) / 2.0,
+                            "cy": (tr.get("target_y1", tr["y1"]) + tr.get("target_y2", tr["y2"])) / 2.0,
+                            "size": max(1.0, tr.get("target_x2", tr["x2"]) - tr.get("target_x1", tr["x1"]),
+                                        tr.get("target_y2", tr["y2"]) - tr.get("target_y1", tr["y1"])),
+                        })
+            line_orphans = [o for o in line_orphans if now_mono - o["lost_at"] <= LINE_ORPHAN_SECONDS][-50:]
+            identity_orphans = [o for o in identity_orphans
+                                 if now_mono - o["lost_at"] <= IDENTITY_ORPHAN_SECONDS][-50:]
+            # Pending events: log when the confirmation time is over, or when the person
+            # leaves early but was seen in enough frames (quick passers are not lost).
+            wait = confirm_seconds()
+            for tr in tracks:
+                pending = tr.get("pending")
+                if not pending:
+                    continue
+                if tr["missed"] > 2:
+                    if pending["samples"] >= EVENT_MIN_SAMPLES_ON_EXIT:
+                        finalize_pending(tr)
+                    else:
+                        tr.pop("pending", None)  # one-frame flicker: probably not a real face
+                elif now_mono - pending["since"] >= wait:
+                    # Every frame so far was "uncertain" (too far / blurred to judge):
+                    # keep watching a little longer for one clear frame before deciding.
+                    if (pending.get("decisive", 1) == 0 and pending.get("uncertain", 0) > 0
+                            and now_mono - pending["since"] < wait + UNDECIDED_EXTRA_SECONDS):
+                        continue
+                    finalize_pending(tr)
+            tracks = [tr for tr in tracks if tr["missed"] <= 2]
+
+            # DUPLICATE_MERGE_INTERVAL_SECONDS safety net: see the constant's comment.
+            now_dup = time.monotonic()
+            if now_dup - last_dup_merge_at >= DUPLICATE_MERGE_INTERVAL_SECONDS:
+                last_dup_merge_at = now_dup
+                by_identity = {}
+                for tr in tracks:
+                    rid = str(tr.get("recognized_id") or "").strip()
+                    status_l = str(tr.get("recognized_status") or "").strip().lower()
+                    if not rid or status_l in ("", "unknown"):
+                        continue
+                    by_identity.setdefault(rid, []).append(tr)
+                dropped_ids = set()
+                for rid, group in by_identity.items():
+                    if len(group) <= 1:
+                        continue
+                    # Keep the track object that's been alive longest (lowest numeric
+                    # id = created first) as the identity anchor - minimizes churn in
+                    # the UI/event log - but pull its displayed position from whichever
+                    # duplicate was matched most recently, so the surviving single box
+                    # reflects where the person actually is right now, not a stale spot.
+                    group.sort(key=lambda t: t.get("id", 0))
+                    keeper = group[0]
+                    freshest = max(group, key=lambda t: t.get("last_hit", 0.0))
+                    if freshest is not keeper:
+                        for k in ("x1", "y1", "x2", "y2", "target_x1", "target_y1", "target_x2", "target_y2"):
+                            if k in freshest:
+                                keeper[k] = freshest[k]
+                    keeper["missed"] = min(t.get("missed", 0) for t in group)
+                    keeper["last_hit"] = max(t.get("last_hit", 0.0) for t in group)
+                    keeper["last_verified_hit"] = max(t.get("last_verified_hit", 0.0) for t in group)
+                    for dup in group:
+                        if dup is keeper:
+                            continue
+                        dropped_ids.add(id(dup))
+                        if dup.get("appearance") is not None and cross_cam_reid is not None:
+                            keeper["appearance"] = cross_cam_reid.blend_embeddings(
+                                keeper.get("appearance"), dup["appearance"])
+                if dropped_ids:
+                    tracks = [tr for tr in tracks if id(tr) not in dropped_ids]
+
+        def get_smoothed_boxes(frame_width, frame_height):
+            result = []
+            for tr in tracks:
+                # Adaptive smoothing: stabilize small detector jitter but quickly follow fast movement.
+                old_cx = (tr["x1"] + tr["x2"]) / 2.0
+                old_cy = (tr["y1"] + tr["y2"]) / 2.0
+                target_cx = (tr["target_x1"] + tr["target_x2"]) / 2.0
+                target_cy = (tr["target_y1"] + tr["target_y2"]) / 2.0
+                movement = ((target_cx - old_cx) ** 2 + (target_cy - old_cy) ** 2) ** 0.5
+                box_size = max(1.0, tr["target_x2"] - tr["target_x1"],
+                               tr["target_y2"] - tr["target_y1"])
+                if movement > box_size * 0.65:
+                    pos_alpha = 0.95  # fast movement: follow the face almost immediately
+                elif movement > box_size * 0.12:
+                    pos_alpha = 0.80  # normal movement: snappier than before (was 0.72)
+                else:
+                    pos_alpha = 0.58  # small movement: was 0.42 - that lagged noticeably behind
+                                       # ordinary walking pace; still damps true single-pixel jitter
+                # Position and size are smoothed SEPARATELY. A face-box<->full-person-box
+                # handoff (Authorized Appearance Re-ID / "Track People Without Faces"
+                # bridging a track onto the much bigger YOLO person box, or back) is mainly
+                # a SIZE jump - slowing the WHOLE box down for that (as this used to do, via
+                # one shared alpha for x1/y1/x2/y2) made the box visibly lag behind/mismatch
+                # the person's actual position while they kept moving during the few frames
+                # it took to resize. Now only the SIZE eases in gently; the box's CENTER
+                # still tracks the real target at pos_alpha, so it stays aligned on the
+                # person the whole time, and only its width/height grow or shrink smoothly.
+                old_w = max(1.0, tr["x2"] - tr["x1"])
+                old_h = max(1.0, tr["y2"] - tr["y1"])
+                target_w = max(1.0, tr["target_x2"] - tr["target_x1"])
+                target_h = max(1.0, tr["target_y2"] - tr["target_y1"])
+                size_ratio = max(target_w / old_w, target_h / old_h, old_w / target_w, old_h / target_h)
+                size_alpha = 0.25 if size_ratio > 1.6 else pos_alpha
+                new_cx = old_cx + pos_alpha * (target_cx - old_cx)
+                new_cy = old_cy + pos_alpha * (target_cy - old_cy)
+                new_w = old_w + size_alpha * (target_w - old_w)
+                new_h = old_h + size_alpha * (target_h - old_h)
+                tr["x1"], tr["x2"] = new_cx - new_w / 2.0, new_cx + new_w / 2.0
+                tr["y1"], tr["y2"] = new_cy - new_h / 2.0, new_cy + new_h / 2.0
+                x1 = max(0, min(frame_width - 1, int(round(tr["x1"]))))
+                y1 = max(0, min(frame_height - 1, int(round(tr["y1"]))))
+                x2 = max(x1 + 1, min(frame_width - 1, int(round(tr["x2"]))))
+                y2 = max(y1 + 1, min(frame_height - 1, int(round(tr["y2"]))))
+                result.append({"x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                               "score": tr.get("score", 0.0), "track_id": tr["id"],
+                               "liveness": tr.get("liveness", "UNKNOWN"),
+                               "live_score": tr.get("live_score", 0.0),
+                               "print_score": tr.get("print_score", 0.0),
+                               "replay_score": tr.get("replay_score", 0.0),
+                               "recognized_name": tr.get("recognized_name", "Unknown"),
+                               "recognized_id": tr.get("recognized_id", ""),
+                               "recognized_status": tr.get("recognized_status", "Unknown"),
+                               "recognized_similarity": tr.get("recognized_similarity", 0.0)})
+            return result
+
+        hw_state = {"use_hw": VIDEO_HW_DECODE, "hw_open": False, "frames_since_open": 0}
+
+        def open_rtsp_capture():
+            """Open one FFmpeg RTSP capture with bounded timeouts.
+
+            Hardware (GPU) video decoding is tried first when enabled; if the
+            OpenCV/FFmpeg build or driver cannot use it, the normal CPU decoder is used.
+            """
+            attempts = []
+            hw_params = _hw_decode_params() if hw_state["use_hw"] else None
+            if hw_params:
+                attempts.append(("hardware", hw_params))
+            attempts.append(("software", None))
+            for mode, params in attempts:
+                new_cap = cv2.VideoCapture()
+                try:
+                    if params is None:
+                        new_cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000)
+                        new_cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000)
+                    new_cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                except Exception:
+                    pass
+                try:
+                    opened = (new_cap.open(rtsp_url, cv2.CAP_FFMPEG, params) if params is not None
+                              else new_cap.open(rtsp_url, cv2.CAP_FFMPEG))
+                    if opened and new_cap.isOpened():
+                        accel = 0
+                        if mode == "hardware":
+                            try:
+                                accel = int(new_cap.get(cv2.CAP_PROP_HW_ACCELERATION))
+                            except Exception:
+                                accel = 0
+                        # accel 0 = OpenCV found no hardware decoder and is decoding on the CPU.
+                        hw_state["hw_open"] = accel > 0
+                        hw_state["frames_since_open"] = 0
+                        if accel > 0:
+                            names = {1: "any", 2: "D3D11", 3: "VAAPI", 4: "MFX"}
+                            print(f"[CameraStream {camera_id}] Video decode: hardware ({names.get(accel, accel)})")
+                        elif mode == "hardware":
+                            print(f"[CameraStream {camera_id}] Video decode: software (CPU) - no hardware decoder available")
+                        else:
+                            print(f"[CameraStream {camera_id}] Video decode: software (CPU)")
+                        return new_cap
+                except Exception as open_exc:
+                    print(f"[CameraStream {camera_id}] RTSP open error ({mode}): {open_exc}")
+                try:
+                    new_cap.release()
+                except Exception:
+                    pass
+            return None
+
+        stop_reader = __import__("threading").Event()
+        new_frame_event = __import__("threading").Event()
+        frame_lock = __import__("threading").Lock()
+        latest_frame = {"frame": None, "sequence": 0}
+        reader_thread = None
+
+        def camera_reader():
+            """Continuously read RTSP independently of slower AI/JPEG processing."""
+            nonlocal cap
+            retry_delay = 0.5
+            while not stop_reader.is_set():
+                if cap is None:
+                    cap = open_rtsp_capture()
+                    if cap is None:
+                        print(f"[CameraStream {camera_id}] RTSP open failed; retrying in {retry_delay:.1f}s")
+                        stop_reader.wait(retry_delay)
+                        retry_delay = min(3.0, retry_delay * 1.5)
+                        continue
+                    print(f"[CameraStream {camera_id}] RTSP connected")
+                    worker.set_connected(True)
+                    retry_delay = 0.5
+                try:
+                    ok, captured = cap.read()
+                except Exception as read_exc:
+                    print(f"[CameraStream {camera_id}] RTSP read error: {read_exc}")
+                    ok, captured = False, None
+                if not ok or captured is None or getattr(captured, "size", 0) == 0:
+                    print(f"[CameraStream {camera_id}] Frame read failed; reconnecting")
+                    worker.set_connected(False)
+                    if hw_state["hw_open"] and hw_state["frames_since_open"] == 0:
+                        # Hardware decoder opened but produced no frames: use the CPU decoder from now on.
+                        hw_state["use_hw"] = False
+                        print(f"[CameraStream {camera_id}] Hardware decode gave no frames; switching to software decode")
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                    cap = None
+                    stop_reader.wait(retry_delay)
+                    retry_delay = min(3.0, retry_delay * 1.5)
+                    continue
+                retry_delay = 0.5
+                hw_state["frames_since_open"] += 1
+                with frame_lock:
+                    latest_frame["frame"] = captured
+                    latest_frame["sequence"] += 1
+                worker.set_raw_frame(captured)
+                new_frame_event.set()
+
+        try:
+            # TCP and low-latency FFmpeg options are retained for compatibility.
+            os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay")
+            reader_thread = __import__("threading").Thread(
+                target=camera_reader, name=f"CameraReader-{camera_id}", daemon=True
+            )
+            reader_thread.start()
+            last_sequence = 0
+            last_frame_at = time.monotonic()
+            while not stop_reader.is_set():
+                if worker.stop_event.is_set():
+                    break
+                with frame_lock:
+                    sequence = latest_frame["sequence"]
+                    captured_frame = latest_frame["frame"]
+                if captured_frame is None or sequence == last_sequence:
+                    if tracks and time.monotonic() - last_frame_at > 3.0:
+                        flush_pending_events("camera stopped sending frames")
+                    new_frame_event.wait(0.1)
+                    new_frame_event.clear()
+                    continue
+                last_sequence = sequence
+                last_frame_at = time.monotonic()
+                now = time.monotonic()
+                due_detect = now - last_detect_at >= detect_interval
+                has_viewers = worker.viewer_count() > 0
+                due_output = has_viewers and now - last_output_at >= output_interval
+                recording_clip = int(camera_id) in ACTIVE_EVENT_VIDEOS
+                if not (due_detect or due_output or recording_clip):
+                    # Nothing needs this frame (no detection, browser output or clip due),
+                    # so skip the full-resolution copy and processing.
+                    continue
+                # Work on a copy because overlays modify the frame in-place.
+                frame = captured_frame.copy()
+                frame_index += 1
+                # Do not copy every camera frame into an unused history buffer.
+                # This avoids repeated full-resolution allocations on each stream.
+                update_active_event_video(camera_id, frame)
+                if now - cached_at >= 1.0:
+                    current_settings, roi_points, count_lines = read_runtime_config()
+                    cached_at = now
+
+                detection_enabled = current_settings.get("face_detection", "1") == "1"
+                area_mode = current_settings.get("detection_area", "ROI Only")
+                if not detection_enabled:
+                    last_detections = []
+                    tracks = []
+                elif detect_faces is not None and draw_detections is not None and (area_mode == "Full Frame" or len(roi_points) >= 3):
+                    # Run detection at a fixed rate (DETECTION_FPS) instead of every Nth frame,
+                    # so a 25/30 fps camera does not trigger more inference than needed.
+                    # Tracking/interpolation continues on intervening frames.
+                    if due_detect:
+                        # Advance on a fixed schedule so the average rate matches DETECTION_FPS
+                        # even when camera frames do not line up exactly with the interval.
+                        last_detect_at = max(last_detect_at + detect_interval, now - detect_interval * 0.5)
+                        try:
+                            threshold = max(0.10, min(0.99, float(current_settings.get("confidence", "0.40"))))
+                        except (TypeError, ValueError):
+                            threshold = 0.30
+                        try:
+                            min_face_size = max(10, int(current_settings.get("min_person_size", "50")))
+                        except (TypeError, ValueError):
+                            min_face_size = 50
+
+                        height, width = frame.shape[:2]
+                        # The ROI polygon (drawn on the Admin Dashboard Live View), built once
+                        # per cycle and shared by BOTH area settings below: "Face Detection
+                        # Area" (Detection tab) gates FACES, "Tracking Area" (Tracking tab)
+                        # gates person/body detection and Re-ID - two independent selections
+                        # over the SAME drawn shape, so an admin can e.g. search faces only in
+                        # a doorway ROI while tracking bodies across the whole frame, or vice
+                        # versa.
+                        polygon = None
+                        if len(roi_points) >= 3:
+                            import numpy as np
+                            polygon = np.array([
+                                [int(max(0, min(width - 1, float(pt["x"]) * width))),
+                                 int(max(0, min(height - 1, float(pt["y"]) * height)))]
+                                for pt in roi_points
+                            ], dtype=np.int32)
+                        # Smaller inference frames reduce CPU load on older CPUs.
+                        infer_width = min(640, width)
+                        scale = infer_width / float(width)
+                        infer_frame = cv2.resize(frame, (infer_width, max(1, int(height * scale))), interpolation=cv2.INTER_AREA) if width > infer_width else frame
+                        check_liveness = current_settings.get("anti_spoofing", "0") == "1"
+                        found = detect_faces(infer_frame, confidence_threshold=threshold, check_liveness=check_liveness)
+
+                        # YOLO11n person detection (box + mask) at a lower rate than face detection.
+                        people = None  # None = not run this cycle
+                        person_active = (detect_people is not None and current_settings.get("person_detection", "0") == "1"
+                                         and person_model_path is not None and bool(person_model_path()))
+                        if person_active:
+                            try:
+                                person_fps = max(1.0, min(10.0, float(current_settings.get("person_fps", "3"))))
+                            except (TypeError, ValueError):
+                                person_fps = 3.0
+                            if now - last_people_at >= 1.0 / person_fps:
+                                last_people_at = now
+                                people = detect_people(infer_frame)
+                                inv = 1.0 / scale
+                                people_full = [_scale_person_box(p, inv) for p in people]
+                                _mark_crowded_people(people_full)
+                        else:
+                            people_full = []
+                        # "Tracking Area" (Settings -> Tracking): where person/body detection
+                        # and Re-ID (OSNet) is allowed to see anyone at all - independent of
+                        # "Face Detection Area" above, which only ever gates FACES and only
+                        # ever keeps what's INSIDE its ROI. "Outside ROI" here is deliberately
+                        # the opposite: it EXCLUDES the drawn shape and tracks everyone else -
+                        # e.g. a doorway ROI is used for close-up face checks, and "Outside ROI"
+                        # keeps body/clothing tracking from double-working that same zone, only
+                        # covering the rest of the frame. With "Outside ROI" picked but no shape
+                        # drawn yet, there is nothing to exclude, so everyone is tracked (same as
+                        # "Full Area") rather than going blind.
+                        tracking_area_mode = current_settings.get("tracking_area", "Full Area")
+                        if tracking_area_mode == "Outside ROI" and polygon is not None:
+                            people_full = [
+                                p for p in people_full
+                                if cv2.pointPolygonTest(
+                                    polygon, (int((p["x1"] + p["x2"]) / 2), int((p["y1"] + p["y2"]) / 2)), False) < 0
+                            ]
+
+                        # Appearance colour samples on the small frame (cheap).
+                        # Person detection ON: colours come from the person mask (sampled every person run).
+                        # Person detection OFF: background model (MOG2), faces sampled every 2nd cycle.
+                        if person_active and sample_clothes_person is not None and current_settings.get("appearance_analysis", "1") == "1":
+                            if people is not None and found:
+                                try:
+                                    for face in found:
+                                        person = match_face_to_person(face, people)
+                                        if person is not None:
+                                            face["color_sample"] = sample_clothes_person(infer_frame, person, face)
+                                except Exception as app_exc:
+                                    print(f"[Appearance] Person sampling failed: {app_exc}")
+                        elif sample_clothes is not None and current_settings.get("appearance_analysis", "1") == "1":
+                            try:
+                                if bg_model is None:
+                                    bg_model = cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=25, detectShadows=True)
+                                fg_mask = bg_model.apply(infer_frame)
+                                appearance_cycle += 1
+                                if found and appearance_cycle % 2 == 0:
+                                    for face in found:
+                                        face["color_sample"] = sample_clothes(infer_frame, face, fg_mask)
+                            except Exception as app_exc:
+                                print(f"[Appearance] Sampling failed: {app_exc}")
+
+                        try:
+                            recognition_threshold = max(0.25, min(0.80, float(current_settings.get("recognition_threshold", "0.42"))))
+                        except (TypeError, ValueError):
+                            recognition_threshold = 0.42
+                        uncertain_margin = (distant_faces.parse_margin(current_settings.get("uncertain_margin", "0.12"))
+                                            if distant_faces is not None else 0.0)
+                        recognition_on = current_settings.get("face_recognition", "1") == "1" and recognize_embedding is not None
+
+                        def recognize_face(face):
+                            """Name / status for one face, plus its band: known / uncertain / unknown.
+
+                            known     = similarity >= threshold (same rule as before)
+                            uncertain = just below it (inside the margin): looks like a registered
+                                        person but not clearly; it does not vote as a stranger
+                            unknown   = clearly not anyone registered
+                            """
+                            try:
+                                if recognize_best_match is not None:
+                                    best = recognize_best_match(face.get("embedding"))
+                                    similarity = float(best["similarity"]) if best else 0.0
+                                    if distant_faces is not None:
+                                        band = distant_faces.classify_band(similarity, recognition_threshold, uncertain_margin)
+                                    else:
+                                        band = "known" if best and similarity >= recognition_threshold else "unknown"
+                                    match = best if band == "known" else None
+                                else:
+                                    match = recognize_embedding(face.get("embedding"), threshold=recognition_threshold)
+                                    similarity = float(match["similarity"]) if match else 0.0
+                                    band = "known" if match else "unknown"
+                                face.update({
+                                    "recognized_name": match["name"] if match else "Unknown",
+                                    "recognized_id": match["person_id"] if match else "",
+                                    "recognized_status": match["status"] if match else "Unknown",
+                                    "recognized_similarity": similarity if match else 0.0,
+                                    "recognized_band": band,
+                                    "candidate_similarity": similarity,
+                                    # Closest registered person even when NOT a match - lets
+                                    # distant_faces.holds_identity() check that an "uncertain"
+                                    # face actually resembles the track's own identity.
+                                    "candidate_id": (best or {}).get("person_id", "") if recognize_best_match is not None else "",
+                                })
+                            except Exception as exc:
+                                print(f"[FaceRecognition] Match failed: {exc}")
+                                face.update({"recognized_name":"Unknown","recognized_id":"",
+                                             "recognized_status":"Unknown","recognized_similarity":0.0,
+                                             "recognized_band":"unknown","candidate_similarity":0.0})
+
+                        if recognition_on:
+                            for face in found:
+                                recognize_face(face)
+                        # Map small-frame boxes back to source-frame coordinates.
+                        inv_scale = 1.0 / scale
+                        scaled = []
+                        for face in found:
+                            item = dict(face)
+                            for key in ("x1", "y1", "x2", "y2"):
+                                item[key] = int(round(item[key] * inv_scale))
+                            if item.get("kps"):
+                                item["kps"] = [[float(p[0]) * inv_scale, float(p[1]) * inv_scale] for p in item["kps"]]
+                            scaled.append(item)
+
+                        # Distant face boost: a face too small for the shrunk inference frame is
+                        # searched again in an enlarged head crop taken from the FULL-RESOLUTION
+                        # frame. All crops of this cycle are tiled into one 640x480 image, so the
+                        # face model runs only once. Runs at the person-detection rate.
+                        head_crop_state["ran"] = (distant_faces is not None and people is not None
+                                                  and current_settings.get("head_crop_faces", "1") == "1")
+                        if (distant_faces is not None and people is not None and people_full
+                                and current_settings.get("head_crop_faces", "1") == "1"):
+                            try:
+                                mosaic, tiles = distant_faces.build_head_mosaic(
+                                    frame, people_full, existing_faces=scaled, face_in_person=face_in_person)
+                                if mosaic is not None:
+                                    crop_found = detect_faces(mosaic, confidence_threshold=threshold, check_liveness=False)
+                                    recovered = distant_faces.map_mosaic_faces(crop_found, tiles, existing_faces=scaled)
+                                    if recognition_on:
+                                        for face in recovered:
+                                            recognize_face(face)
+                                    scaled.extend(recovered)
+                            except Exception as crop_exc:
+                                print(f"[DistantFaces] Head-crop search failed: {crop_exc}")
+
+                        # `polygon` (the ROI shape, if drawn) was already built once above,
+                        # right after this cycle's frame dimensions were read - shared with
+                        # the "Tracking Area" filtering done right after people_full, above.
+                        filtered = []
+                        for face in scaled:
+                            x1, y1, x2, y2 = face["x1"], face["y1"], face["x2"], face["y2"]
+                            size_limit = min_face_size
+                            if face.get("source") == "head_crop" and distant_faces is not None:
+                                # Recovered far faces are allowed to be smaller; they vote with less weight.
+                                size_limit = min(min_face_size, distant_faces.HEAD_MIN_FACE_PX)
+                            if max(x2 - x1, y2 - y1) < size_limit:
+                                continue
+                            if area_mode != "Full Frame":
+                                if polygon is None:
+                                    continue
+                                cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
+                                if cv2.pointPolygonTest(polygon, (cx, cy), False) < 0:
+                                    continue
+                            face["quality"] = face_quality(frame, face, polygon if area_mode != "Full Frame" else None)
+                            filtered.append(face)
+                        last_detections = filtered
+                        # YOLO person boxes with no face in them this cycle (back turned, hood,
+                        # mask) - candidates for bridging a track by body/clothing (OSNet)
+                        # alone when the face that was tracking it disappears.
+                        faceless_people = []
+                        if people_full and face_in_person is not None:
+                            faceless_people = [p for p in people_full
+                                                if not any(face_in_person(f_, p) is not None for f_ in last_detections)]
+                        update_tracks(last_detections, faceless_people)
+                        # Re-log a person who stays in view. The first event is logged once
+                        # (with the confirmation / best frame); after that, an identified
+                        # person who keeps standing in front of the camera is logged again
+                        # every event_relog_seconds, so the table keeps updating instead of
+                        # showing them only once per visit. record_recognition_event applies
+                        # the same per-identity cooldown, so this never double-logs.
+                        relog = relog_seconds()
+                        if relog > 0 and frame is not None and current_settings.get("face_recognition", "1") == "1":
+                            now_relog = time.monotonic()
+                            for tr in tracks:
+                                if tr.get("missed", 0) > 0 or tr.get("pending") or not tr.get("last_logged_at"):
+                                    continue
+                                name_l = str(tr.get("recognized_name") or "Unknown").strip().lower()
+                                uid_l = str(tr.get("recognized_id") or "").strip().lower()
+                                if name_l in ("", "unknown", "none", "null") and not re.fullmatch(r"u\d+", uid_l):
+                                    continue  # never-identified face: do not spam the log
+                                if now_relog - tr.get("last_logged_at", 0.0) < relog:
+                                    continue
+                                relog_det = {k: tr[k] for k in ("x1", "y1", "x2", "y2")}
+                                relog_det["recognized_name"] = tr.get("recognized_name", "Unknown")
+                                relog_det["recognized_id"] = tr.get("recognized_id", "")
+                                relog_det["recognized_status"] = tr.get("recognized_status", "Unknown")
+                                relog_det["embedding"] = tr.get("embedding")
+                                # Carry the person's age / gender (from the frames already seen)
+                                # onto the re-logged event so it is as complete as the first one.
+                                if tr.get("ages"):
+                                    _a = sorted(int(a) for a in tr["ages"])
+                                    relog_det["age"] = _a[len(_a) // 2]
+                                _gl = {}
+                                for _it in tr.get("genders", []):
+                                    _lbl, _w = (_it[0], _it[1]) if isinstance(_it, (list, tuple)) else (_it, 1.0)
+                                    _gl[_lbl] = _gl.get(_lbl, 0.0) + float(_w)
+                                if _gl:
+                                    relog_det["gender"] = "M" if max(_gl, key=_gl.get) == "Male" else "F"
+                                new_ev = record_recognition_event(
+                                    camera_id, camera["name"], relog_det, frame,
+                                    person_box=_person_box_for_face(relog_det, people_full)
+                                    if tr.get("source") != "body_reid" else None,
+                                    in_roi=_roi_contains_point(
+                                        polygon, (relog_det["x1"] + relog_det["x2"]) / 2, (relog_det["y1"] + relog_det["y2"]) / 2))
+                                tr["last_logged_at"] = now_relog
+                                if new_ev:
+                                    tr["event_id"] = new_ev
+                    # Draw the smoothed, tracked coordinates on every output frame.
+                    smoothed_faces = get_smoothed_boxes(frame.shape[1], frame.shape[0])
+                    # People without a visible face (back turned, hood, mask) get a thin purple box.
+                    if people_full and current_settings.get("person_boxes", "1") == "1":
+                        body_tracking_on = current_settings.get("body_tracking", "0") == "1"
+                        for person in people_full:
+                            # Same rule the appearance code uses: a face box inside this person box.
+                            has_face = face_in_person is not None and any(
+                                face_in_person(f_, person) is not None for f_ in smoothed_faces)
+                            # With "Track People Without Faces" ON, update_tracks() already
+                            # worked out this faceless person's body code this cycle - give
+                            # them that code's own colour and a numbered label instead of the
+                            # plain "Person (no face)" every faceless box used to share.
+                            display = None if has_face else faceless_display.get(id(person))
+                            if has_face:
+                                color, label = (200, 120, 150), None
+                            elif display is not None:
+                                color, label = display
+                            elif body_tracking_on:
+                                # A code has not been assigned to this box YET this cycle (just
+                                # appeared, or this frame's appearance match missed the threshold)
+                                # - "Track People Without Faces" is ON, so the plain "Person (no
+                                # face)" text would be misleading (it looks tracked, briefly isn't).
+                                # Show the box with no text instead of that label.
+                                color, label = (220, 80, 200), None
+                            else:
+                                color, label = (220, 80, 200), "Person (no face)"
+                            cv2.rectangle(frame, (person["x1"], person["y1"]), (person["x2"], person["y2"]), color, 1, cv2.LINE_AA)
+                            if label:
+                                (tw, th), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+                                ty = max(0, person["y1"])
+                                cv2.rectangle(frame, (person["x1"], ty), (person["x1"] + tw + 8, ty + th + base + 6), color, -1)
+                                cv2.putText(frame, label, (person["x1"] + 4, ty + th + 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                                            (255, 255, 255), 1, cv2.LINE_AA)
+                    # Overlay behavior follows the three independent dashboard settings.
+                    # Face detection only: light-green box, no text.
+                    recognition_on = current_settings.get("face_recognition", "1") == "1"
+                    anti_spoof_on = current_settings.get("anti_spoofing", "0") == "1"
+                    for face in smoothed_faces:
+                        x1, y1, x2, y2 = (int(face[k]) for k in ("x1", "y1", "x2", "y2"))
+                        name = str(face.get("recognized_name", "Unknown"))
+                        status = str(face.get("recognized_status", "Unknown")).strip().lower()
+                        live_state = str(face.get("liveness", "UNKNOWN")).upper()
+
+                        # Default detection-only color: light green.
+                        box_color = (144, 238, 144)  # light green in BGR
+                        top_left_label = ""
+                        top_right_label = ""
+
+                        if recognition_on:
+                            if status == "blocked":
+                                box_color = (0, 0, 255)       # red
+                                top_left_label = "Blocked"
+                            elif name.lower() == "unknown" or status in ("unknown", "not found", ""):
+                                box_color = (0, 165, 255)     # orange
+                                top_left_label = "Unknown"
+                            else:
+                                box_color = (0, 200, 0)       # green
+                                pid = str(face.get("recognized_id", "")).strip()
+                                top_left_label = f"{name} ({pid})" if pid else name
+
+                        # Anti-spoof status is shown at the top-right only when enabled.
+                        if anti_spoof_on:
+                            if live_state == "LIVE":
+                                top_right_label = "LIVE"
+                                if not recognition_on:
+                                    box_color = (0, 200, 0)
+                            elif live_state == "SPOOF":
+                                top_right_label = "SPOOF"
+                                if not recognition_on:
+                                    box_color = (0, 0, 255)
+
+                        cv2.rectangle(frame, (x1, y1), (x2, y2), box_color, 2, cv2.LINE_AA)
+
+                        def draw_tag(text, x, y, color, align_right=False):
+                            if not text:
+                                return
+                            font = cv2.FONT_HERSHEY_SIMPLEX
+                            scale, thickness = 0.55, 2
+                            (tw, th), baseline = cv2.getTextSize(text, font, scale, thickness)
+                            left = max(0, x - tw if align_right else x)
+                            top = max(0, y)
+                            bottom = min(frame.shape[0] - 1, top + th + baseline + 8)
+                            right = min(frame.shape[1] - 1, left + tw + 10)
+                            cv2.rectangle(frame, (left, top), (right, bottom), color, -1)
+                            cv2.putText(frame, text, (left + 5, top + th + 3), font,
+                                        scale, (255, 255, 255), thickness, cv2.LINE_AA)
+
+                        # Tags sit inside the top edge of the bounding box.
+                        if top_left_label:
+                            draw_tag(top_left_label, x1, y1, box_color)
+                        if top_right_label:
+                            draw_tag(top_right_label, x2, y1, (0, 200, 0) if top_right_label == "LIVE" else (0, 0, 220), True)
+                else:
+                    last_detections = []
+                    tracks = []
+
+                # ESP32 output: Authorized=green, Blocked=red, all other cases=both OFF.
+                # If anti-spoofing is enabled, only a LIVE face can activate an LED.
+                if (current_settings.get("face_detection", "1") != "1"
+                        or current_settings.get("face_recognition", "1") != "1"):
+                    set_esp32_led("UNKNOWN")
+                else:
+                    anti_spoof_enabled = current_settings.get("anti_spoofing", "0") == "1"
+                    valid_statuses = []
+                    for tracked_face in tracks:
+                        live_state = str(tracked_face.get("liveness", "UNKNOWN")).upper()
+                        if anti_spoof_enabled and live_state != "LIVE":
+                            continue
+                        # LEDs react to the immediate recognition result, so they turn green /
+                        # red the moment a face is recognized as Authorized / Blocked - they no
+                        # longer wait for the event-confirmation window. (The event LOG still
+                        # uses the confirmed result.) The recognition threshold already keeps a
+                        # far / blurred frame as "Unknown", so it will not flash a colour.
+                        face_name = str(tracked_face.get("recognized_name", "Unknown")).strip().lower()
+                        face_status = str(tracked_face.get("recognized_status", "Unknown")).strip().upper()
+                        if face_name in ("", "unknown", "none", "null"):
+                            continue
+                        if face_status == "BLOCKED" or face_status in ("DENIED", "UNAUTHORIZED"):
+                            valid_statuses.append("BLOCKED")
+                        elif face_status == "AUTHORIZED":
+                            valid_statuses.append("AUTHORIZED")
+
+                    # Fail-safe priority: a blocked live face takes priority over authorized.
+                    if "BLOCKED" in valid_statuses:
+                        trigger_blocked_alarm()   # start the alarm on a blocked face
+                        set_esp32_led("BLOCKED")
+                    elif "AUTHORIZED" in valid_statuses:
+                        clear_blocked_alarm()
+                        set_esp32_led("AUTHORIZED")
+                    else:
+                        clear_blocked_alarm()
+                        set_esp32_led("UNKNOWN")
+
+                # Limit only browser output, not camera reading or scheduled detection.
+                # This avoids spending CPU encoding frames faster than the UI needs.
+                output_now = time.monotonic()
+                if not has_viewers or output_now - last_output_at < output_interval:
+                    continue
+                last_output_at = output_now
+
+                # Reduce JPEG/resize workload for smoother browser streaming; camera source resolution is unchanged.
+                height, width = frame.shape[:2]
+                if width > 960:
+                    frame = cv2.resize(frame, (960, max(1, int(height * 960 / width))), interpolation=cv2.INTER_AREA)
+                encoded, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 60])
+                if not encoded:
+                    continue
+                worker.publish(jpg.tobytes())
+        except Exception as exc:
+            print(f"[CameraStream {camera_id}] Stream error: {exc}")
+        finally:
+            flush_pending_events("camera pipeline stopped")
+            worker.set_connected(False)
+            stop_reader.set()
+            if reader_thread is not None and reader_thread.is_alive():
+                reader_thread.join(timeout=1.5)
+            with EVENT_VIDEO_LOCK:
+                active_video = ACTIVE_EVENT_VIDEOS.pop(int(camera_id), None)
+                if active_video:
+                    try:
+                        active_video["writer"].release()
+                    except Exception:
+                        pass
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+
+    run()
+
+# ---------------- Background camera workers ----------------
+import threading as _threading
+
+
+class CameraWorker(_threading.Thread):
+    """Runs one camera's full pipeline in the background, independent of browsers.
+
+    Dashboards are only viewers: they receive the latest annotated JPEG. Opening
+    more dashboards does not add RTSP connections, decoding or AI inference, and
+    closing every dashboard does not stop detection, events, counting or ESP32 output.
+    """
+
+    def __init__(self, camera_id, name, rtsp_url):
+        super().__init__(name=f"CameraWorker-{camera_id}", daemon=True)
+        self.camera_id = int(camera_id)
+        self.name = name or f"Camera {camera_id}"
+        self.rtsp_url = rtsp_url
+        self.stop_event = _threading.Event()
+        self.connected = False
+        self.started_at = time.time()
+        self._cond = _threading.Condition()
+        self._jpeg = None
+        self._seq = 0
+        self._jpeg_at = 0.0
+        self._viewers = 0
+        self._viewer_lock = _threading.Lock()
+        # Latest RAW decoded frame (no overlays), for video-capture enrollment.
+        # Set by the RTSP reader thread as one (sequence, frame) tuple so a reader
+        # never sees a mismatched pair. The array is never drawn on in place (the
+        # pipeline always works on a .copy()), so readers may copy it at leisure.
+        self._raw = (0, None)
+
+    def set_raw_frame(self, frame):
+        self._raw = (self._raw[0] + 1, frame)
+
+    def latest_raw_frame(self):
+        """(sequence, frame_or_None) - the newest un-annotated camera frame."""
+        return self._raw
+
+    def run(self):
+        print(f"[CameraWorker {self.camera_id}] Started for '{self.name}'")
+        while not self.stop_event.is_set():
+            try:
+                _camera_worker_loop(self)
+            except Exception as exc:
+                print(f"[CameraWorker {self.camera_id}] Pipeline error: {exc}")
+            if not self.stop_event.is_set():
+                # The pipeline ended unexpectedly; restart it after a short pause.
+                self.stop_event.wait(2.0)
+        self.set_connected(False)
+        with self._cond:
+            self._cond.notify_all()
+        print(f"[CameraWorker {self.camera_id}] Stopped")
+
+    def stop(self):
+        self.stop_event.set()
+        with self._cond:
+            self._cond.notify_all()
+
+    # --- frames for browser viewers ---
+    def publish(self, jpeg_bytes):
+        with self._cond:
+            self._jpeg = jpeg_bytes
+            self._seq += 1
+            self._jpeg_at = time.monotonic()
+            self._cond.notify_all()
+
+    def wait_frame(self, last_seq, timeout):
+        with self._cond:
+            if self._seq == last_seq and not self.stop_event.is_set():
+                self._cond.wait(timeout)
+            return self._jpeg, self._seq, self._jpeg_at
+
+    def add_viewer(self):
+        with self._viewer_lock:
+            self._viewers += 1
+
+    def remove_viewer(self):
+        with self._viewer_lock:
+            self._viewers = max(0, self._viewers - 1)
+
+    def viewer_count(self):
+        with self._viewer_lock:
+            return self._viewers
+
+    # --- connection status shown on the dashboards ---
+    def set_connected(self, value):
+        value = bool(value)
+        if value == self.connected:
+            return
+        self.connected = value
+        db = None
+        try:
+            db = sqlite3.connect(DB_PATH, timeout=2)
+            db.execute("UPDATE cameras SET status=? WHERE id=?",
+                       ("Connected" if value else "Disconnected", self.camera_id))
+            db.commit()
+        except sqlite3.Error as exc:
+            print(f"[CameraWorker {self.camera_id}] Could not update camera status: {exc}")
+        finally:
+            if db is not None:
+                db.close()
+
+
+CAMERA_WORKERS = {}
+CAMERA_WORKERS_LOCK = _threading.RLock()
+_workers_started = False
+
+
+def _load_camera_row(camera_id):
+    db = None
+    try:
+        db = sqlite3.connect(DB_PATH, timeout=2)
+        db.row_factory = sqlite3.Row
+        row = db.execute("SELECT id, name, rtsp_url, enabled FROM cameras WHERE id=?", (int(camera_id),)).fetchone()
+        if row is None:
+            return None
+        row = dict(row)
+        row["rtsp_url"] = decrypt_secret(row["rtsp_url"])
+        return row
+    except sqlite3.Error:
+        return None
+    finally:
+        if db is not None:
+            db.close()
+
+
+def ensure_camera_worker(camera_id):
+    """Return the running worker for a camera, (re)starting it if needed."""
+    if cv2 is None:
+        return None
+    row = _load_camera_row(camera_id)
+    with CAMERA_WORKERS_LOCK:
+        current = CAMERA_WORKERS.get(int(camera_id))
+        if not row or not row["enabled"] or not row["rtsp_url"]:
+            if current is not None:
+                current.stop()
+                CAMERA_WORKERS.pop(int(camera_id), None)
+            return None
+        if (current is not None and current.is_alive() and not current.stop_event.is_set()
+                and current.rtsp_url == row["rtsp_url"] and current.name == row["name"]):
+            return current
+        if current is not None:
+            current.stop()  # camera URL/name changed: replace the worker
+        worker = CameraWorker(row["id"], row["name"], row["rtsp_url"])
+        CAMERA_WORKERS[int(camera_id)] = worker
+        worker.start()
+        return worker
+
+
+def stop_camera_worker(camera_id):
+    with CAMERA_WORKERS_LOCK:
+        worker = CAMERA_WORKERS.pop(int(camera_id), None)
+    if worker is not None:
+        worker.stop()
+
+
+def start_all_camera_workers():
+    """Start a worker for every enabled camera (safe to call more than once)."""
+    global _workers_started
+    if cv2 is None:
+        print("[CameraWorker] OpenCV missing; camera workers not started.")
+        return
+    db = None
+    try:
+        db = sqlite3.connect(DB_PATH, timeout=2)
+        ids = [r[0] for r in db.execute("SELECT id FROM cameras WHERE enabled=1 AND rtsp_url<>''").fetchall()]
+    except sqlite3.Error as exc:
+        print(f"[CameraWorker] Could not read cameras: {exc}")
+        return
+    finally:
+        if db is not None:
+            db.close()
+    _workers_started = True
+    for camera_id in ids:
+        ensure_camera_worker(camera_id)
+
+
+def stop_all_camera_workers():
+    with CAMERA_WORKERS_LOCK:
+        workers = list(CAMERA_WORKERS.values())
+        CAMERA_WORKERS.clear()
+    for worker in workers:
+        worker.stop()
+    for worker in workers:
+        worker.join(timeout=3.0)
+
+
+def camera_worker_status():
+    with CAMERA_WORKERS_LOCK:
+        workers = list(CAMERA_WORKERS.values())
+    return {str(w.camera_id): {"name": w.name, "running": w.is_alive(), "connected": w.connected,
+                               "viewers": w.viewer_count(),
+                               "uptime_seconds": int(time.time() - w.started_at)} for w in workers}
+
+
+@app.before_request
+def _start_workers_once():
+    # Covers launching with 'flask run'; normally workers start in __main__.
+    if not _workers_started:
+        start_all_camera_workers()
+
+
+_placeholder_cache = {}
+
+
+def _placeholder_jpeg(text):
+    """Small 'connecting' image so the browser shows a message instead of hanging."""
+    if text in _placeholder_cache:
+        return _placeholder_cache[text]
+    import numpy as np
+    img = np.full((360, 640, 3), (63, 36, 20), dtype=np.uint8)
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)
+    cv2.putText(img, text, ((640 - tw) // 2, (360 + th) // 2), cv2.FONT_HERSHEY_SIMPLEX,
+                0.8, (240, 240, 240), 2, cv2.LINE_AA)
+    ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
+    data = jpg.tobytes() if ok else b""
+    _placeholder_cache[text] = data
+    return data
+
+
+@app.route("/camera-stream/<int:camera_id>")
+@login_required
+def camera_stream(camera_id):
+    """MJPEG viewer: sends frames produced by the camera's background worker."""
+    if cv2 is None:
+        abort(503, description="OpenCV missing. Run: python -m pip install opencv-python")
+    worker = ensure_camera_worker(camera_id)
+    if worker is None:
+        abort(404, description="Camera not found, disabled, or RTSP URL is empty.")
+
+    def generate():
+        current = worker
+        current.add_viewer()
+        try:
+            last_seq = -1
+            last_sent = 0.0
+            while True:
+                jpeg, seq, produced_at = current.wait_frame(last_seq, 2.0)
+                if current.stop_event.is_set():
+                    # Camera was edited: follow the replacement worker; if deleted, end the stream.
+                    replacement = ensure_camera_worker(camera_id)
+                    if replacement is None or replacement is current:
+                        break
+                    current.remove_viewer()
+                    current = replacement
+                    current.add_viewer()
+                    last_seq = -1
+                    continue
+                now = time.monotonic()
+                if jpeg and seq != last_seq and now - produced_at < 5.0:
+                    last_seq = seq
+                    data = jpeg
+                elif now - last_sent >= 2.0:
+                    data = _placeholder_jpeg("Connecting to camera..." if not current.connected
+                                             else "Waiting for video...")
+                else:
+                    continue
+                last_sent = now
+                yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + data + b"\r\n")
+        finally:
+            current.remove_viewer()
+
+    return Response(
+        generate(),
+        mimetype="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate", "X-Accel-Buffering": "no"}
+    )
+
+
+@app.route("/live-view")
+@login_required
+def live_view():
+    """Multi-camera wall: pick cameras on the left, switch 1/2/4/9 grid layouts.
+    Each visible tile streams the same MJPEG feed used by the dashboard."""
+    cameras = get_db().execute(
+        "SELECT id, name, resolution, fps, status, enabled FROM cameras ORDER BY id"
+    ).fetchall()
+    return render_template("live_view.html", user=g.user, cameras=cameras)
+
+
+@app.route("/api/events/live")
+@login_required
+def api_live_events():
+    """Return new recognition events for the admin dashboard polling UI."""
+    # Event logging OFF disables new database writes only. Existing rows remain visible.
+    try:
+        after_id = max(0, int(request.args.get("after", "0")))
+    except (TypeError, ValueError):
+        after_id = 0
+
+    rows = get_db().execute(
+        """SELECT e.id, e.person_name, e.camera_name, e.status, e.event_time, e.image_filename, e.match_source,
+                  e.person_id AS raw_person_id,
+                  COALESCE((
+                    SELECT p.person_id FROM people p
+                    WHERE TRIM(COALESCE(e.person_name, '')) <> ''
+                      AND lower(TRIM(e.person_name)) NOT IN ('unknown', '-', 'none')
+                      AND lower(trim(p.name)) = lower(trim(e.person_name))
+                    ORDER BY p.person_id
+                    LIMIT 1
+                  ), '-') AS display_person_id
+           FROM events e
+           WHERE e.id > ?
+           ORDER BY e.id ASC
+           LIMIT 100""",
+        (after_id,)
+    ).fetchall()
+
+    return jsonify(
+        ok=True,
+        events=[{
+            "id": row["id"],
+            "person_id": row["display_person_id"] or "-",
+            "person_name": row["person_name"] or "Unknown",
+            "camera_name": row["camera_name"] or "—",
+            "status": row["status"] or "Unknown",
+            "event_time": row["event_time"] or "",
+            "image_url": ("/static/" + row["image_filename"].lstrip("/\\").replace("\\", "/")) if row["image_filename"] else None,
+            # Same rule as /api/events/page's 'can_save_to_reid': only a genuine
+            # face-confirmed, registered (Authorized/Blocked) event with an image
+            # may be manually saved as that person's Re-ID clothing/body profile.
+            "can_save_to_reid": bool(
+                (row["match_source"] or "face") == "face"
+                and str(row["status"] or "").strip().lower() in ("authorized", "blocked", "denied", "unauthorized")
+                and str(row["raw_person_id"] or "").strip()
+                and row["image_filename"]),
+        } for row in rows]
+    )
+
+
+# ---------------- Settings page (camera, detection, alarm, users) ----------------
+import re as _re
+
+
+def _mask_rtsp(url):
+    """Hide the password in rtsp://user:password@host URLs for display."""
+    # Greedy up to the last '@' before the host, so passwords that contain '@' are fully hidden.
+    return _re.sub(r"(rtsp://[^:/@\s]+:)[^/\s]*@", r"\1****@", str(url or ""), flags=_re.I)
+
+
+def _esp32_status():
+    connected = esp32_serial is not None and bool(getattr(esp32_serial, "is_open", False))
+    return {"connected": connected, "port": ESP32_PORT, "baud": ESP32_BAUD,
+            "pyserial_installed": serial is not None}
+
+
+@app.route("/admin/settings")
+@admin_required
+def admin_settings():
+    db = get_db()
+    cameras = [dict(c) for c in db.execute("SELECT * FROM cameras ORDER BY id").fetchall()]
+    for c in cameras:
+        c["rtsp_display"] = _mask_rtsp(decrypt_secret(c.get("rtsp_url")))
+        c.pop("rtsp_url", None)  # never send the stored value to the page
+    users = db.execute("SELECT id, username, full_name, email, department, role FROM users ORDER BY role, username").fetchall()
+    people = db.execute("SELECT * FROM people ORDER BY id DESC").fetchall()
+    return render_template("settings.html", user=g.user, settings=get_settings(), cameras=cameras,
+                           users=users, people=people, esp32=_esp32_status(),
+                           person_info=get_person_info() if get_person_info else {"model_available": False, "error": "person_detection.py not available"},
+                           ai_providers=(ai_agent.PROVIDERS if ai_agent else {}),
+                           ai_key=(ai_agent.masked_key(get_settings().get("ai_provider", "gemini")) if ai_agent else ""),
+                           ai_key_source=(ai_agent.key_source(get_settings().get("ai_provider", "gemini")) if ai_agent else ""),
+                           ai_usage=_ai_usage_today(db))
+
+
+@app.route("/api/esp32-status")
+@admin_required
+def esp32_status_api():
+    return jsonify(ok=True, alarm_enabled=get_settings().get("alarm_enabled", "0") == "1", **_esp32_status())
+
+
+@app.route("/admin/esp32/reconnect", methods=["POST"])
+@admin_required
+def esp32_reconnect():
+    """Re-open the ESP32 serial port (e.g. after plugging it in) and restore the saved alarm state."""
+    global esp32_serial
+    with esp32_lock:
+        if esp32_serial is not None:
+            try:
+                esp32_serial.close()
+            except Exception:
+                pass
+            esp32_serial = None
+    connect_esp32()
+    status = _esp32_status()
+    if status["connected"]:
+        # Re-assert the saved armed state to the freshly connected board.
+        apply_alarm_armed(get_settings().get("alarm_enabled", "0") == "1")
+        return jsonify(ok=True, message=f"ESP32 connected on {ESP32_PORT}.", **status)
+    return jsonify(ok=False, message=f"ESP32 not found on {ESP32_PORT}. Check the USB cable, COM port and close the serial tester.", **status), 503
+
+
+_USERNAME_RE = _re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
+
+
+MIN_PASSWORD = {"admin": 12, "user": 6}
+
+
+def _password_problem(password, confirm, role):
+    need = MIN_PASSWORD.get(role, 6)
+    if len(password) < need:
+        return f"{'Admin' if role == 'admin' else 'User'} passwords must be at least {need} characters."
+    if password != confirm:
+        return "Passwords do not match."
+    return None
+
+
+def _admin_count(db):
+    return db.execute("SELECT COUNT(*) FROM users WHERE role='admin'").fetchone()[0]
+
+
+@app.route("/admin/users/add", methods=["POST"])
+@admin_required
+def add_user():
+    db = get_db()
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+    role = request.form.get("role", "user")
+    if not _USERNAME_RE.match(username):
+        flash("Username must be 3–32 characters: letters, numbers, dot, dash or underscore.", "error")
+    elif role not in ("admin", "user"):
+        flash("Invalid role.", "error")
+    elif _password_problem(password, request.form.get("confirm_password", ""), role):
+        flash(_password_problem(password, request.form.get("confirm_password", ""), role), "error")
+    else:
+        try:
+            db.execute("""INSERT INTO users(username,password_hash,role,full_name,email,department)
+                          VALUES(?,?,?,?,?,?)""",
+                       (username, generate_password_hash(password), role,
+                        request.form.get("full_name", "").strip(), request.form.get("email", "").strip(),
+                        request.form.get("department", "").strip()))
+            db.commit()
+            flash(f"{'Admin' if role == 'admin' else 'User'} account '{username}' created.", "success")
+        except sqlite3.IntegrityError:
+            flash(f"Username '{username}' already exists.", "error")
+    return redirect(url_for("admin_settings") + "#users")
+
+
+@app.route("/admin/users/<int:user_id>/edit", methods=["POST"])
+@admin_required
+def edit_user(user_id):
+    db = get_db()
+    target = db.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    if not target:
+        flash("User not found.", "error")
+        return redirect(url_for("admin_settings") + "#users")
+    role = request.form.get("role", target["role"])
+    if role not in ("admin", "user"):
+        flash("Invalid role.", "error")
+    elif target["role"] == "admin" and role != "admin" and (user_id == g.user["id"] or _admin_count(db) <= 1):
+        flash("You cannot remove admin rights from your own account or from the last admin.", "error")
+    else:
+        db.execute("UPDATE users SET full_name=?, email=?, department=?, role=? WHERE id=?",
+                   (request.form.get("full_name", "").strip(), request.form.get("email", "").strip(),
+                    request.form.get("department", "").strip(), role, user_id))
+        db.commit()
+        flash(f"User '{target['username']}' updated.", "success")
+    return redirect(url_for("admin_settings") + "#users")
+
+
+@app.route("/admin/users/<int:user_id>/password", methods=["POST"])
+@admin_required
+def change_user_password(user_id):
+    """Set a new password. Changing your own password also needs your current password."""
+    db = get_db()
+    target = db.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    if not target:
+        flash("User not found.", "error")
+        return redirect(url_for("admin_settings") + "#users")
+    password = request.form.get("password", "")
+    problem = _password_problem(password, request.form.get("confirm_password", ""), target["role"])
+    if user_id == g.user["id"] and not check_password_hash(target["password_hash"], request.form.get("current_password", "")):
+        flash("Current password is incorrect.", "error")
+    elif problem:
+        flash(problem, "error")
+    else:
+        db.execute("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(password), user_id))
+        db.commit()
+        flash(f"Password changed for '{target['username']}'.", "success")
+    return redirect(url_for("admin_settings") + "#users")
+
+
+@app.route("/admin/users/<int:user_id>/delete", methods=["POST"])
+@admin_required
+def delete_user(user_id):
+    db = get_db()
+    target = db.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    if not target:
+        flash("User not found.", "error")
+    elif user_id == g.user["id"]:
+        flash("You cannot delete the account you are logged in with.", "error")
+    elif target["role"] == "admin" and _admin_count(db) <= 1:
+        flash("You cannot delete the last admin account.", "error")
+    else:
+        db.execute("DELETE FROM users WHERE id=?", (user_id,))
+        db.commit()
+        flash(f"User '{target['username']}' deleted.", "success")
+    return redirect(url_for("admin_settings") + "#users")
+
+
+@app.route("/admin/alarm/toggle", methods=["POST"])
+@admin_required
+def toggle_alarm_system():
+    payload = request.get_json(silent=True) or {}
+    enabled = payload.get("enabled")
+
+    if not isinstance(enabled, bool):
+        return jsonify(ok=False, message="Invalid alarm state."), 400
+
+    # Always save the choice and set the armed state, even if the ESP32 is offline.
+    # The alarm then activates as soon as the board (re)connects, instead of the
+    # toggle failing and the alarm silently never arming.
+    save_settings({"alarm_enabled": "1" if enabled else "0"})
+    apply_alarm_armed(enabled)
+    connected = esp32_serial is not None and getattr(esp32_serial, "is_open", False)
+    if enabled:
+        message = ("Alarm is ON. A blocked face will trigger the alarm."
+                   if connected else
+                   "Alarm is ON and saved. It will activate when the ESP32 reconnects.")
+    else:
+        message = "Alarm is OFF."
+    return jsonify(ok=True, enabled=enabled, connected=connected, message=message)
+
+@app.route("/admin/cameras/<int:camera_id>/status", methods=["POST"])
+@admin_required
+def set_camera_status(camera_id):
+    # Status must be verified by the RTSP test endpoint, never manually forced.
+    get_db().execute("UPDATE cameras SET status='Disconnected' WHERE id=?", (camera_id,))
+    get_db().commit()
+    flash("Use Test Connection to verify the real RTSP stream.", "error")
+    return redirect(url_for("admin_settings") + "#cameras")
+
+@app.route("/admin/settings", methods=["POST"])
+@admin_required
+def update_settings():
+    values = {
+    "face_detection": "1" if request.form.get("face_detection") == "on" else "0",
+    "face_recognition": "1" if request.form.get("face_recognition") == "on" else "0",
+    "anti_spoofing": "1" if "1" in request.form.getlist("anti_spoofing") else "0",
+    "confidence": request.form.get("confidence", "0.40"),
+    "detection_area": request.form.get("detection_area", "ROI Only"),
+    "min_person_size": request.form.get("min_person_size", "50"),
+    "person_fps": request.form.get("person_fps", "3"),
+    "recognition_threshold": request.form.get("recognition_threshold", "0.42"),
+    "uncertain_margin": request.form.get("uncertain_margin", "0.12"),
+}
+
+# Alarm setting එක මේ form එකෙන් වෙනස් නොකරන්න.
+    try:
+        confidence = float(values["confidence"])
+        if not 0.1 <= confidence <= 0.99:
+            raise ValueError
+        values["confidence"] = f"{confidence:.2f}"
+        if values["detection_area"] not in ("ROI Only", "Full Frame"):
+            values["detection_area"] = "ROI Only"
+        values["min_person_size"] = str(max(10, min(1000, int(values["min_person_size"]))))
+        if values["person_fps"] not in ("1", "2", "3", "5"):
+            values["person_fps"] = "3"
+        threshold = float(values["recognition_threshold"])
+        if not 0.25 <= threshold <= 0.80:
+            raise ValueError
+        values["recognition_threshold"] = f"{threshold:.2f}"
+        if values["uncertain_margin"] not in ("0", "0.08", "0.12", "0.16"):
+            values["uncertain_margin"] = "0.12"
+    except (ValueError, TypeError):
+        flash("Detection settings invalid.", "error")
+        return redirect(url_for("admin_settings") + "#detection")
+    save_settings(values)
+    flash("Settings saved.", "success")
+    return redirect(url_for("admin_settings") + "#detection")
+
+
+@app.route("/admin/camera-settings/<int:camera_id>", methods=["GET"])
+@admin_required
+def get_camera_settings(camera_id):
+    """Effective per-camera values (override if set, else the global value)."""
+    db = get_db()
+    cam = db.execute("SELECT id, name FROM cameras WHERE id=?", (camera_id,)).fetchone()
+    if not cam:
+        return jsonify(ok=False, message="Camera not found."), 404
+    glob = dict(db.execute("SELECT setting_key, setting_value FROM app_settings").fetchall())
+    overrides = dict(db.execute(
+        "SELECT setting_key, setting_value FROM camera_settings WHERE camera_id=?",
+        (camera_id,)).fetchall())
+    out = {}
+    for key in PER_CAMERA_KEYS:
+        gv = glob.get(key, "")
+        is_over = key in overrides
+        out[key] = {"value": overrides[key] if is_over else gv,
+                    "overridden": is_over, "global": gv}
+    return jsonify(ok=True, camera_id=cam["id"], camera_name=cam["name"],
+                   override_count=len(overrides), settings=out)
+
+
+@app.route("/admin/camera-settings/<int:camera_id>", methods=["POST"])
+@admin_required
+def save_camera_settings(camera_id):
+    """Save or clear this camera's overrides. A value of null/'__default__'
+    clears that key (the camera falls back to the global value)."""
+    db = get_db()
+    cam = db.execute("SELECT id FROM cameras WHERE id=?", (camera_id,)).fetchone()
+    if not cam:
+        return jsonify(ok=False, message="Camera not found."), 404
+    payload = request.get_json(silent=True) or {}
+    if payload.get("reset"):
+        db.execute("DELETE FROM camera_settings WHERE camera_id=?", (camera_id,))
+        db.commit()
+        return jsonify(ok=True, cleared=True, saved=0,
+                       message="This camera now uses the global settings.")
+    changes = payload.get("settings")
+    if not isinstance(changes, dict):
+        return jsonify(ok=False, message="No settings provided."), 400
+    saved = cleared = 0
+    for key, raw in changes.items():
+        if key not in PER_CAMERA_KEYS:
+            continue
+        if raw is None or raw == "__default__":
+            db.execute("DELETE FROM camera_settings WHERE camera_id=? AND setting_key=?",
+                       (camera_id, key))
+            cleared += 1
+            continue
+        val = _coerce_setting_value(key, raw)
+        if val is None:
+            return jsonify(ok=False, message="Invalid value for " + key + "."), 400
+        db.execute(
+            "INSERT INTO camera_settings(camera_id, setting_key, setting_value, updated_at) "
+            "VALUES(?,?,?,datetime('now','localtime')) "
+            "ON CONFLICT(camera_id, setting_key) DO UPDATE SET "
+            "setting_value=excluded.setting_value, updated_at=excluded.updated_at",
+            (camera_id, key, val))
+        saved += 1
+    db.commit()
+    return jsonify(ok=True, saved=saved, cleared=cleared,
+                   message="Saved for this camera.")
+
+
+@app.route("/admin/face-detection/toggle", methods=["POST"])
+@admin_required
+def toggle_face_detection():
+    payload = request.get_json(silent=True) or {}
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        return jsonify(ok=False, message="Invalid face detection state."), 400
+    save_settings({"face_detection": "1" if enabled else "0"})
+    return jsonify(
+        ok=True,
+        enabled=enabled,
+        message="Face detection enabled." if enabled else "Face detection disabled."
+    )
+
+@app.route("/admin/face-recognition/toggle", methods=["POST"])
+@admin_required
+def toggle_face_recognition():
+    payload = request.get_json(silent=True) or {}
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        return jsonify(ok=False, message="Invalid face recognition state."), 400
+    save_settings({"face_recognition": "1" if enabled else "0"})
+    return jsonify(
+        ok=True,
+        enabled=enabled,
+        message="Face recognition enabled." if enabled else "Face recognition disabled."
+    )
+
+
+@app.route("/admin/anti-spoofing/toggle", methods=["POST"])
+@admin_required
+def toggle_anti_spoofing():
+    payload = request.get_json(silent=True) or {}
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        return jsonify(ok=False, message="Invalid anti-spoofing state."), 400
+    save_settings({"anti_spoofing": "1" if enabled else "0"})
+    return jsonify(ok=True, enabled=enabled,
+                   message="Anti-spoofing enabled." if enabled else "Anti-spoofing disabled.")
+
+
+def _toggle_setting(key, on_msg, off_msg):
+    payload = request.get_json(silent=True) or {}
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        return jsonify(ok=False, message="Invalid state."), 400
+    save_settings({key: "1" if enabled else "0"})
+    return jsonify(ok=True, enabled=enabled, message=on_msg if enabled else off_msg)
+
+
+@app.route("/admin/person-detection/toggle", methods=["POST"])
+@admin_required
+def toggle_person_detection():
+    payload = request.get_json(silent=True) or {}
+    if payload.get("enabled") is True and not (person_model_path and person_model_path()):
+        return jsonify(ok=False, message="Model file models/yolo11n-seg.onnx not found. Run export_yolo_model.bat first."), 400
+    return _toggle_setting("person_detection", "Person detection enabled.", "Person detection disabled.")
+
+
+# ---------------- AI Assistant ----------------
+AI_CHAT_LOCK = __import__("threading").Lock()
+
+
+def _ai_config(settings=None):
+    settings = settings or get_settings()
+    return {k[3:]: settings.get(k, "") for k in settings if k.startswith("ai_")}
+
+
+def _ai_usage_today(db):
+    row = db.execute("SELECT questions, requests FROM ai_usage WHERE day=date('now','localtime')").fetchone()
+    return {"questions": row[0], "requests": row[1]} if row else {"questions": 0, "requests": 0}
+
+
+def _ai_allowed():
+    """(allowed, message) for the current user."""
+    if ai_agent is None:
+        return False, "AI Assistant module (ai_agent.py) is missing."
+    settings = get_settings()
+    if settings.get("ai_enabled", "0") != "1":
+        return False, "AI Assistant is turned off. An admin can turn it on in System Settings → AI Assistant."
+    if acting_role() != "admin" and settings.get("ai_user_access", "1") != "1":
+        return False, "AI Assistant is only available to admins."
+    return True, ""
+
+
+def _static_url(rel):
+    rel = str(rel or "").replace("\\", "/").lstrip("/")
+    if not rel or ".." in rel:
+        return None
+    path = Path(app.static_folder or "static") / rel
+    return url_for("static", filename=rel) if path.is_file() else None
+
+
+def _resolve_media(refs):
+    """[E152, A12] -> cards with image / video URLs, resolved locally (never sent to the AI provider)."""
+    cards, db = [], get_db()
+    for ref in refs or []:
+        ref = str(ref).upper()
+        if not re.fullmatch(r"[EA]\d{1,10}", ref):
+            continue
+        if ref[0] == "E":
+            row = db.execute("SELECT id, event_time, status, person_id, person_name, camera_name, image_filename, video_filename "
+                             "FROM events WHERE id=?", (int(ref[1:]),)).fetchone()
+            if not row:
+                continue
+            image, video = _static_url(row["image_filename"]), _static_url(row["video_filename"])
+            if not image and not video:
+                continue
+            name = row["person_name"] if row["person_name"] and row["person_name"].lower() not in ("unknown", "-") else "Unknown"
+            cards.append({"ref": ref, "kind": "event", "time": row["event_time"], "status": row["status"] or "Unknown",
+                          "title": f"{name} ({row['person_id']})" if row["person_id"] else name, "camera": row["camera_name"] or "",
+                          "images": [{"url": image, "label": "Snapshot"}] if image else [], "video": video,
+                          "player": url_for("play_event_video", event_id=row["id"]) if video else None})
+        else:
+            row = db.execute("SELECT id, person_id, person_name, person_type, in_time, out_time, in_camera_name, in_snapshot, out_snapshot "
+                             "FROM access_history WHERE id=?", (int(ref[1:]),)).fetchone()
+            if not row:
+                continue
+            images = [{"url": u, "label": l} for u, l in ((_static_url(row["in_snapshot"]), "IN"), (_static_url(row["out_snapshot"]), "OUT")) if u]
+            if not images:
+                continue
+            name = row["person_name"] if row["person_name"] and row["person_name"].lower() != "unknown" else "Unknown"
+            cards.append({"ref": ref, "kind": "visit", "time": row["in_time"] or row["out_time"], "status": row["person_type"] or "Unknown",
+                          "title": f"{name} ({row['person_id']})" if row["person_id"] else name, "camera": row["in_camera_name"] or "",
+                          "images": images, "video": None, "player": None,
+                          "out_time": row["out_time"]})
+    return cards
+
+
+@app.context_processor
+def inject_ai_widget():
+    """Show the floating AI chat button on the dashboards when the current user may use it."""
+    try:
+        if not session.get("user_id") or ai_agent is None:
+            return {"ai_widget": False}
+        settings = get_settings()
+        if settings.get("ai_enabled", "0") != "1":
+            return {"ai_widget": False}
+        row = get_db().execute("SELECT role FROM users WHERE id=?", (session["user_id"],)).fetchone()
+        if row is None:
+            return {"ai_widget": False}
+        if acting_role(row) != "admin" and settings.get("ai_user_access", "1") != "1":
+            return {"ai_widget": False}
+        provider = settings.get("ai_provider", "gemini")
+        return {"ai_widget": True, "ai_widget_info": {
+            "provider": ai_agent.PROVIDERS.get(provider, {}).get("label", provider),
+            "model": settings.get("ai_model", ""), "masked": settings.get("ai_mask_names", "1") == "1",
+            "limit": settings.get("ai_daily_limit", "150")}}
+    except Exception:
+        return {"ai_widget": False}
+
+
+@app.route("/ai-assistant")
+@login_required
+def ai_assistant_page():
+    allowed, message = _ai_allowed()
+    settings = get_settings()
+    provider = settings.get("ai_provider", "gemini")
+    return render_template("ai_assistant.html", user=g.user, settings=settings, allowed=allowed, blocked_message=message,
+                           provider_label=(ai_agent.PROVIDERS.get(provider, {}).get("label", provider) if ai_agent else provider),
+                           usage=_ai_usage_today(get_db()))
+
+
+@app.route("/api/agent/history")
+@login_required
+def ai_history():
+    rows = get_db().execute("""SELECT role, content, tools, media, created_at FROM ai_chat_messages
+                               WHERE user_id=? ORDER BY id DESC LIMIT 60""", (g.user["id"],)).fetchall()
+    return jsonify(ok=True, messages=[{"role": r["role"], "content": r["content"], "tools": [t for t in r["tools"].split(",") if t],
+                                       "media": _resolve_media([m for m in (r["media"] or "").split(",") if m]),
+                                       "time": r["created_at"]} for r in reversed(rows)])
+
+
+@app.route("/api/agent/clear", methods=["POST"])
+@login_required
+def ai_clear():
+    db = get_db()
+    db.execute("DELETE FROM ai_chat_messages WHERE user_id=?", (g.user["id"],))
+    db.commit()
+    return jsonify(ok=True)
+
+
+@app.route("/api/agent/chat", methods=["POST"])
+@login_required
+def ai_chat():
+    allowed, message = _ai_allowed()
+    if not allowed:
+        return jsonify(ok=False, message=message), 403
+    payload = request.get_json(silent=True) or {}
+    question = str(payload.get("message") or "").strip()
+    if not question:
+        return jsonify(ok=False, message="Type a question first."), 400
+    db = get_db()
+    settings = get_settings()
+    try:
+        limit = max(1, int(settings.get("ai_daily_limit", "150")))
+    except ValueError:
+        limit = 150
+    if _ai_usage_today(db)["questions"] >= limit:
+        return jsonify(ok=False, message=f"Today's AI question limit ({limit}) was reached. It resets at midnight."), 429
+    history = [(r["role"], r["content"]) for r in reversed(db.execute(
+        "SELECT role, content FROM ai_chat_messages WHERE user_id=? ORDER BY id DESC LIMIT 6", (g.user["id"],)).fetchall())]
+    started = time.monotonic()
+    try:
+        # One question at a time keeps free-tier rate limits (requests per minute) safe.
+        with AI_CHAT_LOCK:
+            result = ai_agent.ask(DB_PATH, question, history, _ai_config(settings))
+    except ai_agent.AgentError as exc:
+        return jsonify(ok=False, message=str(exc)), 502
+    except Exception as exc:
+        print(f"[AIAssistant] Unexpected error: {exc}")
+        return jsonify(ok=False, message="The AI Assistant failed unexpectedly. Check the server console."), 500
+    tools = ",".join(dict.fromkeys(result["tools"]))
+    db.execute("INSERT INTO ai_chat_messages(user_id, role, content) VALUES(?, 'user', ?)", (g.user["id"], question))
+    media_refs = ",".join(result.get("media") or [])
+    db.execute("INSERT INTO ai_chat_messages(user_id, role, content, tools, media) VALUES(?, 'assistant', ?, ?, ?)",
+               (g.user["id"], result["answer"], tools, media_refs))
+    db.execute("""INSERT INTO ai_usage(day, questions, requests) VALUES(date('now','localtime'), 1, ?)
+                  ON CONFLICT(day) DO UPDATE SET questions=questions+1, requests=requests+excluded.requests""", (result["requests"],))
+    # Keep the history small: last 200 messages per user.
+    db.execute("""DELETE FROM ai_chat_messages WHERE user_id=? AND id NOT IN
+                  (SELECT id FROM ai_chat_messages WHERE user_id=? ORDER BY id DESC LIMIT 200)""", (g.user["id"], g.user["id"]))
+    db.commit()
+    return jsonify(ok=True, answer=result["answer"], tools=[t for t in tools.split(",") if t],
+                   media=_resolve_media(result.get("media") or []),
+                   seconds=round(time.monotonic() - started, 1), usage=_ai_usage_today(db),
+                   limit=int(settings.get("ai_daily_limit", "150") or 150))
+
+
+@app.route("/admin/ai/settings", methods=["POST"])
+@admin_required
+def ai_save_settings():
+    if ai_agent is None:
+        return jsonify(ok=False, message="ai_agent.py is missing."), 500
+    payload = request.get_json(silent=True) or {}
+    provider = str(payload.get("provider", "gemini"))
+    if provider not in ai_agent.PROVIDERS:
+        return jsonify(ok=False, message="Unknown provider."), 400
+    model = str(payload.get("model") or ai_agent.PROVIDERS[provider]["default_model"]).strip()
+    if not re.fullmatch(r"[A-Za-z0-9._:/\-]{1,100}", model or "x"):
+        return jsonify(ok=False, message="Model name has invalid characters."), 400
+    base_url = str(payload.get("base_url") or "").strip()
+    if base_url and not re.fullmatch(r"https?://[^\s]{3,200}", base_url):
+        return jsonify(ok=False, message="Server URL must start with http:// or https://"), 400
+    try:
+        daily = str(max(1, min(5000, int(payload.get("daily_limit", 150)))))
+    except (TypeError, ValueError):
+        return jsonify(ok=False, message="Daily limit must be a number."), 400
+    values = {"ai_provider": provider, "ai_model": model, "ai_base_url": base_url, "ai_daily_limit": daily}
+    for key in ("enabled", "mask_names", "user_access"):
+        if key in payload:
+            values["ai_" + key] = "1" if payload[key] is True else "0"
+    save_settings(values)
+    return jsonify(ok=True, message="AI Assistant settings saved.", key=ai_agent.masked_key(provider),
+                   key_source=ai_agent.key_source(provider))
+
+
+@app.route("/admin/ai/key", methods=["POST"])
+@admin_required
+def ai_save_key():
+    if ai_agent is None:
+        return jsonify(ok=False, message="ai_agent.py is missing."), 500
+    payload = request.get_json(silent=True) or {}
+    try:
+        ai_agent.save_api_key(str(payload.get("key") or ""))
+    except ai_agent.AgentError as exc:
+        return jsonify(ok=False, message=str(exc)), 400
+    provider = get_settings().get("ai_provider", "gemini")
+    return jsonify(ok=True, message="API key saved." if payload.get("key") else "API key removed.",
+                   key=ai_agent.masked_key(provider), key_source=ai_agent.key_source(provider))
+
+
+@app.route("/admin/ai/test", methods=["POST"])
+@admin_required
+def ai_test():
+    if ai_agent is None:
+        return jsonify(ok=False, message="ai_agent.py is missing."), 500
+    try:
+        result = ai_agent.test_connection(_ai_config())
+    except ai_agent.AgentError as exc:
+        return jsonify(ok=False, message=str(exc)), 502
+    return jsonify(ok=True, message=f"Connected in {result['seconds']} s. Reply: {result['reply'] or '(empty)'}")
+
+
+@app.route("/admin/events/confirm-time", methods=["POST"])
+@admin_required
+def set_event_confirm_time():
+    payload = request.get_json(silent=True) or {}
+    value = str(payload.get("seconds", ""))
+    if value not in EVENT_CONFIRM_CHOICES:
+        return jsonify(ok=False, message="Choose 0, 1, 2, 3 or 5 seconds."), 400
+    save_settings({"event_confirm_seconds": value})
+    return jsonify(ok=True, seconds=value,
+                   message="Events are logged instantly." if value == "0" else f"Events are confirmed for {value} s before logging.")
+
+
+@app.route("/admin/events/relog-time", methods=["POST"])
+@admin_required
+def set_event_relog_time():
+    payload = request.get_json(silent=True) or {}
+    value = str(payload.get("seconds", ""))
+    if value not in EVENT_RELOG_CHOICES:
+        return jsonify(ok=False, message="Choose 5, 10, 20, 30 or 60 seconds."), 400
+    save_settings({"event_relog_seconds": value})
+    return jsonify(ok=True, seconds=value,
+                   message=f"The same person is logged again at most once every {value} s.")
+
+
+@app.route("/admin/events/video-seconds", methods=["POST"])
+@admin_required
+def set_event_video_seconds():
+    """Clip length for saved event videos. Clips already recording keep their own length."""
+    payload = request.get_json(silent=True) or {}
+    value = str(payload.get("seconds", ""))
+    if value not in EVENT_VIDEO_CHOICES:
+        return jsonify(ok=False, message="Choose 5, 10, 20 or 30 seconds."), 400
+    save_settings({"event_video_seconds": value})
+    return jsonify(ok=True, seconds=value,
+                   message=f"Event clips are now {value} seconds long.")
+
+
+@app.route("/admin/events/video-fps", methods=["POST"])
+@admin_required
+def set_event_video_fps():
+    """Recording FPS for saved event videos. Clips already recording keep their own FPS."""
+    payload = request.get_json(silent=True) or {}
+    value = str(payload.get("fps", ""))
+    if value not in EVENT_VIDEO_FPS_CHOICES:
+        return jsonify(ok=False, message="Choose 8, 10, 12 or 15 FPS."), 400
+    save_settings({"event_video_fps": value})
+    return jsonify(ok=True, fps=value,
+                   message=f"Event clips now record at {value} FPS.")
+
+
+@app.route("/admin/head-crop/toggle", methods=["POST"])
+@admin_required
+def toggle_head_crop_faces():
+    return _toggle_setting("head_crop_faces",
+                           "Distant face boost is ON: faces of far-away people are searched in enlarged head crops.",
+                           "Distant face boost is OFF.")
+
+
+@app.route("/admin/person-boxes/toggle", methods=["POST"])
+@admin_required
+def toggle_person_boxes():
+    return _toggle_setting("person_boxes", "Person boxes are shown on the live view.", "Person boxes are hidden.")
+
+
+@app.route("/admin/appearance/toggle", methods=["POST"])
+@admin_required
+def toggle_appearance_analysis():
+    payload = request.get_json(silent=True) or {}
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        return jsonify(ok=False, message="Invalid appearance analysis state."), 400
+    save_settings({"appearance_analysis": "1" if enabled else "0"})
+    return jsonify(ok=True, enabled=enabled,
+                   message="Appearance analysis enabled." if enabled else "Appearance analysis disabled.")
+
+
+@app.route("/admin/roi", methods=["POST"])
+@admin_required
+def save_roi():
+    payload = request.get_json(silent=True) or {}
+    points = payload.get("points")
+    try:
+        camera_id = int(payload.get("camera_id"))
+    except (TypeError, ValueError):
+        return jsonify(ok=False, message="Select a camera first."), 400
+
+    camera = get_db().execute(
+        "SELECT id FROM cameras WHERE id=? AND enabled=1", (camera_id,)
+    ).fetchone()
+    if not camera:
+        return jsonify(ok=False, message="Select an enabled camera first."), 400
+    if not isinstance(points, list) or not 3 <= len(points) <= 100:
+        return jsonify(ok=False, message="ROI ekata points 3k ho ita wada one."), 400
+
+    safe = []
+    for point in points:
+        try:
+            x, y = float(point["x"]), float(point["y"])
+        except (KeyError, TypeError, ValueError):
+            return jsonify(ok=False, message="Invalid ROI point."), 400
+        if not (0 <= x <= 1 and 0 <= y <= 1):
+            return jsonify(ok=False, message="ROI coordinates invalid."), 400
+        safe.append({"x": round(x, 5), "y": round(y, 5)})
+
+    get_db().execute("""INSERT INTO camera_rois(camera_id,points_json,updated_at)
+        VALUES(?,?,datetime('now','localtime'))
+        ON CONFLICT(camera_id) DO UPDATE SET
+        points_json=excluded.points_json, updated_at=datetime('now','localtime')""",
+        (camera_id, json.dumps(safe)))
+    get_db().commit()
+    return jsonify(ok=True, message=f"ROI saved for camera ID {camera_id}.")
+
+
+@app.route("/admin/roi/<int:camera_id>", methods=["GET"])
+@login_required
+def get_camera_roi(camera_id):
+    row = get_db().execute(
+        "SELECT points_json FROM camera_rois WHERE camera_id=?", (camera_id,)
+    ).fetchone()
+    try:
+        points = json.loads(row["points_json"]) if row else []
+    except (ValueError, TypeError):
+        points = []
+    return jsonify(ok=True, camera_id=camera_id, points=points)
+
+
+@app.route("/admin/roi/clear", methods=["POST"])
+@admin_required
+def clear_roi():
+    payload = request.get_json(silent=True) or {}
+    try:
+        camera_id = int(payload.get("camera_id"))
+    except (TypeError, ValueError):
+        return jsonify(ok=False, message="Select a camera first."), 400
+
+    camera = get_db().execute(
+        "SELECT id FROM cameras WHERE id=? AND enabled=1", (camera_id,)
+    ).fetchone()
+    if not camera:
+        return jsonify(ok=False, message="Selected camera was not found."), 404
+
+    get_db().execute("DELETE FROM camera_rois WHERE camera_id=?", (camera_id,))
+    get_db().commit()
+    return jsonify(ok=True, message=f"ROI cleared for camera ID {camera_id}.")
+
+
+# ---------------- IN/OUT line counting routes ----------------
+def _line_count_reset_key(camera_id):
+    return f"line_count_reset_{int(camera_id)}"
+
+
+def _payload_camera_id(payload):
+    try:
+        camera_id = int(payload.get("camera_id"))
+    except (TypeError, ValueError):
+        return None
+    camera = get_db().execute("SELECT id FROM cameras WHERE id=?", (camera_id,)).fetchone()
+    return camera_id if camera else None
+
+
+@app.route("/admin/lines/<int:camera_id>", methods=["GET"])
+@admin_required
+def get_camera_lines(camera_id):
+    """Admin only: the user dashboard never receives line coordinates."""
+    row = get_db().execute(
+        "SELECT line_in_json, line_out_json FROM camera_lines WHERE camera_id=?", (camera_id,)
+    ).fetchone()
+    line_in = line_out = None
+    if row:
+        try:
+            line_in = _valid_count_line(json.loads(row["line_in_json"] or "null"))
+            line_out = _valid_count_line(json.loads(row["line_out_json"] or "null"))
+        except (ValueError, TypeError):
+            line_in = line_out = None
+    return jsonify(ok=True, camera_id=camera_id, line_in=line_in, line_out=line_out)
+
+
+@app.route("/admin/lines", methods=["POST"])
+@admin_required
+def save_camera_lines():
+    payload = request.get_json(silent=True) or {}
+    camera_id = _payload_camera_id(payload)
+    if camera_id is None:
+        return jsonify(ok=False, message="Select a camera first."), 400
+    line_in = _valid_count_line(payload.get("line_in"))
+    line_out = _valid_count_line(payload.get("line_out"))
+    if not line_in or not line_out:
+        return jsonify(ok=False, message="IN line ekai OUT line ekai dekama draw karanna."), 400
+    get_db().execute("""INSERT INTO camera_lines(camera_id,line_in_json,line_out_json,updated_at)
+        VALUES(?,?,?,datetime('now','localtime'))
+        ON CONFLICT(camera_id) DO UPDATE SET line_in_json=excluded.line_in_json,
+        line_out_json=excluded.line_out_json, updated_at=datetime('now','localtime')""",
+        (camera_id, json.dumps(line_in), json.dumps(line_out)))
+    get_db().commit()
+    return jsonify(ok=True, message=f"IN/OUT lines saved for camera ID {camera_id}.")
+
+
+@app.route("/admin/lines/clear", methods=["POST"])
+@admin_required
+def clear_camera_lines():
+    payload = request.get_json(silent=True) or {}
+    camera_id = _payload_camera_id(payload)
+    if camera_id is None:
+        return jsonify(ok=False, message="Select a camera first."), 400
+    get_db().execute("DELETE FROM camera_lines WHERE camera_id=?", (camera_id,))
+    get_db().commit()
+    return jsonify(ok=True, message=f"IN/OUT lines cleared for camera ID {camera_id}.")
+
+
+@app.route("/admin/line-counting/toggle", methods=["POST"])
+@admin_required
+def toggle_line_counting():
+    payload = request.get_json(silent=True) or {}
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        return jsonify(ok=False, message="Invalid line counting state."), 400
+    save_settings({"line_counting": "1" if enabled else "0"})
+    return jsonify(ok=True, enabled=enabled,
+                   message="Line counting enabled." if enabled else "Line counting disabled.")
+
+
+@app.route("/admin/line-counts/reset", methods=["POST"])
+@admin_required
+def reset_line_counts():
+    """Reset the displayed count. Old crossing rows are kept in the database."""
+    payload = request.get_json(silent=True) or {}
+    camera_id = _payload_camera_id(payload)
+    if camera_id is None:
+        return jsonify(ok=False, message="Select a camera first."), 400
+    db = get_db()
+    now_text = db.execute("SELECT datetime('now','localtime')").fetchone()[0]
+    last_id = db.execute("SELECT COALESCE(MAX(id), 0) FROM line_crossings").fetchone()[0]
+    # Store the last row ID (exact) plus the time (for display only).
+    save_settings({_line_count_reset_key(camera_id): f"{int(last_id)}|{now_text}"})
+    return jsonify(ok=True, message="Count reset.", since=now_text)
+
+
+@app.route("/api/line-counts")
+@login_required
+def api_line_counts():
+    """IN/OUT counts for admin and user dashboards (no line coordinates are returned)."""
+    db = get_db()
+    settings = get_settings()
+    enabled = settings.get("line_counting", "0") == "1"
+    try:
+        camera_id = int(request.args.get("camera_id", ""))
+    except (TypeError, ValueError):
+        return jsonify(ok=True, enabled=enabled, configured=False, camera_id=None, count_in=0, count_out=0, since="")
+    row = db.execute("SELECT line_in_json, line_out_json FROM camera_lines WHERE camera_id=?", (camera_id,)).fetchone()
+    configured = _parse_count_lines(row) is not None
+    reset_value = settings.get(_line_count_reset_key(camera_id), "")
+    try:
+        after_id_text, since = reset_value.split("|", 1)
+        after_id = int(after_id_text)
+    except ValueError:
+        after_id, since = 0, ""
+    counts = {"IN": 0, "OUT": 0}
+    for r in db.execute("""SELECT direction, COUNT(*) AS total FROM line_crossings
+                           WHERE camera_id=? AND id > ? GROUP BY direction""",
+                        (camera_id, after_id)).fetchall():
+        if r["direction"] in counts:
+            counts[r["direction"]] = r["total"]
+    return jsonify(ok=True, enabled=enabled, configured=configured, camera_id=camera_id,
+                   count_in=counts["IN"], count_out=counts["OUT"], since=since)
+
+
+# ---------------- Access History page & APIs ----------------
+def _access_filters(args=None):
+    """Build the SQL WHERE clause from filters (query string by default; shared by list, CSV export and delete)."""
+    args = request.args if args is None else args
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    def valid_date(value):
+        try:
+            return datetime.strptime(str(value), "%Y-%m-%d").strftime("%Y-%m-%d")
+        except (TypeError, ValueError):
+            return None
+
+    date_from = valid_date(args.get("from")) or today
+    date_to = valid_date(args.get("to")) or date_from
+    if date_to < date_from:
+        date_from, date_to = date_to, date_from
+    where = ["date(COALESCE(a.in_time, a.out_time)) BETWEEN ? AND ?"]
+    params = [date_from, date_to]
+    q = (args.get("q") or "").strip()
+    if q:
+        where.append("(a.person_name LIKE ? OR a.person_id LIKE ?)")
+        params += [f"%{q}%", f"%{q}%"]
+    camera = (args.get("camera") or "").strip()
+    if camera.isdigit():
+        where.append("(a.in_camera_id=? OR a.out_camera_id=?)")
+        params += [int(camera), int(camera)]
+    base_where, base_params = list(where), list(params)   # stats ignore status/type filters
+    ptype = (args.get("ptype") or "").strip().lower()
+    if ptype in ("authorized", "blocked", "unknown"):
+        where.append("lower(a.person_type)=?")
+        params.append(ptype)
+    status = (args.get("status") or "").strip().lower()
+    status_sql = {
+        "inside": "a.in_time IS NOT NULL AND a.out_time IS NULL AND a.status_note=''",
+        "completed": "a.in_time IS NOT NULL AND a.out_time IS NOT NULL",
+        "exit_only": "a.in_time IS NULL",
+        "no_exit": "a.status_note='no_exit'",
+    }.get(status)
+    if status_sql:
+        where.append(status_sql)
+    return {"from": date_from, "to": date_to, "where": " AND ".join(where), "params": params,
+            "base_where": " AND ".join(base_where), "base_params": base_params}
+
+
+def _format_duration(seconds):
+    if seconds is None or seconds < 0:
+        return ""
+    seconds = int(seconds)
+    if seconds >= 3600:
+        return f"{seconds // 3600}h {(seconds % 3600) // 60:02d}m"
+    if seconds >= 60:
+        return f"{seconds // 60}m {seconds % 60:02d}s"
+    return f"{seconds}s"
+
+
+def _access_row_dict(r):
+    if r["in_time"] and r["out_time"]:
+        status = "Completed"
+    elif r["in_time"] and r["status_note"] == "no_exit":
+        status = "No Exit"
+    elif r["in_time"]:
+        status = "Inside"
+    else:
+        status = "Exit Only"
+    duration = None
+    if r["in_time"] and r["out_time"]:
+        try:
+            duration = (datetime.strptime(r["out_time"], "%Y-%m-%d %H:%M:%S")
+                        - datetime.strptime(r["in_time"], "%Y-%m-%d %H:%M:%S")).total_seconds()
+        except ValueError:
+            duration = None
+    in_cam, out_cam = r["in_camera_name"] or "", r["out_camera_name"] or ""
+    camera = in_cam or out_cam
+    if in_cam and out_cam and in_cam != out_cam:
+        camera = f"{in_cam} → {out_cam}"
+    snapshot = r["in_snapshot"] or r["out_snapshot"] or ""
+    return {
+        "id": r["id"], "person_id": r["person_id"], "person_name": r["person_name"],
+        "person_type": r["person_type"], "camera": camera or "—",
+        "in_time": r["in_time"] or "", "out_time": r["out_time"] or "",
+        "duration_seconds": duration, "duration": _format_duration(duration),
+        "status": status,
+        "snapshot_url": url_for("static", filename=snapshot) if snapshot else None,
+        "photo_url": url_for("static", filename="uploads/people/" + r["photo_filename"]) if r["photo_filename"] else None,
+    }
+
+
+_ACCESS_SELECT = """SELECT a.*, COALESCE(p.photo_filename, '') AS photo_filename
+    FROM access_history a
+    LEFT JOIN people p ON a.person_key LIKE 'P:%' AND p.person_id = a.person_id"""
+
+
+@app.route("/admin/global-persons")
+@admin_required
+def global_persons_page():
+    """Global Person Tracking: one row per identity (known / U-code / B-code) seen
+    on any camera, built straight from global_person_sightings - see
+    record_global_sighting(), called from record_recognition_event() (known),
+    assign_unknown_code() (face-based Unknown) and assign_body_code() (faceless,
+    appearance-only). Read-only diagnostic view; nothing here is editable.
+    """
+    db = get_db()
+    rows = db.execute("""
+        SELECT global_id,
+               kind,
+               MAX(label) AS label,
+               MIN(seen_at) AS first_seen,
+               MAX(seen_at) AS last_seen,
+               COUNT(*) AS observations,
+               COUNT(DISTINCT camera_id) AS cameras_visited,
+               GROUP_CONCAT(DISTINCT NULLIF(camera_name, '')) AS cameras
+        FROM global_person_sightings
+        GROUP BY global_id
+        ORDER BY last_seen DESC
+        LIMIT 200
+    """).fetchall()
+    return render_template("global_persons.html", user=g.user, rows=[dict(r) for r in rows])
+
+
+@app.route("/admin/global-persons/clear", methods=["POST"])
+@admin_required
+def clear_global_persons():
+    """Wipe the Global Person Tracking history (sightings only - never touches
+    Access History, events, or the registered people / unknown_faces / body_persons
+    identity tables themselves, so U-/B-codes keep matching the same way)."""
+    db = get_db()
+    db.execute("DELETE FROM global_person_sightings")
+    db.commit()
+    flash("Global Person Tracking history cleared.", "success")
+    return redirect(url_for("global_persons_page"))
+
+
+@app.route("/access-history")
+@login_required
+def access_history_page():
+    """Separate Access History page. Admin sees the ON/OFF switch; users only view."""
+    cameras = get_db().execute("SELECT id, name FROM cameras ORDER BY id").fetchall()
+    return render_template("access_history.html", user=g.user, is_admin=acting_role() == "admin",
+                           settings=get_settings(), cameras=cameras,
+                           today=datetime.now().strftime("%Y-%m-%d"))
+
+
+@app.route("/api/access-history")
+@login_required
+def api_access_history():
+    enabled = get_settings().get("access_history", "0") == "1"
+    is_admin = acting_role() == "admin"
+    f = _access_filters()
+    empty_stats = {"authorized_entries": 0, "unknown_entries": 0, "blocked_entries": 0, "inside": 0, "total": 0}
+    if not is_admin and (not enabled or get_settings().get("access_user_view", "1") != "1"):
+        # Users cannot see history while the admin has Access History turned OFF.
+        return jsonify(ok=True, enabled=False, rows=[], stats=empty_stats, page=1, pages=1, total=0,
+                       date_from=f["from"], date_to=f["to"])
+    try:
+        page = max(1, int(request.args.get("page", "1")))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        per_page = int(request.args.get("per_page", "10"))
+    except (TypeError, ValueError):
+        per_page = 10
+    if per_page not in (10, 25, 30, 50, 100):
+        per_page = 10
+    db = get_db()
+    s = db.execute(f"""SELECT
+            SUM(CASE WHEN a.person_type='Authorized' AND a.in_time IS NOT NULL THEN 1 ELSE 0 END),
+            SUM(CASE WHEN a.person_type='Unknown' AND a.in_time IS NOT NULL THEN 1 ELSE 0 END),
+            SUM(CASE WHEN a.person_type='Blocked' AND a.in_time IS NOT NULL THEN 1 ELSE 0 END),
+            SUM(CASE WHEN a.in_time IS NOT NULL AND a.out_time IS NULL AND a.status_note='' THEN 1 ELSE 0 END),
+            COUNT(*)
+        FROM access_history a WHERE {f['base_where']}""", f["base_params"]).fetchone()
+    stats = {"authorized_entries": s[0] or 0, "unknown_entries": s[1] or 0, "blocked_entries": s[2] or 0,
+             "inside": s[3] or 0, "total": s[4] or 0}
+    total = db.execute(f"SELECT COUNT(*) FROM access_history a WHERE {f['where']}", f["params"]).fetchone()[0]
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = min(page, pages)
+    rows = db.execute(f"""{_ACCESS_SELECT} WHERE {f['where']}
+                          ORDER BY COALESCE(a.in_time, a.out_time) DESC, a.id DESC LIMIT ? OFFSET ?""",
+                      f["params"] + [per_page, (page - 1) * per_page]).fetchall()
+    return jsonify(ok=True, enabled=enabled, rows=[_access_row_dict(r) for r in rows], stats=stats,
+                   page=page, pages=pages, per_page=per_page, total=total,
+                   date_from=f["from"], date_to=f["to"])
+
+
+def _delete_access_files(paths):
+    """Delete snapshot files that no remaining access_history row uses (only under uploads/access)."""
+    db, removed = get_db(), 0
+    root = (Path(app.static_folder or "static") / "uploads" / "access").resolve()
+    for rel in {p for p in paths if p}:
+        still_used = db.execute("SELECT 1 FROM access_history WHERE in_snapshot=? OR out_snapshot=? LIMIT 1", (rel, rel)).fetchone()
+        if still_used:
+            continue
+        try:
+            path = (Path(app.static_folder or "static") / rel).resolve()
+            if root in path.parents and path.is_file():
+                path.unlink()
+                removed += 1
+        except OSError as exc:
+            print(f"[AccessHistory] Could not delete {rel}: {exc}")
+    return removed
+
+
+# ---------------- Automatic clean-up (retention) ----------------
+RETENTION_CHOICES = ("0", "7", "14", "30", "60", "90", "180", "365")
+RETENTION_LOCK = __import__("threading").Lock()
+_retention_thread = None
+
+
+def run_retention_cleanup():
+    """Delete events (+ photos / videos / appearance) and Access History older than the set days.
+
+    0 days = keep forever. Returns a summary dict. Safe to call at any time.
+    """
+    summary = {"events": 0, "event_files": 0, "access": 0, "access_photos": 0, "crossings": 0}
+    if not RETENTION_LOCK.acquire(blocking=False):
+        return summary
+    try:
+        with app.app_context():
+            db = get_db()
+            settings = get_settings()
+            static_root = Path(app.static_folder or "static").resolve()
+            events_root = (static_root / "uploads" / "events").resolve()
+            ev_days = int(settings.get("retention_events_days", "0") or 0)
+            if ev_days > 0:
+                cutoff = (datetime.now() - timedelta(days=ev_days)).strftime("%Y-%m-%d")
+                while True:
+                    rows = db.execute("SELECT id, image_filename, video_filename FROM events WHERE date(event_time) < ? LIMIT 500",
+                                      (cutoff,)).fetchall()
+                    if not rows:
+                        break
+                    ids = [r["id"] for r in rows]
+                    marks = ",".join("?" * len(ids))
+                    db.execute(f"DELETE FROM person_appearance WHERE event_id IN ({marks})", ids)
+                    db.execute(f"DELETE FROM events WHERE id IN ({marks})", ids)
+                    db.commit()
+                    summary["events"] += len(ids)
+                    for r in rows:
+                        for rel in (r["image_filename"], r["video_filename"]):
+                            if not rel:
+                                continue
+                            try:
+                                path = (static_root / rel).resolve()
+                                if events_root in path.parents and path.is_file():
+                                    path.unlink()
+                                    summary["event_files"] += 1
+                            except OSError:
+                                pass
+            ac_days = int(settings.get("retention_access_days", "0") or 0)
+            if ac_days > 0:
+                cutoff = (datetime.now() - timedelta(days=ac_days)).strftime("%Y-%m-%d")
+                where = "date(COALESCE(in_time, out_time)) < ?"
+                snaps = [p for r in db.execute(f"SELECT in_snapshot, out_snapshot FROM access_history WHERE {where}", (cutoff,))
+                         for p in (r[0], r[1])]
+                with ACCESS_HISTORY_LOCK:
+                    summary["access"] = db.execute(f"DELETE FROM access_history WHERE {where}", (cutoff,)).rowcount
+                    summary["crossings"] = db.execute("DELETE FROM line_crossings WHERE date(event_time) < ?", (cutoff,)).rowcount
+                    db.commit()
+                summary["access_photos"] = _delete_access_files(snaps)
+        if any(summary.values()):
+            print(f"[Cleanup] Removed {summary['events']} old event(s) ({summary['event_files']} file(s)), "
+                  f"{summary['access']} access record(s), {summary['crossings']} IN/OUT count(s).")
+    except Exception as exc:
+        print(f"[Cleanup] Failed: {exc}")
+    finally:
+        RETENTION_LOCK.release()
+    return summary
+
+
+def start_retention_thread():
+    """Run the clean-up 1 minute after start, then every hour."""
+    global _retention_thread
+    if _retention_thread is not None:
+        return
+
+    def loop():
+        stop = __import__("threading").Event()
+        stop.wait(60)
+        while True:
+            run_retention_cleanup()
+            stop.wait(3600)
+    _retention_thread = __import__("threading").Thread(target=loop, name="RetentionCleanup", daemon=True)
+    _retention_thread.start()
+
+
+@app.route("/admin/retention", methods=["POST"])
+@admin_required
+def save_retention():
+    payload = request.get_json(silent=True) or {}
+    values = {}
+    for key in ("retention_events_days", "retention_access_days"):
+        if key in payload:
+            value = str(payload[key])
+            if value not in RETENTION_CHOICES:
+                return jsonify(ok=False, message="Choose one of the listed periods."), 400
+            values[key] = value
+    if not values:
+        return jsonify(ok=False, message="Nothing to save."), 400
+    save_settings(values)
+    summary = run_retention_cleanup()  # apply the new period now
+    removed = summary["events"] + summary["access"]
+    return jsonify(ok=True, summary=summary,
+                   message="Saved." + (f" Removed {summary['events']} old event(s) and {summary['access']} old access record(s)." if removed else ""))
+
+
+@app.route("/admin/access-history/delete", methods=["POST"])
+@admin_required
+def delete_access_history():
+    """Delete Access History rows (admin only).
+
+    JSON: {mode: 'ids'|'range'|'older'|'all', ids: [...], from, to, use_filters, q, status, ptype, camera,
+           days, include_crossings: bool, dry_run: bool}
+    dry_run returns how many rows would be deleted without deleting anything.
+    """
+    payload = request.get_json(silent=True) or {}
+    mode = str(payload.get("mode") or "")
+    db = get_db()
+    crossings_where, crossings_params = None, []
+    if mode == "ids":
+        try:
+            ids = sorted({int(i) for i in payload.get("ids") or []})[:1000]
+        except (TypeError, ValueError):
+            return jsonify(ok=False, message="Invalid record IDs."), 400
+        if not ids:
+            return jsonify(ok=False, message="Select at least one record."), 400
+        where, params = f"a.id IN ({','.join('?' * len(ids))})", ids
+    elif mode == "range":
+        args = {"from": payload.get("from"), "to": payload.get("to")}
+        if payload.get("use_filters"):
+            args.update({k: payload.get(k) or "" for k in ("q", "status", "ptype", "camera")})
+        f = _access_filters(args)
+        where, params = f["where"], f["params"]
+        crossings_where, crossings_params = "date(event_time) BETWEEN ? AND ?", [f["from"], f["to"]]
+    elif mode == "older":
+        try:
+            days = max(1, min(3650, int(payload.get("days"))))
+        except (TypeError, ValueError):
+            return jsonify(ok=False, message="Choose how many days to keep."), 400
+        cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        where, params = "date(COALESCE(a.in_time, a.out_time)) < ?", [cutoff]
+        crossings_where, crossings_params = "date(event_time) < ?", [cutoff]
+    elif mode == "all":
+        where, params = "1=1", []
+        crossings_where, crossings_params = "1=1", []
+    else:
+        return jsonify(ok=False, message="Unknown delete mode."), 400
+    include_crossings = bool(payload.get("include_crossings")) and crossings_where is not None
+    count = db.execute(f"SELECT COUNT(*) FROM access_history a WHERE {where}", params).fetchone()[0]
+    crossings = db.execute(f"SELECT COUNT(*) FROM line_crossings WHERE {crossings_where}", crossings_params).fetchone()[0] \
+        if include_crossings else 0
+    if payload.get("dry_run"):
+        return jsonify(ok=True, count=count, crossings=crossings)
+    snaps = [p for r in db.execute(f"SELECT a.in_snapshot, a.out_snapshot FROM access_history a WHERE {where}", params)
+             for p in (r[0], r[1])]
+    with ACCESS_HISTORY_LOCK:
+        db.execute(f"DELETE FROM access_history WHERE id IN (SELECT a.id FROM access_history a WHERE {where})", params)
+        if include_crossings:
+            db.execute(f"DELETE FROM line_crossings WHERE {crossings_where}", crossings_params)
+        db.commit()
+    photos = _delete_access_files(snaps)
+    print(f"[AccessHistory] Admin {g.user['username']} deleted {count} record(s), {crossings} line crossing(s), {photos} photo(s)")
+    return jsonify(ok=True, deleted=count, crossings_deleted=crossings, photos_deleted=photos,
+                   message=f"Deleted {count} record(s)" + (f" and {crossings} IN/OUT count(s)" if include_crossings else "") + ".")
+
+
+@app.route("/access-history/export.csv")
+@login_required
+def export_access_history():
+    import csv
+    import io
+    _s = get_settings()
+    if acting_role() != "admin" and (_s.get("access_history", "0") != "1" or _s.get("access_user_view", "1") != "1"):
+        abort(403)
+    f = _access_filters()
+    rows = get_db().execute(f"""{_ACCESS_SELECT} WHERE {f['where']}
+                                ORDER BY COALESCE(a.in_time, a.out_time) DESC, a.id DESC LIMIT 50000""",
+                            f["params"]).fetchall()
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["Person ID", "Name", "Person Type", "Camera", "IN Time", "OUT Time", "Duration", "Status"])
+    for r in rows:
+        d = _access_row_dict(r)
+        writer.writerow([d["person_id"], d["person_name"], d["person_type"], d["camera"],
+                         d["in_time"], d["out_time"], d["duration"], d["status"]])
+    filename = f"access_history_{f['from']}_to_{f['to']}.csv"
+    return Response("﻿" + out.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.route("/admin/access-settings", methods=["POST"])
+@admin_required
+def save_access_settings():
+    """Access Settings tab: user visibility, IN/OUT pairing window, unknown-ID memory."""
+    try:
+        pair_hours = int(request.form.get("access_pair_hours", "24"))
+        memory_days = int(request.form.get("unknown_memory_days", "30"))
+        if not (1 <= pair_hours <= 168 and 1 <= memory_days <= 365):
+            raise ValueError
+    except (TypeError, ValueError):
+        flash("Pairing window must be 1–168 hours and unknown-ID memory 1–365 days.", "error")
+        return redirect(url_for("admin_settings") + "#access")
+    save_settings({
+        "access_user_view": "1" if request.form.get("access_user_view") == "on" else "0",
+        "access_pair_hours": str(pair_hours),
+        "unknown_memory_days": str(memory_days),
+    })
+    global _unknown_gallery
+    with ACCESS_HISTORY_LOCK:
+        _unknown_gallery = None   # reload with the new memory period
+    flash("Access settings saved.", "success")
+    return redirect(url_for("admin_settings") + "#access")
+
+
+@app.route("/admin/access-history/toggle", methods=["POST"])
+@admin_required
+def toggle_access_history():
+    payload = request.get_json(silent=True) or {}
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        return jsonify(ok=False, message="Invalid Access History state."), 400
+    save_settings({"access_history": "1" if enabled else "0"})
+    return jsonify(ok=True, enabled=enabled,
+                   message="Access History recording ON." if enabled else "Access History recording OFF.")
+
+
+@app.route("/admin/access/cross-cam-reid/toggle", methods=["POST"])
+@admin_required
+def toggle_cross_cam_reid():
+    payload = request.get_json(silent=True) or {}
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        return jsonify(ok=False, message="Invalid Cross-Camera Matching state."), 400
+    save_settings({"cross_cam_reid": "1" if enabled else "0"})
+    global _unknown_gallery
+    with ACCESS_HISTORY_LOCK:
+        _unknown_gallery = None
+    return jsonify(ok=True, enabled=enabled,
+                   message="OSNet appearance is used to help match Unknown visitors across cameras."
+                           if enabled else "Unknown visitors are matched by face only (OSNet signal OFF).")
+
+
+@app.route("/admin/access/cross-cam-reid/weight", methods=["POST"])
+@admin_required
+def set_cross_cam_reid_weight():
+    payload = request.get_json(silent=True) or {}
+    value = str(payload.get("weight", ""))
+    if cross_cam_reid is None or value not in cross_cam_reid.WEIGHT_CHOICES:
+        return jsonify(ok=False, message="Choose 0, 0.15, 0.25 or 0.35."), 400
+    save_settings({"cross_cam_reid_weight": value})
+    global _unknown_gallery
+    with ACCESS_HISTORY_LOCK:
+        _unknown_gallery = None
+    return jsonify(ok=True, weight=value, message=f"Appearance influence set to {value}.")
+
+
+@app.route("/admin/access/body-tracking/toggle", methods=["POST"])
+@admin_required
+def toggle_body_tracking():
+    payload = request.get_json(silent=True) or {}
+    if payload.get("enabled") is True and cross_cam_reid is None:
+        return jsonify(ok=False, message="cross_cam_reid.py not available."), 400
+    return _toggle_setting(
+        "body_tracking",
+        "Faceless people now get a numbered, colour-coded box (OSNet) that follows "
+        "them across cameras - no face or name needed, but similar outfits can be "
+        "confused with each other.",
+        "Faceless people are shown as plain boxes again.")
+
+
+@app.route("/admin/tracking/body-match-threshold", methods=["POST"])
+@admin_required
+def set_body_match_threshold():
+    """How sure an appearance (OSNet) match needs to be before it is trusted with
+    no face to back it up - same-camera continuity (someone turns away) AND
+    cross-camera Re-ID (see assign_body_code) both use this one value. Lower it if
+    a known/Unknown person loses their identity whenever their face is briefly
+    hidden; raise it if two different people in similar clothes get merged."""
+    payload = request.get_json(silent=True) or {}
+    value = str(payload.get("threshold", ""))
+    if value not in BODY_MATCH_THRESHOLD_CHOICES:
+        return jsonify(ok=False, message="Choose 0.45, 0.55 or 0.65."), 400
+    save_settings({"body_match_threshold": value})
+    return jsonify(ok=True, threshold=value, message=f"Body/Clothing Match Sensitivity set to {value}.")
+
+
+@app.route("/admin/tracking/authorized-body-reid/toggle", methods=["POST"])
+@admin_required
+def toggle_authorized_body_reid():
+    payload = request.get_json(silent=True) or {}
+    if payload.get("enabled") is True and cross_cam_reid is None:
+        return jsonify(ok=False, message="cross_cam_reid.py not available."), 400
+    return _toggle_setting(
+        "authorized_body_reid",
+        "Registered people keep their name, status and box colour even while their "
+        "face is not visible, matched on clothing/body appearance (OSNet) against "
+        "their own profile built from earlier face confirmations. An unregistered "
+        "person is never given an identity this way - they always stay Unknown.",
+        "Registered people now show as a plain Unknown/body box whenever their face "
+        "is not visible, same as anyone else.")
+
+
+@app.route("/admin/tracking/authorized-body-reid-threshold", methods=["POST"])
+@admin_required
+def set_authorized_body_reid_threshold():
+    """How sure a body/clothing match needs to be before it is trusted to label a new
+    track with a REGISTERED person's name (no face in view at all). Separate from, and
+    normally stricter than, "Body/Clothing Match Sensitivity" above (which only ever
+    keeps an EXISTING track moving, never assigns a new identity) - misidentifying a
+    stranger as an authorized person is a bigger mistake than losing an anonymous box."""
+    payload = request.get_json(silent=True) or {}
+    value = str(payload.get("threshold", ""))
+    if value not in AUTHORIZED_BODY_REID_THRESHOLD_CHOICES:
+        return jsonify(ok=False, message="Choose 0.55, 0.65 or 0.75."), 400
+    save_settings({"authorized_body_reid_threshold": value})
+    return jsonify(ok=True, threshold=value, message=f"Authorized Match Sensitivity set to {value}.")
+
+
+@app.route("/admin/tracking/authorized-profile-refresh-days", methods=["POST"])
+@admin_required
+def set_authorized_profile_refresh_days():
+    """How long a registered person's AUTOMATICALLY-learned clothing/body profile
+    (built from their own clean face confirmations - see maybe_refresh_authorized_profile)
+    is kept as-is before it's eligible to be replaced by a newer sample. A clean
+    sample that looks like a DIFFERENT outfit always replaces the profile sooner
+    than this, regardless of this setting; this only controls how long the SAME
+    outfit's vector is trusted/left alone once saved."""
+    payload = request.get_json(silent=True) or {}
+    value = str(payload.get("days", ""))
+    if value not in AUTHORIZED_PROFILE_REFRESH_CHOICES:
+        return jsonify(ok=False, message="Choose 1, 2, 3 or 7 days."), 400
+    save_settings({"authorized_profile_refresh_days": value})
+    return jsonify(ok=True, days=value, message=f"Clothing Profile Refresh set to every {value} day(s).")
+
+
+@app.route("/admin/tracking/tracking-area", methods=["POST"])
+@admin_required
+def set_tracking_area():
+    """Where person/body detection and Re-ID (OSNet) is allowed to see anyone at all -
+    independent of "Face Detection Area" (Detection tab), which only ever gates FACES
+    and only ever keeps what's INSIDE its ROI. "Outside ROI" here EXCLUDES the drawn
+    shape instead and tracks everyone else - with no ROI drawn yet, there is nothing
+    to exclude, so everyone is tracked (same as "Full Area")."""
+    payload = request.get_json(silent=True) or {}
+    value = str(payload.get("area", ""))
+    if value not in ("Outside ROI", "Full Area"):
+        return jsonify(ok=False, message="Choose Outside ROI or Full Area."), 400
+    save_settings({"tracking_area": value})
+    return jsonify(ok=True, area=value, message=f"Tracking Area set to {value}.")
+
+
+@app.route("/admin/tracking/reid-diagnostics/toggle", methods=["POST"])
+@admin_required
+def toggle_reid_diagnostics():
+    return _toggle_setting(
+        "reid_diagnostics",
+        "Printing Re-ID diagnostics to the server console every few seconds per "
+        "camera (extraction counts, best similarity seen, threshold, bridge "
+        "result) - look at the console/terminal running app.py.",
+        "Re-ID diagnostics stopped.")
+
+
+@app.route("/admin/tracking/body-shape-reid/toggle", methods=["POST"])
+@admin_required
+def toggle_body_shape_reid():
+    payload = request.get_json(silent=True) or {}
+    if payload.get("enabled") is True and body_shape_extractor is None:
+        return jsonify(ok=False, message="body_shape_extractor.py not available."), 400
+    return _toggle_setting(
+        "body_shape_reid",
+        "Experimental: a registered person's body-SHAPE (shoulder/chest/waist/hip "
+        "silhouette ratios from the YOLO person mask) is now learned in the "
+        "background from the same clean face confirmations as their clothing "
+        "profile. This does not yet change who gets recognised as anyone - it "
+        "only builds the profile for the upcoming fusion step.",
+        "Body-shape profile learning stopped.")
+
+
+@app.route("/admin/tracking/pose-reid/toggle", methods=["POST"])
+@admin_required
+def toggle_pose_reid():
+    payload = request.get_json(silent=True) or {}
+    if payload.get("enabled") is True and pose_estimator is None:
+        return jsonify(ok=False, message="pose_estimator.py not available."), 400
+    no_model = payload.get("enabled") is True and not pose_estimator.MODEL_PATH.is_file()
+    return _toggle_setting(
+        "pose_reid",
+        ("Model file models/yolo11n-pose.onnx not found - the setting is ON, but no "
+         "pose profile will actually be learned until that file is added."
+         if no_model else
+         "Experimental: a registered person's body-proportion (pose keypoint) "
+         "vector is now learned in the background from the same clean face "
+         "confirmations as their clothing profile. This does not yet change who "
+         "gets recognised as anyone - it only builds the profile for the "
+         "upcoming fusion step."),
+        "Pose profile learning stopped.")
+
+
+def _appearance_embedding_from_upload(file_storage):
+    """One OSNet embedding from an uploaded clothing/body reference photo, for the
+    manual "Clothing/Body Appearance" enrollment below - lets an admin set a REGISTERED
+    person's profile directly from a clean, controlled photo instead of only ever
+    relying on whatever got auto-captured live (see AUTHORIZED_APPEARANCE_* and
+    update_authorized_appearance() - this is the deliberate, test-friendly alternative
+    requested after a wrong-person match, so it is easy to tell "bad auto-captured
+    sample" apart from "the model/threshold genuinely can't tell these two people
+    apart in their clothing").
+
+    Prefers the YOLO full-person box in the photo - the SAME framing
+    extract_embedding_from_box() uses everywhere else in this file (see the crop-
+    consistency fix in record_recognition_event/update_tracks) - so a manually saved
+    profile is directly comparable to a live faceless query, not a different crop
+    region. Falls back to the whole image when person detection can't find anyone in
+    it (no model file, or a tight already-cropped photo) rather than refusing outright.
+    """
+    if cv2 is None or cross_cam_reid is None:
+        return None
+    import numpy as np
+    data = file_storage.read()
+    try:
+        file_storage.stream.seek(0)
+    except Exception:
+        pass
+    if not data:
+        return None
+    frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        return None
+    box = None
+    if detect_people is not None and person_model_path is not None and person_model_path():
+        try:
+            people = detect_people(frame)
+            if people:
+                box = max(people, key=lambda p: (p["x2"] - p["x1"]) * (p["y2"] - p["y1"]))
+        except Exception:
+            box = None
+    if box is None:
+        h, w = frame.shape[:2]
+        box = {"x1": 0, "y1": 0, "x2": w, "y2": h}
+    return cross_cam_reid.extract_embedding_from_box(frame, box)
+
+
+def _shape_vector_from_upload(file_storage):
+    """One body-shape vector (+ quality) from an uploaded reference photo - the
+    manual, upload-a-photo alternative to waiting for Hybrid Re-ID Branch B to
+    learn a profile from live sightings (see maybe_refresh_body_shape_profile).
+    Needs a YOLO person box WITH a segmentation mask (person_detection.py
+    always returns one when it finds anyone) - a photo with no detectable
+    person, or no Person Detection model installed, yields None. Never raises."""
+    if cv2 is None or body_shape_extractor is None or detect_people is None:
+        return None
+    import numpy as np
+    data = file_storage.read()
+    try:
+        file_storage.stream.seek(0)
+    except Exception:
+        pass
+    if not data:
+        return None
+    frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        return None
+    try:
+        people = detect_people(frame)
+    except Exception:
+        people = []
+    if not people:
+        return None  # no mask -> extract_shape_vector would return None anyway, but skip the call
+    box = max(people, key=lambda p: (p["x2"] - p["x1"]) * (p["y2"] - p["y1"]))
+    try:
+        vector, quality = body_shape_extractor.extract_shape_vector(box)
+    except Exception:
+        return None
+    return (vector, quality) if vector is not None else None
+
+
+def _pose_vector_from_upload(file_storage):
+    """One pose-proportion vector (+ quality) from an uploaded reference photo -
+    the manual alternative to Hybrid Re-ID Branch C's live learning (see
+    maybe_refresh_pose_profile). Needs the pose model (models/yolo11n-pose.onnx)
+    and a usable person box; falls back to the whole image as the box when
+    Person Detection can't find anyone (same fallback as the appearance
+    upload above). None on anything missing - never raises."""
+    if cv2 is None or pose_estimator is None or pose_feature_extractor is None:
+        return None
+    import numpy as np
+    data = file_storage.read()
+    try:
+        file_storage.stream.seek(0)
+    except Exception:
+        pass
+    if not data:
+        return None
+    frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        return None
+    box = None
+    if detect_people is not None:
+        try:
+            people = detect_people(frame)
+            if people:
+                box = max(people, key=lambda p: (p["x2"] - p["x1"]) * (p["y2"] - p["y1"]))
+        except Exception:
+            box = None
+    if box is None:
+        h, w = frame.shape[:2]
+        box = {"x1": 0, "y1": 0, "x2": w, "y2": h}
+    try:
+        pose = pose_estimator.estimate_pose_from_box(frame, box)
+        if pose is None:
+            return None
+        vector, quality = pose_feature_extractor.extract_pose_vector(pose["keypoints"], pose["box_h"])
+    except Exception:
+        return None
+    return (vector, quality) if vector is not None else None
+
+
+@app.route("/admin/people/<int:person_pk>/body-shape", methods=["POST"])
+@admin_required
+def set_person_body_shape(person_pk):
+    """Manually set (REPLACE, not blend) a registered person's body-shape
+    profile from 1-5 uploaded reference photos - the upload alternative to
+    waiting for Hybrid Re-ID Branch B to learn one from live sightings. Same
+    deliberate-admin-action convention as set_person_appearance(): a manual
+    save here is meant to BE the profile, so it never blends with whatever
+    (if anything) was auto-learned before it."""
+    person = get_db().execute("SELECT person_id, name FROM people WHERE id=?", (person_pk,)).fetchone()
+    if not person:
+        flash("Person not found.", "error")
+        return redirect(url_for("admin_dashboard"))
+    if body_shape_extractor is None:
+        flash("body_shape_extractor.py not available - body-shape profile eka save karanna bari.", "error")
+        return redirect(url_for("edit_person", person_pk=person_pk) + "#shape")
+    photos = [f for f in request.files.getlist("shape_photos") if f and f.filename][:5]
+    if not photos:
+        flash("Full-body photo ekak hari select karanna.", "error")
+        return redirect(url_for("edit_person", person_pk=person_pk) + "#shape")
+    if any(not allowed_file(p.filename) for p in photos):
+        flash("Images JPG, JPEG, PNG, WEBP format walin wenna oni.", "error")
+        return redirect(url_for("edit_person", person_pk=person_pk) + "#shape")
+    import numpy as np
+    vectors, qualities = [], []
+    for photo in photos:
+        try:
+            result = _shape_vector_from_upload(photo)
+        except Exception as exc:
+            print(f"[BodyShape] Manual shape extraction failed for one photo: {exc}")
+            result = None
+        if result is not None:
+            vectors.append(result[0])
+            qualities.append(result[1])
+    if not vectors:
+        flash("Me photo(s) walin body-shape ekak extract karanna bari una - full body (head to feet) "
+              "penena, Person Detection ekata clear widiyata detect wena photo ekak try karanna.", "error")
+        return redirect(url_for("edit_person", person_pk=person_pk) + "#shape")
+    avg = np.mean(np.stack(vectors), axis=0).astype(np.float32)
+    quality = float(max(qualities))  # the best single photo's confidence - never diluted by a worse one
+    db = get_db()
+    db.execute(
+        """INSERT INTO body_shape_features(person_id, shape_vector, quality, samples, updated_at)
+           VALUES(?,?,?,?,CURRENT_TIMESTAMP)
+           ON CONFLICT(person_id) DO UPDATE SET
+             shape_vector=excluded.shape_vector, quality=excluded.quality,
+             samples=excluded.samples, updated_at=CURRENT_TIMESTAMP""",
+        (person["person_id"], avg.tobytes(), quality, len(vectors)))
+    db.commit()
+    invalidate_body_shape_gallery()
+    flash(f"{person['name']} ge body-shape profile eka {len(vectors)} photo(wkin) save una.", "success")
+    return redirect(url_for("edit_person", person_pk=person_pk) + "#shape")
+
+
+@app.route("/admin/people/<int:person_pk>/body-shape/clear", methods=["POST"])
+@admin_required
+def clear_person_body_shape(person_pk):
+    """Delete person_id's body-shape profile entirely, so the next real,
+    face-confirmed sighting (or a fresh manual upload) starts from scratch."""
+    person = get_db().execute("SELECT person_id FROM people WHERE id=?", (person_pk,)).fetchone()
+    if person and person["person_id"]:
+        get_db().execute("DELETE FROM body_shape_features WHERE person_id=?", (person["person_id"],))
+        get_db().commit()
+        invalidate_body_shape_gallery()
+        flash("Body-shape profile cleared.", "success")
+    return redirect(url_for("edit_person", person_pk=person_pk) + "#shape")
+
+
+@app.route("/admin/people/<int:person_pk>/pose", methods=["POST"])
+@admin_required
+def set_person_pose(person_pk):
+    """Manually set (REPLACE, not blend) a registered person's pose profile
+    from 1-5 uploaded reference photos - the upload alternative to waiting
+    for Hybrid Re-ID Branch C to learn one from live sightings."""
+    person = get_db().execute("SELECT person_id, name FROM people WHERE id=?", (person_pk,)).fetchone()
+    if not person:
+        flash("Person not found.", "error")
+        return redirect(url_for("admin_dashboard"))
+    if pose_estimator is None or pose_feature_extractor is None:
+        flash("pose_estimator.py / pose_feature_extractor.py not available.", "error")
+        return redirect(url_for("edit_person", person_pk=person_pk) + "#pose")
+    if not pose_estimator.pose_available():
+        flash(f"Pose model eka load wela na ({pose_estimator.MODEL_PATH.name}) - pose profile eka "
+              f"save karanna bari. export_yolo_pose_onnx.py run karala models/ folder ekata dala balanna.", "error")
+        return redirect(url_for("edit_person", person_pk=person_pk) + "#pose")
+    photos = [f for f in request.files.getlist("pose_photos") if f and f.filename][:5]
+    if not photos:
+        flash("Full-body photo ekak hari select karanna.", "error")
+        return redirect(url_for("edit_person", person_pk=person_pk) + "#pose")
+    if any(not allowed_file(p.filename) for p in photos):
+        flash("Images JPG, JPEG, PNG, WEBP format walin wenna oni.", "error")
+        return redirect(url_for("edit_person", person_pk=person_pk) + "#pose")
+    import numpy as np
+    vectors, qualities = [], []
+    for photo in photos:
+        try:
+            result = _pose_vector_from_upload(photo)
+        except Exception as exc:
+            print(f"[PoseEstimator] Manual pose extraction failed for one photo: {exc}")
+            result = None
+        if result is not None:
+            vectors.append(result[0])
+            qualities.append(result[1])
+    if not vectors:
+        flash("Me photo(s) walin pose ekak extract karanna bari una - full body, hodata penena "
+              "pose ekak thiyena photo ekak try karanna.", "error")
+        return redirect(url_for("edit_person", person_pk=person_pk) + "#pose")
+    avg = np.mean(np.stack(vectors), axis=0).astype(np.float32)
+    quality = float(max(qualities))
+    db = get_db()
+    db.execute(
+        """INSERT INTO pose_features(person_id, pose_vector, quality, samples, updated_at)
+           VALUES(?,?,?,?,CURRENT_TIMESTAMP)
+           ON CONFLICT(person_id) DO UPDATE SET
+             pose_vector=excluded.pose_vector, quality=excluded.quality,
+             samples=excluded.samples, updated_at=CURRENT_TIMESTAMP""",
+        (person["person_id"], avg.tobytes(), quality, len(vectors)))
+    db.commit()
+    invalidate_pose_gallery()
+    flash(f"{person['name']} ge pose profile eka {len(vectors)} photo(wkin) save una.", "success")
+    return redirect(url_for("edit_person", person_pk=person_pk) + "#pose")
+
+
+@app.route("/admin/people/<int:person_pk>/pose/clear", methods=["POST"])
+@admin_required
+def clear_person_pose(person_pk):
+    """Delete person_id's pose profile entirely, so the next real,
+    face-confirmed sighting (or a fresh manual upload) starts from scratch."""
+    person = get_db().execute("SELECT person_id FROM people WHERE id=?", (person_pk,)).fetchone()
+    if person and person["person_id"]:
+        get_db().execute("DELETE FROM pose_features WHERE person_id=?", (person["person_id"],))
+        get_db().commit()
+        invalidate_pose_gallery()
+        flash("Pose profile cleared.", "success")
+    return redirect(url_for("edit_person", person_pk=person_pk) + "#pose")
+
+
+@app.route("/admin/people/<int:person_pk>/appearance", methods=["POST"])
+@admin_required
+def set_person_appearance(person_pk):
+    """Manually set (REPLACE, not blend) a registered person's long-term clothing/body
+    profile from 1-5 clean reference photos - see _appearance_embedding_from_upload()
+    and update_authorized_appearance(). Unlike the automatic, live-captured profile,
+    this never blends with whatever was there before: an admin doing this deliberately
+    wants exactly these photos to be the profile, so an old bad sample cannot linger
+    and dilute it."""
+    person = get_db().execute("SELECT person_id, name FROM people WHERE id=?", (person_pk,)).fetchone()
+    if not person:
+        flash("Person not found.", "error")
+        return redirect(url_for("admin_dashboard"))
+    if cross_cam_reid is None or not cross_cam_reid.osnet_available():
+        flash("OSNet model eka load wela na (models/osnet_x0_25.onnx) - clothing/body profile eka save karanna bari.", "error")
+        return redirect(url_for("edit_person", person_pk=person_pk) + "#appearance")
+    photos = [f for f in request.files.getlist("appearance_photos") if f and f.filename][:5]
+    if not photos:
+        flash("Clothing/body photo ekak hari select karanna.", "error")
+        return redirect(url_for("edit_person", person_pk=person_pk) + "#appearance")
+    if any(not allowed_file(p.filename) for p in photos):
+        flash("Images JPG, JPEG, PNG, WEBP format walin wenna oni.", "error")
+        return redirect(url_for("edit_person", person_pk=person_pk) + "#appearance")
+    import numpy as np
+    vectors = []
+    for photo in photos:
+        try:
+            vec = _appearance_embedding_from_upload(photo)
+        except Exception as exc:
+            print(f"[AuthorizedReID] Manual appearance extraction failed for one photo: {exc}")
+            vec = None
+        if vec is not None:
+            vectors.append(vec)
+    if not vectors:
+        flash("Me photo(s) walin clothing/body signature ekak extract karanna bari una - "
+              "wena clear photo ekak try karanna (full body/torso penena widiyata).", "error")
+        return redirect(url_for("edit_person", person_pk=person_pk) + "#appearance")
+    avg = np.mean(np.stack(vectors), axis=0)
+    norm = float(np.linalg.norm(avg))
+    avg = (avg / norm if norm > 1e-6 else avg).astype(np.float32)
+    db = get_db()
+    db.execute(
+        """INSERT INTO authorized_appearance(person_id, appearance_embedding, samples, updated_at)
+           VALUES(?,?,?,CURRENT_TIMESTAMP)
+           ON CONFLICT(person_id) DO UPDATE SET
+             appearance_embedding=excluded.appearance_embedding,
+             samples=excluded.samples, updated_at=CURRENT_TIMESTAMP""",
+        (person["person_id"], avg.tobytes(), len(vectors)))
+    db.commit()
+    invalidate_authorized_appearance_gallery()
+    flash(f"{person['name']} ge clothing/body profile eka manually {len(vectors)} photo(s) walin save una - "
+          f"mulin thibba auto-learned profile eka replace una.", "success")
+    return redirect(url_for("edit_person", person_pk=person_pk) + "#appearance")
+
+
+@app.route("/admin/people/<int:person_pk>/appearance/clear", methods=["POST"])
+@admin_required
+def clear_person_appearance(person_pk):
+    """Delete person_id's long-term clothing/body profile entirely, so the next real
+    face confirmation starts building a fresh one from scratch (see
+    update_authorized_appearance)."""
+    person = get_db().execute("SELECT person_id FROM people WHERE id=?", (person_pk,)).fetchone()
+    if person and person["person_id"]:
+        get_db().execute("DELETE FROM authorized_appearance WHERE person_id=?", (person["person_id"],))
+        get_db().commit()
+        invalidate_authorized_appearance_gallery()
+        flash("Clothing/body profile cleared - ita passe real face confirmation ekakin aluthen hadenawa.", "success")
+    return redirect(url_for("edit_person", person_pk=person_pk) + "#appearance")
+
+
+# ---------------------------------------------------------------------------
+# Video Capture Enrollment (Admin Dashboard -> Live View panel).
+# Grabs RAW frames from the selected camera's live worker for VIDEO_ENROLL_SECONDS
+# (held in memory only - no video file is written), then builds all three Re-ID
+# profiles from them with the same per-branch code the manual photo uploads use,
+# and REPLACES each table row. Single person in frame is assumed: the largest
+# detected person box per frame is used. A frame that fails one branch is just
+# skipped for that branch; a branch with zero usable frames is not saved and the
+# summary says why.
+# ---------------------------------------------------------------------------
+VIDEO_ENROLL_SECONDS = 10
+VIDEO_ENROLL_FPS = 3             # frames sampled per second (~30 frames total)
+VIDEO_ENROLL_TOP_N = 10          # best-quality shape/pose samples averaged
+_VIDEO_ENROLL_JOBS = {}          # person_pk -> job dict (see _video_enroll_public)
+_VIDEO_ENROLL_LOCK = _threading.Lock()
+
+
+def _video_enroll_setting_on(camera_id, key):
+    """Global app setting with this camera's per-camera override applied."""
+    try:
+        with sqlite3.connect(DB_PATH, timeout=2) as db:
+            row = db.execute("SELECT setting_value FROM app_settings WHERE setting_key=?", (key,)).fetchone()
+            value = row[0] if row else "0"
+            if key in PER_CAMERA_KEYS:
+                over = db.execute("SELECT setting_value FROM camera_settings WHERE camera_id=? AND setting_key=?",
+                                  (int(camera_id), key)).fetchone()
+                if over:
+                    value = over[0]
+            return str(value) == "1"
+    except sqlite3.Error:
+        return False
+
+
+def _video_enroll_public(job):
+    return {k: job.get(k) for k in ("state", "elapsed", "duration", "frames", "summary", "branches", "message")}
+
+
+def _video_enroll_analyze(frames, camera_id):
+    """Run the three branches over the captured frames. Returns
+    {branch: {"ok": bool, "reason": str, ...data}}. Never raises."""
+    import numpy as np
+    res = {"appearance": {"ok": False, "reason": ""},
+           "shape": {"ok": False, "reason": ""},
+           "pose": {"ok": False, "reason": ""}}
+
+    # Which branches can run at all (and why not).
+    if detect_people is None or person_model_path is None or not person_model_path():
+        reason = "person detection model not installed"
+        for b in res.values():
+            b["reason"] = reason
+        return res
+    app_ok = cross_cam_reid is not None and cross_cam_reid.osnet_available()
+    if not app_ok:
+        res["appearance"]["reason"] = "OSNet model not installed"
+    shape_ok = body_shape_extractor is not None and _video_enroll_setting_on(camera_id, "person_detection")
+    if body_shape_extractor is None:
+        res["shape"]["reason"] = "body_shape_extractor.py not available"
+    elif not shape_ok:
+        res["shape"]["reason"] = "Person Detection is OFF"
+    pose_ok = False
+    if pose_estimator is None or pose_feature_extractor is None:
+        res["pose"]["reason"] = "pose modules not available"
+    elif not pose_estimator.MODEL_PATH.is_file():
+        res["pose"]["reason"] = "model not installed"
+    elif not pose_estimator.pose_available():
+        res["pose"]["reason"] = "model failed to load"
+    else:
+        pose_ok = True
+
+    embeddings, color_samples, shapes, poses = [], [], [], []
+    frames_with_person = 0
+    for frame in frames:
+        try:
+            people = detect_people(frame)
+        except Exception as exc:
+            print(f"[VideoEnroll] Person detection failed on a frame: {exc}")
+            people = []
+        if not people:
+            continue
+        frames_with_person += 1
+        box = max(people, key=lambda p: (p["x2"] - p["x1"]) * (p["y2"] - p["y1"]))
+        if app_ok:
+            try:
+                emb = cross_cam_reid.extract_embedding_from_box(frame, box)
+                if emb is not None:
+                    embeddings.append(np.asarray(emb, dtype=np.float32))
+            except Exception as exc:
+                print(f"[VideoEnroll] Appearance embedding failed on a frame: {exc}")
+            if sample_clothes_person is not None:
+                try:
+                    color_samples.append(sample_clothes_person(frame, box))
+                except Exception:
+                    pass
+        if shape_ok:
+            try:
+                vec, q = body_shape_extractor.extract_shape_vector(box)
+                if vec is not None:
+                    shapes.append((float(q), np.asarray(vec, dtype=np.float32)))
+            except Exception as exc:
+                print(f"[VideoEnroll] Shape extraction failed on a frame: {exc}")
+        if pose_ok:
+            try:
+                pose = pose_estimator.estimate_pose_from_box(frame, box)
+                if pose is not None:
+                    vec, q = pose_feature_extractor.extract_pose_vector(pose["keypoints"], pose["box_h"])
+                    if vec is not None:
+                        poses.append((float(q), np.asarray(vec, dtype=np.float32)))
+            except Exception as exc:
+                print(f"[VideoEnroll] Pose extraction failed on a frame: {exc}")
+
+    if frames_with_person == 0:
+        for name, b in res.items():
+            if not b["reason"]:
+                b["reason"] = "no person detected in any frame"
+        return res
+
+    if app_ok:
+        if embeddings:
+            avg = np.mean(np.stack(embeddings), axis=0)
+            norm = float(np.linalg.norm(avg))
+            avg = (avg / norm if norm > 1e-6 else avg).astype(np.float32)
+            up = low = ""
+            if vote_colors is not None and color_samples:
+                up, _ = vote_colors(color_samples, "upper")
+                low, _ = vote_colors(color_samples, "lower")
+            res["appearance"] = {"ok": True, "reason": "", "vector": avg, "samples": len(embeddings),
+                                 "upper": up or "", "lower": low or ""}
+        else:
+            res["appearance"]["reason"] = "no usable frames"
+
+    for name, items, ok in (("shape", shapes, shape_ok), ("pose", poses, pose_ok)):
+        if not ok:
+            continue
+        if not items:
+            res[name]["reason"] = ("no usable body mask" if name == "shape" else "no confident pose") + " in any frame"
+            continue
+        best = sorted(items, key=lambda t: t[0], reverse=True)[:VIDEO_ENROLL_TOP_N]
+        avg = np.mean(np.stack([v for _, v in best]), axis=0).astype(np.float32)
+        res[name] = {"ok": True, "reason": "", "vector": avg, "quality": best[0][0], "samples": len(best)}
+    return res
+
+
+def _video_enroll_save(person_id, res):
+    """REPLACE each successful branch's row for person_id. Returns list of saved branch names."""
+    saved = []
+    db = sqlite3.connect(DB_PATH, timeout=5)
+    try:
+        a = res["appearance"]
+        if a["ok"]:
+            # Whole profile replaced: the old learned alt (back) view is dropped too.
+            db.execute(
+                """INSERT INTO authorized_appearance(person_id, appearance_embedding, samples, updated_at,
+                                                     upper_color, lower_color, appearance_embedding_alt)
+                   VALUES(?,?,?,CURRENT_TIMESTAMP,?,?,NULL)
+                   ON CONFLICT(person_id) DO UPDATE SET
+                     appearance_embedding=excluded.appearance_embedding, samples=excluded.samples,
+                     updated_at=CURRENT_TIMESTAMP, upper_color=excluded.upper_color,
+                     lower_color=excluded.lower_color, appearance_embedding_alt=NULL""",
+                (person_id, a["vector"].tobytes(), a["samples"], a["upper"], a["lower"]))
+            saved.append("appearance")
+        s = res["shape"]
+        if s["ok"]:
+            db.execute(
+                """INSERT INTO body_shape_features(person_id, shape_vector, quality, samples, updated_at)
+                   VALUES(?,?,?,?,CURRENT_TIMESTAMP)
+                   ON CONFLICT(person_id) DO UPDATE SET
+                     shape_vector=excluded.shape_vector, quality=excluded.quality,
+                     samples=excluded.samples, updated_at=CURRENT_TIMESTAMP""",
+                (person_id, s["vector"].tobytes(), s["quality"], s["samples"]))
+            saved.append("shape")
+        p = res["pose"]
+        if p["ok"]:
+            db.execute(
+                """INSERT INTO pose_features(person_id, pose_vector, quality, samples, updated_at)
+                   VALUES(?,?,?,?,CURRENT_TIMESTAMP)
+                   ON CONFLICT(person_id) DO UPDATE SET
+                     pose_vector=excluded.pose_vector, quality=excluded.quality,
+                     samples=excluded.samples, updated_at=CURRENT_TIMESTAMP""",
+                (person_id, p["vector"].tobytes(), p["quality"], p["samples"]))
+            saved.append("pose")
+        db.commit()
+    finally:
+        db.close()
+    if "appearance" in saved:
+        invalidate_authorized_appearance_gallery()
+    if "shape" in saved:
+        invalidate_body_shape_gallery()
+    if "pose" in saved:
+        invalidate_pose_gallery()
+    return saved
+
+
+def _video_enroll_run(job, worker, person_id, camera_id):
+    frames = []
+    try:
+        started = time.monotonic()
+        interval = 1.0 / VIDEO_ENROLL_FPS
+        last_seq, next_grab = 0, started
+        while True:
+            now = time.monotonic()
+            elapsed = now - started
+            job["elapsed"] = min(VIDEO_ENROLL_SECONDS, int(elapsed))
+            if elapsed >= VIDEO_ENROLL_SECONDS:
+                break
+            if worker.stop_event.is_set():
+                raise RuntimeError("camera worker stopped during recording")
+            if now >= next_grab:
+                seq, frame = worker.latest_raw_frame()
+                if frame is not None and seq != last_seq:
+                    frames.append(frame.copy())
+                    last_seq = seq
+                    job["frames"] = len(frames)
+                next_grab = now + interval
+            time.sleep(0.05)
+        job["elapsed"] = VIDEO_ENROLL_SECONDS
+        if not frames:
+            raise RuntimeError("no frames received from the camera in 10s")
+        job["state"] = "analyzing"
+        res = _video_enroll_analyze(frames, camera_id)
+        frames.clear()  # release memory before the DB work
+        saved = _video_enroll_save(person_id, res)
+        labels = {"appearance": "Appearance", "shape": "Shape", "pose": "Pose"}
+        parts, branches = [], {}
+        for key in ("appearance", "shape", "pose"):
+            b = res[key]
+            if b["ok"]:
+                extra = f" ({b['samples']} frames)"
+                if key == "appearance" and (b["upper"] or b["lower"]):
+                    extra = f" ({b['samples']} frames; top {b['upper'] or '?'}, bottom {b['lower'] or '?'})"
+                parts.append(f"{labels[key]} ✓{extra}")
+                branches[key] = {"ok": True, "samples": b["samples"]}
+            else:
+                parts.append(f"{labels[key]}: skipped — {b['reason']}")
+                branches[key] = {"ok": False, "reason": b["reason"]}
+        job["branches"] = branches
+        job["summary"] = ", ".join(parts)
+        if saved:
+            job["state"] = "done"
+        else:
+            job["state"] = "error"
+            job["message"] = "Nothing saved - every branch was skipped."
+        try:  # logging must never turn a successful save into "Failed"
+            print(f"[VideoEnroll] {person_id} camera {camera_id}: {job['summary']}")
+        except Exception:
+            pass
+    except Exception as exc:
+        print(f"[VideoEnroll] Failed for {person_id}: {exc}")
+        job["state"] = "error"
+        job["message"] = str(exc)
+    finally:
+        frames.clear()
+        job["finished_at"] = time.time()
+
+
+@app.route("/admin/people/<int:person_pk>/video-enroll/start", methods=["POST"])
+@admin_required
+def video_enroll_start(person_pk):
+    """Start a 10s video-capture enrollment from a live camera (see block comment above)."""
+    payload = request.get_json(silent=True) or request.form
+    try:
+        camera_id = int(payload.get("camera_id"))
+    except (TypeError, ValueError):
+        return jsonify(ok=False, message="Camera select karanna."), 400
+    person = get_db().execute("SELECT person_id, name FROM people WHERE id=?", (person_pk,)).fetchone()
+    if not person or not person["person_id"]:
+        return jsonify(ok=False, message="Person not found."), 404
+    worker = ensure_camera_worker(camera_id)
+    if worker is None:
+        return jsonify(ok=False, message="Camera eka enabled na / RTSP URL na."), 400
+    if worker.latest_raw_frame()[1] is None:
+        return jsonify(ok=False, message="Camera eken thama frames enne na - connect wenakan inna."), 400
+    with _VIDEO_ENROLL_LOCK:
+        # One recording at a time: ~30 full-res frames in memory, plus CPU/GPU
+        # inference that shares the camera workers' models.
+        if any(j["state"] in ("recording", "analyzing") for j in _VIDEO_ENROLL_JOBS.values()):
+            return jsonify(ok=False, message="Thawa enrollment ekak run wenawa - eka iwara wenakan inna."), 409
+        job = {"state": "recording", "elapsed": 0, "duration": VIDEO_ENROLL_SECONDS, "frames": 0,
+               "summary": "", "branches": {}, "message": "", "camera_id": camera_id,
+               "started_at": time.time()}
+        _VIDEO_ENROLL_JOBS[person_pk] = job
+    _threading.Thread(target=_video_enroll_run, args=(job, worker, person["person_id"], camera_id),
+                      name=f"VideoEnroll-{person_pk}", daemon=True).start()
+    return jsonify(ok=True, name=person["name"], **_video_enroll_public(job))
+
+
+@app.route("/admin/people/<int:person_pk>/video-enroll/status")
+@admin_required
+def video_enroll_status(person_pk):
+    job = _VIDEO_ENROLL_JOBS.get(person_pk)
+    if job is None:
+        return jsonify(ok=False, state="none", message="No enrollment started for this person."), 404
+    return jsonify(ok=True, **_video_enroll_public(job))
+
+
+def _appearance_embedding_from_event_image(image_rel_path):
+    """One OSNet embedding (+ upper/lower colour) from an already-saved Events-log
+    image, for the admin "Save to Re-ID" action below. Same framing preference as
+    _appearance_embedding_from_upload(): the YOLO full-person box in the image
+    when one can be found there, else the whole image (record_recognition_event
+    widens the saved crop to include the matching person box when one lined up
+    that cycle - see its image-saving block - so most saved images already show
+    the body, not just the face).
+
+    Returns (embedding_or_None, upper_color_or_None, lower_color_or_None).
+    """
+    if cv2 is None or cross_cam_reid is None or not image_rel_path:
+        return None, None, None
+    image_path = os.path.join(app.static_folder or "static", str(image_rel_path).lstrip("/\\"))
+    if not os.path.isfile(image_path):
+        return None, None, None
+    frame = cv2.imread(image_path)
+    if frame is None:
+        return None, None, None
+    box = None
+    if detect_people is not None and person_model_path is not None and person_model_path():
+        try:
+            people = detect_people(frame)
+            if people:
+                box = max(people, key=lambda p: (p["x2"] - p["x1"]) * (p["y2"] - p["y1"]))
+        except Exception:
+            box = None
+    if box is None:
+        h, w = frame.shape[:2]
+        box = {"x1": 0, "y1": 0, "x2": w, "y2": h}
+    embedding = cross_cam_reid.extract_embedding_from_box(frame, box)
+    upper_color = lower_color = None
+    if sample_clothes_person is not None:
+        try:
+            sample = sample_clothes_person(frame, box)
+            upper_color = (sample.get("upper") or {}).get("name")
+            lower_color = (sample.get("lower") or {}).get("name")
+        except Exception:
+            pass
+    return embedding, upper_color, lower_color
+
+
+@app.route("/admin/events/<int:event_id>/save-to-reid", methods=["POST"])
+@admin_required
+def save_event_to_reid(event_id):
+    """Manually set (REPLACE, not blend) a registered person's long-term clothing/
+    body profile from one already-logged Events-log image, picked by an admin -
+    an alternative to _appearance_embedding_from_upload()'s separate reference-
+    photo upload (set_person_appearance above) when a good live capture already
+    exists in the Events log. Same REPLACE semantics as that manual route: this
+    is a deliberate admin action, so it never blends with whatever auto-learned
+    profile was there before.
+
+    Restricted (here AND in the /api/events/page 'can_save_to_reid' flag the
+    Events page button goes by) to a genuine face-confirmed, registered
+    (Authorized/Blocked) event - the same rule record_recognition_event already
+    applies to the automatic profile, so a manual save can never be seeded from
+    a body-only (body_reid) match either.
+    """
+    event = get_db().execute(
+        "SELECT person_id, person_name, status, match_source, image_filename FROM events WHERE id=?",
+        (event_id,)).fetchone()
+    if not event:
+        return jsonify(ok=False, message="Event eka hoyanna bari una."), 404
+    person_id = str(event["person_id"] or "").strip()
+    person_name = str(event["person_name"] or "").strip()
+    status = str(event["status"] or "").strip().lower()
+    match_source = str(event["match_source"] or "face").strip().lower()
+    if (not person_id or person_name.lower() in ("", "unknown", "none", "null")
+            or status not in ("authorized", "blocked", "denied", "unauthorized") or match_source != "face"):
+        return jsonify(ok=False, message="Me event eka face ekn confirm una registered (Authorized/Blocked) "
+                                          "kenekta witharai Re-ID walata save karanna puluwan."), 400
+    if cross_cam_reid is None or not cross_cam_reid.osnet_available():
+        return jsonify(ok=False, message="OSNet model eka load wela na (models/osnet_x0_25.onnx) - "
+                                          "clothing/body profile eka save karanna bari."), 400
+    if not event["image_filename"]:
+        return jsonify(ok=False, message="Me event ekata image ekak na."), 400
+    embedding, upper_color, lower_color = _appearance_embedding_from_event_image(event["image_filename"])
+    if embedding is None:
+        return jsonify(ok=False, message="Me event image eken clothing/body signature ekak extract "
+                                          "karanna bari una - wena event ekak try karanna."), 400
+    import numpy as np
+    vec = np.asarray(embedding, dtype=np.float32)
+    db = get_db()
+    db.execute(
+        """INSERT INTO authorized_appearance(person_id, appearance_embedding, samples, updated_at, upper_color, lower_color)
+           VALUES(?,?,?,CURRENT_TIMESTAMP,?,?)
+           ON CONFLICT(person_id) DO UPDATE SET
+             appearance_embedding=excluded.appearance_embedding,
+             samples=excluded.samples, updated_at=CURRENT_TIMESTAMP,
+             upper_color=excluded.upper_color, lower_color=excluded.lower_color""",
+        (person_id, vec.tobytes(), 1, upper_color or "", lower_color or ""))
+    db.commit()
+    invalidate_authorized_appearance_gallery()
+    return jsonify(ok=True, message=f"{person_name} ge clothing/body profile eka me event eken save una - "
+                                     f"mulin thibba profile eka replace una.")
+
+
+@app.route("/admin/people/add", methods=["GET", "POST"])
+@admin_required
+def add_person():
+    if request.method == "POST":
+        person_id = request.form.get("person_id", "").strip()
+        name = request.form.get("name", "").strip()
+        department = request.form.get("department", "").strip()
+        notes = request.form.get("notes", "").strip()
+        status = request.form.get("status", "Authorized")
+        if status not in ("Authorized", "Blocked", "Unknown"):
+            status = "Authorized"
+        if not person_id or not name:
+            flash("Person ID saha Name required.", "error")
+            return redirect(url_for("add_person"))
+
+        photos = [f for f in request.files.getlist("photos") if f and f.filename]
+        # Backward compatibility for older forms that submit a single 'photo' field.
+        if not photos:
+            legacy_photo = request.files.get("photo")
+            if legacy_photo and legacy_photo.filename:
+                photos = [legacy_photo]
+        if len(photos) != 5:
+            flash("Face recognition accuracy wadi karanna clear face images 5k select karanna.", "error")
+            return redirect(url_for("add_person"))
+        if any(not allowed_file(photo.filename) for photo in photos):
+            flash("Images JPG, JPEG, PNG, WEBP format walin wenna oni.", "error")
+            return redirect(url_for("add_person"))
+
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        person_folder = uuid.uuid4().hex
+        target_dir = UPLOAD_DIR / person_folder
+        target_dir.mkdir(parents=True, exist_ok=True)
+        saved_names = []
+        try:
+            for index, photo in enumerate(photos, start=1):
+                ext = secure_filename(photo.filename).rsplit(".", 1)[1].lower()
+                filename = f"{index}.{ext}"
+                photo.save(target_dir / filename)
+                saved_names.append(f"{person_folder}/{filename}")
+            # Keep the first image path in photo_filename for existing dashboard compatibility.
+            photo_filename = saved_names[0]
+            get_db().execute("INSERT INTO people(person_id,name,department,notes,photo_filename,status) VALUES(?,?,?,?,?,?)",
+                (person_id, name, department, notes, photo_filename, status))
+            get_db().commit()
+            if invalidate_gallery:
+                invalidate_gallery()
+            invalidate_authorized_appearance_gallery()
+        except sqlite3.IntegrityError:
+            flash("Me Person ID eka already registered.", "error")
+            return redirect(url_for("add_person"))
+        except Exception as exc:
+            flash(f"Person images save karanna bari una: {exc}", "error")
+            return redirect(url_for("add_person"))
+        flash("Person added with 5 face images.", "success")
+        return redirect(url_for("admin_settings") + "#people")
+    return render_template("add_person.html", user=g.user)
+
+
+@app.route("/admin/people/<int:person_pk>/edit", methods=["GET", "POST"])
+@admin_required
+def edit_person(person_pk):
+    person = get_db().execute("SELECT * FROM people WHERE id=?", (person_pk,)).fetchone()
+    if not person:
+        flash("Person not found.", "error")
+        return redirect(url_for("admin_dashboard"))
+    if request.method == "POST":
+        person_id = request.form.get("person_id", "").strip()
+        name = request.form.get("name", "").strip()
+        department = request.form.get("department", "").strip()
+        notes = request.form.get("notes", "").strip()
+        status = request.form.get("status", "Authorized")
+        photo_filename = person["photo_filename"]
+        photos = [f for f in request.files.getlist("photos") if f and f.filename]
+        if not photos:
+            legacy_photo = request.files.get("photo")
+            if legacy_photo and legacy_photo.filename:
+                photos = [legacy_photo]
+        if photos:
+            if len(photos) != 5:
+                flash("Images replace karanawanam images 5ma select karanna.", "error")
+                return redirect(url_for("edit_person", person_pk=person_pk))
+            if any(not allowed_file(photo.filename) for photo in photos):
+                flash("Images JPG, JPEG, PNG, WEBP format walin wenna oni.", "error")
+                return redirect(url_for("edit_person", person_pk=person_pk))
+            UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            person_folder = uuid.uuid4().hex
+            target_dir = UPLOAD_DIR / person_folder
+            target_dir.mkdir(parents=True, exist_ok=True)
+            saved_names = []
+            for index, photo in enumerate(photos, start=1):
+                ext = secure_filename(photo.filename).rsplit(".", 1)[1].lower()
+                filename = f"{index}.{ext}"
+                photo.save(target_dir / filename)
+                saved_names.append(f"{person_folder}/{filename}")
+            photo_filename = saved_names[0]
+        if not person_id or not name or status not in ("Authorized", "Blocked", "Unknown"):
+            flash("Required fields check karanna.", "error")
+            return redirect(url_for("edit_person", person_pk=person_pk))
+        try:
+            old_person_id = person["person_id"]
+            get_db().execute("UPDATE people SET person_id=?,name=?,department=?,notes=?,photo_filename=?,status=? WHERE id=?",
+                (person_id, name, department, notes, photo_filename, status, person_pk))
+            if old_person_id != person_id:
+                # Carry every profile built under the old ID over to the new one
+                # instead of silently losing it (Authorized Appearance Re-ID,
+                # plus the Hybrid Re-ID shape/pose branches - same reasoning).
+                get_db().execute("UPDATE authorized_appearance SET person_id=? WHERE person_id=?",
+                                  (person_id, old_person_id))
+                get_db().execute("UPDATE body_shape_features SET person_id=? WHERE person_id=?",
+                                  (person_id, old_person_id))
+                get_db().execute("UPDATE pose_features SET person_id=? WHERE person_id=?",
+                                  (person_id, old_person_id))
+            get_db().commit()
+            if invalidate_gallery:
+                invalidate_gallery()
+            invalidate_authorized_appearance_gallery()
+            invalidate_body_shape_gallery()
+            invalidate_pose_gallery()
+        except sqlite3.IntegrityError:
+            flash("Me Person ID eka already registered.", "error")
+            return redirect(url_for("edit_person", person_pk=person_pk))
+        flash("Person updated." + (" Face image set updated." if photos else ""), "success")
+        return redirect(url_for("admin_settings") + "#people")
+    appearance_row = get_db().execute(
+        "SELECT samples, updated_at FROM authorized_appearance WHERE person_id=?",
+        (person["person_id"],)).fetchone()
+    shape_row = get_db().execute(
+        "SELECT samples, quality, updated_at FROM body_shape_features WHERE person_id=?",
+        (person["person_id"],)).fetchone()
+    pose_row = get_db().execute(
+        "SELECT samples, quality, updated_at FROM pose_features WHERE person_id=?",
+        (person["person_id"],)).fetchone()
+    return render_template("add_person.html", user=g.user, person=person, appearance=appearance_row,
+                            shape_profile=shape_row, pose_profile=pose_row)
+
+
+@app.route("/admin/people/<int:person_pk>/delete", methods=["POST"])
+@admin_required
+def delete_person(person_pk):
+    row = get_db().execute("SELECT person_id FROM people WHERE id=?", (person_pk,)).fetchone()
+    get_db().execute("DELETE FROM people WHERE id=?", (person_pk,))
+    if row and row["person_id"]:
+        get_db().execute("DELETE FROM authorized_appearance WHERE person_id=?", (row["person_id"],))
+    get_db().commit()
+    if invalidate_gallery:
+        invalidate_gallery()
+    invalidate_authorized_appearance_gallery()
+    flash("Person deleted.", "success")
+    return redirect(url_for("admin_settings") + "#people")
+
+
+@app.route("/admin/events/toggle", methods=["POST"])
+@admin_required
+def toggle_event_logging():
+    payload = request.get_json(silent=True) or {}
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        return jsonify(ok=False, message="Invalid event logging state."), 400
+    save_settings({"event_logging": "1" if enabled else "0"})
+    return jsonify(ok=True, enabled=enabled,
+                   message="Event logging enabled." if enabled else "Event logging disabled.")
+
+
+@app.route("/admin/events/video-toggle", methods=["POST"])
+@admin_required
+def toggle_event_video_logging():
+    payload = request.get_json(silent=True) or {}
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        return jsonify(ok=False, message="Invalid video saving state."), 400
+    save_settings({"video_logging": "1" if enabled else "0"})
+    return jsonify(ok=True, enabled=enabled,
+                   message="Event video saving enabled." if enabled else "Event video saving disabled.")
+
+
+def _clear_all_event_data():
+    """Remove every event row and its saved event-face image files."""
+    db = get_db()
+    db.execute("DELETE FROM events")
+    db.execute("DELETE FROM person_appearance")
+    # Keep SQLite's autoincrement counter monotonic so live-dashboard polling cursors
+    # continue to work correctly after clearing the table.
+    db.commit()
+    event_dir = os.path.join(app.static_folder or "static", "uploads", "events")
+    removed_images = 0
+    if os.path.isdir(event_dir):
+        for filename in os.listdir(event_dir):
+            path = os.path.join(event_dir, filename)
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+                    removed_images += 1
+            except OSError as exc:
+                print("[EventLog] Could not remove image {}: {}".format(path, exc))
+    return removed_images
+
+
+@app.route("/admin/events/clear", methods=["POST"])
+@admin_required
+def clear_event_logs():
+    removed_images = _clear_all_event_data()
+    return jsonify(ok=True, message="All event logs and saved event images cleared.", removed_images=removed_images)
+
+
+@app.route("/events")
+@login_required
+def events():
+    rows = [dict(row) for row in get_db().execute("""
+        SELECT e.*,
+               COALESCE(NULLIF(e.person_id, ''), p.person_id, '') AS person_id,
+               CASE WHEN e.person_name IS NULL OR e.person_name='' OR lower(e.person_name)='unknown'
+                    THEN COALESCE(p.name, '-') ELSE e.person_name END AS person_name,
+               COALESCE(NULLIF(e.image_filename, ''), '') AS image_filename,
+               COALESCE(p.photo_filename, '') AS photo_filename
+        FROM events e
+        LEFT JOIN people p ON p.person_id = e.person_id
+        ORDER BY e.id DESC LIMIT 200
+    """).fetchall()]
+    cameras = get_db().execute("SELECT DISTINCT camera_name FROM events WHERE COALESCE(camera_name,'')<>'' ORDER BY camera_name").fetchall()
+    return render_template("events.html", events=rows, user=g.user, settings=get_settings(),
+                           camera_names=[c[0] for c in cameras])
+
+
+@app.route("/admin/events/<int:event_id>/delete", methods=["POST"])
+@admin_required
+def delete_event(event_id):
+    db = get_db()
+    db.execute("DELETE FROM events WHERE id=?", (event_id,))
+    db.execute("DELETE FROM person_appearance WHERE event_id=?", (event_id,))
+    db.commit()
+    flash("Event log deleted.", "success")
+    return redirect(url_for("events"))
+
+
+@app.route("/event-videos")
+@login_required
+def event_videos():
+    """Separate searchable page for saved Blocked/Unknown event clips."""
+    rows = get_db().execute("""
+        SELECT id, event_time, status, person_name, camera_name, video_filename
+        FROM events
+        WHERE COALESCE(video_filename, '') <> ''
+          AND (lower(status) IN ('blocked','unknown','unauthorized','denied')
+               OR lower(person_name) IN ('unknown',''))
+        ORDER BY id DESC LIMIT 500
+    """).fetchall()
+    return render_template("event_videos.html", videos=rows, user=g.user, settings=get_settings())
+
+
+@app.route("/event-videos/<int:event_id>")
+@login_required
+def play_event_video(event_id):
+    """Open a single saved event clip on its own playback page."""
+    video = get_db().execute("""
+        SELECT id, event_time, status, person_name, camera_name, video_filename
+        FROM events
+        WHERE id=? AND COALESCE(video_filename, '') <> ''
+    """, (event_id,)).fetchone()
+    if not video:
+        abort(404)
+    # Stored paths are relative to Flask's static directory.
+    filename = str(video["video_filename"] or "").replace("\\", "/").lstrip("/")
+    if not filename or ".." in filename.split("/"):
+        abort(404)
+    return render_template("event_video_player.html", video=video,
+                           video_url=url_for("static", filename=filename),
+                           user=g.user, settings=get_settings())
+
+
+@app.route("/profile", methods=["GET", "POST"])
+@login_required
+def profile():
+    db = get_db()
+    if request.method == "POST":
+        db.execute("UPDATE users SET full_name=?,email=?,department=? WHERE id=?",
+            (request.form.get("full_name", "").strip(), request.form.get("email", "").strip(),
+             request.form.get("department", "").strip(), g.user["id"]))
+        message = "Profile updated."
+        old_photo = (g.user["photo_filename"] if "photo_filename" in g.user.keys() else "") or ""
+        photo = request.files.get("photo")
+        if photo and photo.filename:
+            saved = _save_profile_photo(photo, g.user["id"])
+            if saved is None:
+                db.rollback()
+                flash("Profile photo must be a JPG, PNG or WEBP image (max 8 MB).", "error")
+                return redirect(url_for("profile"))
+            db.execute("UPDATE users SET photo_filename=? WHERE id=?", (saved, g.user["id"]))
+            _remove_profile_photo(old_photo)
+            message = "Profile and photo updated."
+        elif request.form.get("remove_photo") == "1" and old_photo:
+            db.execute("UPDATE users SET photo_filename='' WHERE id=?", (g.user["id"],))
+            _remove_profile_photo(old_photo)
+            message = "Profile updated. Photo removed."
+        db.commit()
+        flash(message, "success")
+        return redirect(url_for("profile"))
+    user = db.execute("SELECT * FROM users WHERE id=?", (g.user["id"],)).fetchone()
+    return render_template("profile.html", user=user)
+
+
+PROFILE_DIR = BASE_DIR / "static" / "uploads" / "profiles"
+
+
+def _save_profile_photo(file_storage, user_id):
+    """Decode, centre-crop to a square and save a 256x256 JPEG. Returns a static-relative path or None."""
+    if cv2 is None or not allowed_file(file_storage.filename):
+        return None
+    import numpy as np
+    data = np.frombuffer(file_storage.read(), dtype=np.uint8)
+    image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+    if image is None:
+        return None
+    h, w = image.shape[:2]
+    side = min(h, w)
+    top, left = (h - side) // 2, (w - side) // 2
+    image = cv2.resize(image[top:top + side, left:left + side], (256, 256), interpolation=cv2.INTER_AREA)
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    name = f"user_{int(user_id)}_{uuid.uuid4().hex[:10]}.jpg"
+    if not cv2.imwrite(str(PROFILE_DIR / name), image, [cv2.IMWRITE_JPEG_QUALITY, 90]):
+        return None
+    return "uploads/profiles/" + name
+
+
+def _remove_profile_photo(relative_path):
+    if relative_path and relative_path.startswith("uploads/profiles/"):
+        try:
+            (BASE_DIR / "static" / relative_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+@app.route("/logout", methods=["GET", "POST"])
+def logout():
+    session.clear()
+    return redirect(url_for("home"))
+
+
+
+@app.route("/admin/events/clear-all", methods=["POST"])
+@login_required
+def admin_clear_all_events():
+    if not g.user or acting_role() != "admin":
+        abort(403)
+    removed_images = _clear_all_event_data()
+    return jsonify(ok=True, message="All event logs and saved event images cleared.", removed_images=removed_images)
+
+
+@app.route("/api/events/page")
+@login_required
+def api_events_page():
+    """Paginated event logs for the Events page; admin-only clear-all."""
+    try:
+        page = max(1, int(request.args.get("page", "1")))
+        per_page = int(request.args.get("per_page", "30"))
+        if per_page not in (10, 30, 50, 100):
+            per_page = 30
+    except (TypeError, ValueError):
+        page, per_page = 1, 30
+
+    # Filters: q (search), status, camera, from/to (YYYY-MM-DD)
+    where, params = [], []
+    q = (request.args.get("q") or "").strip()
+    if q:
+        like = f"%{q}%"
+        where.append("(e.person_name LIKE ? OR e.person_id LIKE ? OR e.camera_name LIKE ? OR e.status LIKE ? OR e.event_time LIKE ?"
+                     " OR a.upper_color LIKE ? OR a.lower_color LIKE ? OR a.description LIKE ?)")
+        params += [like] * 8
+    gender = (request.args.get("gender") or "").strip().lower()
+    if gender in ("male", "female"):
+        where.append("lower(a.gender)=?")
+        params.append(gender)
+    status = (request.args.get("status") or "").strip().lower()
+    if status == "authorized":
+        where.append("lower(e.status)='authorized'")
+    elif status == "blocked":
+        where.append("lower(e.status) IN ('blocked','denied','unauthorized')")
+    elif status == "unknown":
+        where.append("(lower(e.status) IN ('unknown','not found','') OR e.status IS NULL)")
+    camera = (request.args.get("camera") or "").strip()
+    if camera:
+        where.append("e.camera_name=?")
+        params.append(camera)
+    for key, op in (("from", ">="), ("to", "<=")):
+        value = (request.args.get(key) or "").strip()
+        try:
+            datetime.strptime(value, "%Y-%m-%d")
+        except ValueError:
+            continue
+        where.append(f"date(e.event_time) {op} ?")
+        params.append(value)
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+
+    db = get_db()
+    join_sql = " LEFT JOIN person_appearance a ON a.event_id = e.id"
+    total = db.execute(f"SELECT COUNT(*) FROM events e{join_sql}{where_sql}", params).fetchone()[0]
+    all_total = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    pages_count = max(1, (total + per_page - 1) // per_page)
+    page = min(page, pages_count)
+    offset = (page - 1) * per_page
+    rows = db.execute(
+        """SELECT e.id, e.event_time, e.status, e.person_name, e.person_id AS raw_person_id, e.camera_name, e.image_filename, e.video_filename, e.match_source,
+                  COALESCE((
+                    SELECT p.person_id FROM people p
+                    WHERE TRIM(COALESCE(e.person_name, '')) <> ''
+                      AND lower(TRIM(e.person_name)) NOT IN ('unknown', '-', 'none')
+                      AND lower(trim(p.name)) = lower(trim(e.person_name))
+                    ORDER BY p.person_id LIMIT 1
+                  ), '-') AS display_person_id,
+                  a.age, COALESCE(a.age_range,'') AS age_range, COALESCE(a.gender,'') AS gender,
+                  COALESCE(a.upper_color,'') AS upper_color, COALESCE(a.upper_hex,'') AS upper_hex,
+                  COALESCE(a.lower_color,'') AS lower_color, COALESCE(a.lower_hex,'') AS lower_hex
+           FROM events e{join_sql}{where_sql} ORDER BY e.id DESC LIMIT ? OFFSET ?""".replace("{where_sql}", where_sql).replace("{join_sql}", join_sql),
+        params + [per_page, offset]
+    ).fetchall()
+    return jsonify(ok=True, page=page, per_page=per_page, total=total, all_total=all_total,
+                   pages=pages_count,
+                   events=[{
+                       "id": r["id"], "event_time": r["event_time"] or "",
+                       "status": r["status"] or "Unknown",
+                       "person_id": (r["raw_person_id"] if (r["display_person_id"] in (None, "", "-")
+                                     and re.fullmatch(r"U\d+", r["raw_person_id"] or "")) else r["display_person_id"]) or "-",
+                       "person_name": r["person_name"] or "-",
+                       "camera_name": r["camera_name"] or "—", "image_url": ("/static/" + r["image_filename"].lstrip("/\\")) if r["image_filename"] else None, "video_url": ("/static/" + r["video_filename"].lstrip("/\\")) if r["video_filename"] else None,
+                       # Used by the admin Events page to show "Save to Re-ID" only for a
+                       # genuine face-confirmed, registered (Authorized/Blocked) event -
+                       # same rule record_recognition_event already uses to teach the
+                       # automatic profile, so manual saves never trust a body-only match.
+                       "match_source": r["match_source"] or "face",
+                       "can_save_to_reid": bool(
+                           (r["match_source"] or "face") == "face"
+                           and str(r["status"] or "").strip().lower() in ("authorized", "blocked", "denied", "unauthorized")
+                           and str(r["raw_person_id"] or "").strip()
+                           and r["image_filename"]),
+                       "appearance": {
+                           "age": r["age"], "age_range": r["age_range"], "gender": r["gender"],
+                           "upper_color": r["upper_color"], "upper_hex": r["upper_hex"],
+                           "lower_color": r["lower_color"], "lower_hex": r["lower_hex"],
+                       } if (r["age_range"] or r["gender"] or r["upper_color"] or r["lower_color"]) else None
+                   } for r in rows])
+
+
+@app.route("/api/events/<int:event_id>/appearance")
+@login_required
+def api_event_appearance(event_id):
+    """Appearance details for one event (used by the dashboard event details box)."""
+    row = get_db().execute(
+        """SELECT age, age_range, gender, upper_color, upper_hex, lower_color, lower_hex, description, age_samples
+           FROM person_appearance WHERE event_id=?""", (event_id,)).fetchone()
+    return jsonify(ok=True, appearance=dict(row) if row else None)
+
+if __name__ == "__main__":
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    with app.app_context():
+        init_db()
+    # Keep ONE connection open for the whole run. In WAL mode SQLite deletes the
+    # -wal/-shm files whenever the last connection closes, and the next opener
+    # has to rebuild them; another camera thread opening at that same moment can
+    # briefly get "attempt to write a readonly database". With this connection
+    # held open the WAL index always exists, so that window never happens.
+    try:
+        _DB_KEEPALIVE = sqlite3.connect(DB_PATH, timeout=5, check_same_thread=False)
+        _DB_KEEPALIVE.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+    except sqlite3.Error as exc:
+        print(f"[DB] Keep-alive connection not opened: {exc}")
+    connect_esp32()
+    # Restore the saved alarm state on startup so the ESP32 matches the dashboard setting.
+    # apply_alarm_armed sets the in-memory armed flag too, so detection can trigger the
+    # alarm even if the board is plugged in a little later.
+    try:
+        with app.app_context():
+            saved_alarm = get_settings().get("alarm_enabled", "0") == "1"
+        apply_alarm_armed(saved_alarm)
+    except Exception as exc:
+        print(f"[ESP32] Could not restore saved alarm state: {exc}")
+    # Cameras are processed in the background from startup, even with no dashboard open.
+    start_all_camera_workers()
+    start_retention_thread()
+    host, port = os.environ.get("HOST", "127.0.0.1"), int(os.environ.get("PORT", "5000"))
+    debug = os.environ.get("FLASK_DEBUG", "0") == "1"
+    try:
+        try:
+            from waitress import serve as waitress_serve
+        except ImportError:
+            waitress_serve = None
+        if waitress_serve is not None and not debug:
+            # Production server: stable for 24/7 use. Live views (MJPEG streams) each hold
+            # a thread, so plenty of threads are allowed.
+            print(f"[Server] Waitress on http://{host}:{port}")
+            waitress_serve(app, host=host, port=port, threads=int(os.environ.get("SERVER_THREADS", "24")),
+                           channel_timeout=300, connection_limit=200, ident="SmartSecurity")
+        else:
+            if waitress_serve is None:
+                print("[Server] Waitress not installed (pip install waitress); using the Flask development server.")
+            # Debug mode adds the interactive debugger and template re-checks; keep it off
+            # for daily use (set FLASK_DEBUG=1 while developing).
+            app.run(host=host, port=port, debug=debug, use_reloader=False, threaded=True)
+    finally:
+        stop_all_camera_workers()
+        try:
+            set_esp32_led("UNKNOWN")
+            if esp32_serial is not None and esp32_serial.is_open:
+                esp32_serial.close()
+        except Exception:
+            pass

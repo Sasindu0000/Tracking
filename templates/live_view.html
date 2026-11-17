@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ initial_theme|default('light') }}">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live View | Smart Security</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<style>
+.lv-wrap{display:flex;gap:16px;align-items:flex-start}
+/* camera select column */
+.lv-cams{flex:none;width:240px;background:var(--surface);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);padding:12px;position:sticky;top:88px}
+.lv-cams h3{font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);display:flex;justify-content:space-between;align-items:center;padding:4px 6px 10px}
+.lv-cams h3 span{background:var(--surface-2);border:1px solid var(--line);border-radius:20px;padding:1px 9px;font-size:11px;color:var(--text);font-weight:700}
+.lv-cam{display:flex;align-items:center;gap:11px;padding:10px 11px;border-radius:11px;border:1px solid transparent;cursor:pointer;user-select:none;margin:2px 0}
+.lv-cam:hover{background:var(--surface-2)}
+.lv-cam.sel{background:var(--surface-2);border-color:color-mix(in srgb,var(--blue) 45%,transparent)}
+.lv-cam.off{opacity:.5;cursor:not-allowed}
+.lv-chk{width:20px;height:20px;border-radius:6px;border:2px solid var(--line);flex:none;display:grid;place-items:center;transition:.12s}
+.lv-cam.sel .lv-chk{background:var(--blue);border-color:var(--blue)}
+.lv-chk svg{width:13px;height:13px;color:#fff;opacity:0}.lv-cam.sel .lv-chk svg{opacity:1}
+.lv-cam-meta{min-width:0}.lv-cam-meta b{font-size:14px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lv-cam-meta small{font-size:12px;color:var(--muted)}
+.lv-sdot{width:9px;height:9px;border-radius:50%;margin-left:auto;flex:none}
+.lv-sdot.up{background:var(--green);box-shadow:0 0 7px var(--green)}.lv-sdot.down{background:#8794a8}
+.lv-empty-cams{color:var(--muted);font-size:13px;padding:10px 6px}
+/* layout switcher */
+.lv-seg{display:flex;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:5px;gap:4px}
+.lv-seg button{border:0;background:transparent;color:var(--muted);font-weight:700;font-size:14px;padding:8px 15px;border-radius:9px;cursor:pointer;display:flex;align-items:center;gap:7px;font-family:inherit}
+.lv-seg button.on{background:linear-gradient(135deg,#3f8bff,#0b6ff5);color:#fff;box-shadow:0 4px 14px #0a1c3b40}
+.lv-seg .gic{display:grid;gap:2px}.lv-seg .gic i{display:block;background:currentColor;border-radius:1px}
+/* grid */
+.lv-grid-wrap{flex:1;min-width:0}
+.lv-grid{display:grid;gap:13px;grid-template-columns:repeat(2,1fr)}
+.lv-grid[data-layout="1"]{grid-template-columns:1fr}
+.lv-grid[data-layout="2"]{grid-template-columns:repeat(2,1fr)}
+.lv-grid[data-layout="4"]{grid-template-columns:repeat(2,1fr)}
+.lv-grid[data-layout="9"]{grid-template-columns:repeat(3,1fr)}
+.tile{position:relative;border-radius:14px;overflow:hidden;border:1px solid var(--line);background:#060c16;aspect-ratio:16/10}
+.tile img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;background:#060c16}
+.tile .tl{position:absolute;top:9px;left:9px;display:flex;align-items:center;gap:7px;z-index:2}
+.tile .name{background:#0009;border:1px solid #ffffff22;border-radius:8px;padding:4px 10px;font-size:13px;font-weight:600;color:#fff;backdrop-filter:blur(3px)}
+.tile .live{background:#ff3b3b;color:#fff;font-size:10px;font-weight:700;padding:3px 7px;border-radius:6px;display:flex;align-items:center;gap:5px;letter-spacing:.5px}
+.tile .live i{width:6px;height:6px;border-radius:50%;background:#fff;animation:lvblink 1.4s infinite}
+@keyframes lvblink{50%{opacity:.25}}
+.tile .res{position:absolute;bottom:9px;right:11px;font-size:11px;color:#cfdcef;background:#0007;border-radius:6px;padding:2px 7px;z-index:2}
+.tile.ph{display:grid;place-items:center;background:repeating-linear-gradient(45deg,var(--surface),var(--surface) 12px,var(--surface-2) 12px,var(--surface-2) 24px)}
+.tile.ph span{color:var(--muted);font-size:13px;font-weight:600}
+.lv-hint{color:var(--muted);font-size:12.5px;margin-top:12px}
+@media(max-width:860px){
+  .lv-wrap{flex-direction:column}.lv-cams{width:100%;position:static}
+  .lv-grid[data-layout="9"]{grid-template-columns:repeat(2,1fr)}
+}
+</style>
+</head>
+<body class="ss">
+{% set active = 'live' %}
+{% include '_topbar.html' %}
+<div class="ss-layout">
+{% include '_sidebar.html' %}
+<main class="ss-main">
+  <div class="page-head">
+    <div class="title-wrap">
+      <div class="title-icon"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="6.5" width="13" height="11" rx="2"/><path d="M16 11l5-3v8l-5-3z"/></svg></div>
+      <div><h1>Live View</h1><p>View several cameras at once — pick a layout and the cameras to show.</p></div>
+    </div>
+    <div class="lv-seg" id="lvSeg" role="group" aria-label="Grid layout">
+      <button type="button" data-layout="1" title="Single"><span class="gic" style="grid-template-columns:1fr"><i style="width:13px;height:13px"></i></span>1</button>
+      <button type="button" data-layout="2" title="2 cameras"><span class="gic" style="grid-template-columns:1fr 1fr"><i style="width:6px;height:13px"></i><i style="width:6px;height:13px"></i></span>2</button>
+      <button type="button" data-layout="4" title="4 cameras"><span class="gic" style="grid-template-columns:1fr 1fr"><i style="width:6px;height:6px"></i><i style="width:6px;height:6px"></i><i style="width:6px;height:6px"></i><i style="width:6px;height:6px"></i></span>4</button>
+      <button type="button" data-layout="9" title="9 cameras"><span class="gic" style="grid-template-columns:1fr 1fr 1fr"><i style="width:4px;height:4px"></i><i style="width:4px;height:4px"></i><i style="width:4px;height:4px"></i><i style="width:4px;height:4px"></i><i style="width:4px;height:4px"></i><i style="width:4px;height:4px"></i><i style="width:4px;height:4px"></i><i style="width:4px;height:4px"></i><i style="width:4px;height:4px"></i></span>9</button>
+    </div>
+  </div>
+
+  <div class="lv-wrap">
+    <aside class="lv-cams">
+      <h3>Cameras <span id="lvCount">0 / {{ cameras|length }}</span></h3>
+      <div id="lvCamList">
+      {% for c in cameras %}
+        <div class="lv-cam {{ 'off' if not c['enabled'] }}" data-id="{{ c['id'] }}" data-name="{{ c['name'] }}" data-res="{{ c['resolution'] or '' }}" data-enabled="{{ 1 if c['enabled'] else 0 }}">
+          <div class="lv-chk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M5 12l4 4 10-10"/></svg></div>
+          <div class="lv-cam-meta"><b>{{ c['name'] }}</b><small>{% if c['enabled'] %}{{ c['resolution'] or '—' }}{% if c['fps'] %} · {{ c['fps'] }} FPS{% endif %}{% else %}disabled{% endif %}</small></div>
+          <span class="lv-sdot {{ 'up' if c['enabled'] else 'down' }}"></span>
+        </div>
+      {% else %}
+        <div class="lv-empty-cams">No cameras yet. Add one in System Settings → Camera Settings.</div>
+      {% endfor %}
+      </div>
+    </aside>
+
+    <div class="lv-grid-wrap">
+      <div class="lv-grid" id="lvGrid" data-layout="4"></div>
+      <p class="lv-hint" id="lvHint"></p>
+    </div>
+  </div>
+</main>
+</div>
+
+<script>
+(function(){
+  const grid=document.getElementById('lvGrid'), seg=document.getElementById('lvSeg'),
+        list=document.getElementById('lvCamList'), countEl=document.getElementById('lvCount'),
+        hint=document.getElementById('lvHint');
+  const items=[...list.querySelectorAll('.lv-cam')];
+  const allIds=items.map(i=>i.dataset.id);
+  const LS_SEL='lv_selected_v1', LS_LAY='lv_layout_v1';
+
+  function load(key,def){ try{ const v=localStorage.getItem(key); return v==null?def:JSON.parse(v); }catch(_){ return def; } }
+  function save(key,val){ try{ localStorage.setItem(key,JSON.stringify(val)); }catch(_){ } }
+
+  let layout=parseInt(load(LS_LAY,4))||4;
+  // selected: list of camera ids (order = display order). Default = first enabled cameras up to layout.
+  let selected=(load(LS_SEL,null)||[]).filter(id=>allIds.includes(id));
+  if(!selected.length){
+    selected=items.filter(i=>i.dataset.enabled==='1').slice(0,layout).map(i=>i.dataset.id);
+  }
+
+  function streamUrl(id){ return "{{ url_for('camera_stream', camera_id=0) }}".replace(/0$/, id); }
+
+  function buildTile(id){
+    const it=items.find(i=>i.dataset.id===id);
+    const name=it?it.dataset.name:('Camera '+id);
+    const res=it?it.dataset.res:'';
+    const t=document.createElement('div'); t.className='tile'; t.dataset.id=id;
+    const img=document.createElement('img'); img.alt=name; img.loading='eager';
+    img.src=streamUrl(id)+'?t='+Date.now();
+    img.onerror=function(){ t.classList.add('ph'); t.innerHTML='<span>'+name+' — no signal</span>'; };
+    t.appendChild(img);
+    const tl=document.createElement('div'); tl.className='tl';
+    tl.innerHTML='<span class="name"></span><span class="live"><i></i>LIVE</span>';
+    tl.querySelector('.name').textContent=name;
+    t.appendChild(tl);
+    if(res){ const r=document.createElement('div'); r.className='res'; r.textContent=res.split('x')[1]?res.split('x')[1]+'p':res; t.appendChild(r); }
+    return t;
+  }
+  function placeholder(){
+    const t=document.createElement('div'); t.className='tile ph';
+    t.innerHTML='<span>Select a camera</span>'; return t;
+  }
+
+  function render(){
+    // stop old streams (closes MJPEG connections) before rebuilding
+    grid.querySelectorAll('img').forEach(im=>{ im.onerror=null; im.src=''; });
+    grid.innerHTML='';
+    grid.dataset.layout=layout;
+    const show=selected.slice(0,layout);
+    show.forEach(id=>grid.appendChild(buildTile(id)));
+    for(let i=show.length;i<layout;i++) grid.appendChild(placeholder());
+    // sidebar state
+    items.forEach(it=>it.classList.toggle('sel', selected.includes(it.dataset.id)));
+    countEl.textContent=selected.length+' / '+allIds.length;
+    seg.querySelectorAll('button').forEach(b=>b.classList.toggle('on', +b.dataset.layout===layout));
+    hint.textContent = selected.length>layout
+      ? ('Showing the first '+layout+' of '+selected.length+' selected. Pick a bigger layout to see more.')
+      : (layout>=9 ? 'Tip: browsers allow ~6 live streams at once, so a 9-grid may update slower on some setups.' : '');
+    save(LS_SEL,selected); save(LS_LAY,layout);
+  }
+
+  function toggleCam(id,enabled){
+    if(!enabled) return;
+    const i=selected.indexOf(id);
+    if(i>=0) selected.splice(i,1);
+    else selected.push(id);
+    render();
+  }
+
+  items.forEach(it=>it.addEventListener('click',()=>toggleCam(it.dataset.id, it.dataset.enabled==='1')));
+  seg.querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>{ layout=+b.dataset.layout; render(); }));
+
+  // Stop streams when the tab is hidden; resume when visible (saves CPU/bandwidth).
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden){ grid.querySelectorAll('img').forEach(im=>{ im.dataset.src=im.src; im.onerror=null; im.src=''; }); }
+    else render();
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

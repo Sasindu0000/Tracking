@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ initial_theme|default('light') }}">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Event Logs | Smart Security</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<script src="{{ url_for('static', filename='js/pager.js') }}"></script>
+<style>
+#eventsTable{min-width:980px}
+.appr{display:flex;flex-direction:column;gap:3px;font-size:12.5px;line-height:1.25}
+.appr .who{font-weight:600}
+.appr .cloth{display:flex;gap:10px;color:var(--muted)}
+.appr .cloth span{display:inline-flex;align-items:center;gap:5px}
+@media(min-width:1201px){ form#filters.filter-bar{grid-template-columns:minmax(200px,1.5fr) repeat(3,minmax(120px,.7fr)) minmax(250px,1.2fr) auto}}
+.swatch{width:11px;height:11px;border-radius:3px;border:1px solid var(--line);display:inline-block;flex:none}
+#eventsTable tbody tr{height:58px}
+#eventsTable td{height:58px;padding-top:6px;padding-bottom:6px;vertical-align:middle;white-space:nowrap}
+#eventsTable td.empty{height:auto;white-space:normal}
+.img-cell{display:flex;align-items:center;gap:10px}
+.event-thumb{width:40px;height:40px;border-radius:8px;object-fit:cover;border:1px solid var(--line);display:block;cursor:pointer;background:var(--surface-2);flex:none}
+.view-btn{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:9px;border:1px solid var(--line);background:var(--surface);color:var(--blue);cursor:pointer;padding:0;flex:none}
+.view-btn:hover{background:var(--blue-soft);border-color:var(--blue)}
+.reid-btn{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:9px;border:1px solid var(--line);background:var(--surface);color:var(--green,#15803d);cursor:pointer;padding:0;flex:none}
+.reid-btn:hover{background:var(--green-soft,#dcfce7);border-color:var(--green,#15803d)}
+.reid-btn:disabled{opacity:.5;cursor:default}
+.no-img{color:var(--muted);font-size:13px}
+.img-modal-card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:14px;max-width:min(92vw,620px)}
+.img-modal-card img{display:block;max-width:100%;max-height:74vh;object-fit:contain;border-radius:8px}
+.img-modal-card .btn{margin-top:10px}
+</style>
+</head>
+<body class="ss">
+{% set active = 'events' %}
+{% include '_topbar.html' %}
+<div class="ss-layout">
+{% include '_sidebar.html' %}
+<main class="ss-main">
+  <div class="page-head">
+    <div class="title-wrap">
+      <div class="title-icon"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/></svg></div>
+      <div><h1>Event Logs</h1><p>Recognition and access events recorded by the cameras. Updates automatically.</p></div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <a class="btn secondary" href="{{ url_for('event_videos') }}">▶ Saved Videos</a>
+      {% if view_role == 'admin' %}<button class="btn danger" type="button" id="clearAllEvents">Clear All</button>{% endif %}
+    </div>
+  </div>
+
+  {% if view_role == 'admin' and settings.event_logging|default('1') != '1' %}
+  <div class="flash error">Event Logging is OFF, so no new events are being recorded. Turn it on in System Settings → Event Settings.</div>
+  {% endif %}
+
+  <section class="panel">
+    <form class="filter-bar" id="filters" autocomplete="off">
+      <label class="ctrl"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input id="search" type="search" placeholder="Search ID, name, camera, status or colour…" aria-label="Search events"></label>
+      <label class="ctrl"><select id="statusFilter" aria-label="Status"><option value="">All statuses</option><option value="authorized">Authorized</option><option value="blocked">Blocked</option><option value="unknown">Unknown</option></select></label>
+      <label class="ctrl"><select id="genderFilter" aria-label="Gender"><option value="">All genders</option><option value="male">Male</option><option value="female">Female</option></select></label>
+      <label class="ctrl"><select id="cameraFilter" aria-label="Camera"><option value="">All cameras</option>{% for c in camera_names %}<option value="{{ c }}">{{ c }}</option>{% endfor %}</select></label>
+      <label class="ctrl dates" title="Date range"><input id="dateFrom" type="date" aria-label="From date"><span>—</span><input id="dateTo" type="date" aria-label="To date"></label>
+      <button class="btn secondary" type="button" id="clearFilters">Clear</button>
+    </form>
+    <div class="table-wrap">
+      <table id="eventsTable">
+        <thead><tr><th>Time</th><th>Status</th><th>ID</th><th>Name</th><th>Camera</th><th>Appearance</th><th>Image</th></tr></thead>
+        <tbody id="eventsTableBody"><tr><td colspan="7" class="empty">Loading events…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="rows-foot">
+      <div class="rows-ctl">
+        <label for="eventsPerPage">Rows</label>
+        <select id="eventsPerPage"><option value="10">10</option><option value="30" selected>30</option><option value="50">50</option><option value="100">100</option></select>
+        <span id="eventsPageSummary">0 shown · 0 total</span>
+      </div>
+      <div class="rows-pager" id="eventsPager"></div>
+    </div>
+  </section>
+</main>
+</div>
+
+<div class="modal" id="eventImageModal" role="dialog" aria-modal="true" aria-label="Detected face image">
+  <div class="img-modal-card"><img id="eventImageModalImg" src="" alt="Detected face image"><button type="button" class="btn secondary" id="eventImageClose">Close</button></div>
+</div>
+
+<script>
+(function(){
+  const $ = id => document.getElementById(id);
+  const IS_ADMIN = {{ 'true' if view_role == 'admin' else 'false' }};
+  const tbody=$('eventsTableBody'), perPage=$('eventsPerPage');
+  const genderFilter=$('genderFilter');
+  const search=$('search'), statusFilter=$('statusFilter'), cameraFilter=$('cameraFilter'), dateFrom=$('dateFrom'), dateTo=$('dateTo');
+  let page=1, pages=1, busy=false, pending=false;
+
+  function openImage(src){ $('eventImageModalImg').src=src; $('eventImageModal').classList.add('open'); }
+  function closeImage(){ $('eventImageModal').classList.remove('open'); $('eventImageModalImg').src=''; }
+  $('eventImageClose').addEventListener('click',closeImage);
+  $('eventImageModal').addEventListener('click',e=>{ if(e.target.id==='eventImageModal') closeImage(); });
+  document.addEventListener('keydown',e=>{ if(e.key==='Escape') closeImage(); });
+
+  function chipClass(status){
+    const s=String(status||'').toLowerCase();
+    if(s==='authorized') return 'authorized';
+    if(s.includes('blocked')||s.includes('denied')||s.includes('unauthorized')) return 'blocked';
+    if(s.includes('unknown')||!s) return 'unknown';
+    return 'other';
+  }
+  function cleanName(n){ const t=String(n??'').trim(); return (!t||['unknown','none','null','-'].includes(t.toLowerCase()))?'—':t; }
+  function filtersActive(){ return !!(search.value.trim()||statusFilter.value||genderFilter.value||cameraFilter.value||dateFrom.value||dateTo.value); }
+
+  function appearanceCell(a){
+    const td=document.createElement('td');
+    if(!a){ td.innerHTML='<span class="no-img">—</span>'; return td; }
+    const box=document.createElement('div'); box.className='appr';
+    const who=document.createElement('span'); who.className='who';
+    who.textContent=[a.gender, a.age_range ? 'Age '+a.age_range : ''].filter(Boolean).join(' · ') || '—';
+    box.appendChild(who);
+    const cloth=document.createElement('div'); cloth.className='cloth';
+    [['Top',a.upper_color,a.upper_hex],['Bottom',a.lower_color,a.lower_hex]].forEach(([label,name,hex])=>{
+      if(!name) return;
+      const sp=document.createElement('span');
+      if(hex){ const sw=document.createElement('i'); sw.className='swatch'; sw.style.background=hex; sp.appendChild(sw); }
+      sp.appendChild(document.createTextNode(label+': '+name)); cloth.appendChild(sp);
+    });
+    if(cloth.childNodes.length) box.appendChild(cloth);
+    td.appendChild(box); return td;
+  }
+
+  async function saveToReid(eventId, btn){
+    if(!confirm('Save this event\'s image as this person\'s Re-ID clothing/body profile? This REPLACES whatever was learned automatically before.')) return;
+    btn.disabled=true;
+    try{
+      const r=await fetch('/admin/events/'+eventId+'/save-to-reid',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'}});
+      const d=await r.json(); if(!r.ok||!d.ok) throw new Error(d.message||'Save failed');
+      alert(d.message||'Saved to Re-ID.');
+    }catch(e){ alert('Could not save to Re-ID: '+e.message); }
+    finally{ btn.disabled=false; }
+  }
+
+  function render(d){
+    tbody.replaceChildren();
+    if(!d.events.length){
+      const tr=document.createElement('tr'), td=document.createElement('td');
+      td.colSpan=7; td.className='empty'; td.textContent=filtersActive()?'No events match these filters.':'No events recorded yet.';
+      tr.appendChild(td); tbody.appendChild(tr);
+    }
+    d.events.forEach(ev=>{
+      const tr=document.createElement('tr');
+      [ev.event_time||'—', null, ev.person_id||'—', cleanName(ev.person_name), ev.camera_name||'—'].forEach((v,i)=>{
+        const td=document.createElement('td');
+        if(i===1){ const c=document.createElement('span'); c.className='chip '+chipClass(ev.status); c.textContent=ev.status||'Unknown'; td.appendChild(c); }
+        else td.textContent=v;
+        tr.appendChild(td);
+      });
+      tr.appendChild(appearanceCell(ev.appearance));
+      const td=document.createElement('td');
+      if(ev.image_url){
+        const wrap=document.createElement('div'); wrap.className='img-cell';
+        const img=document.createElement('img'); img.className='event-thumb'; img.src=ev.image_url; img.alt='Detected face'; img.loading='lazy'; img.title='View image';
+        const view=document.createElement('button'); view.type='button'; view.className='view-btn'; view.title='View image'; view.setAttribute('aria-label','View event image');
+        view.innerHTML='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
+        img.onerror=()=>{ wrap.innerHTML='<span class="no-img">No image</span>'; };
+        img.addEventListener('click',()=>openImage(ev.image_url)); view.addEventListener('click',()=>openImage(ev.image_url));
+        wrap.append(img,view);
+        if(IS_ADMIN && ev.can_save_to_reid){
+          const reid=document.createElement('button'); reid.type='button'; reid.className='reid-btn'; reid.title='Save to Re-ID'; reid.setAttribute('aria-label','Save this event to Re-ID');
+          reid.innerHTML='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.5a9 9 0 1 1-3-6.7"/><polyline points="21 3 21 8 16 8"/></svg>';
+          reid.addEventListener('click',()=>saveToReid(ev.id, reid));
+          wrap.append(reid);
+        }
+        td.appendChild(wrap);
+      } else { td.innerHTML='<span class="no-img">No image</span>'; }
+      tr.appendChild(td); tbody.appendChild(tr);
+    });
+    $('eventsPageSummary').textContent=d.events.length+' shown · '+d.total+' total'+(filtersActive()?' (filtered from '+d.all_total+')':'');
+    ssRenderPager($('eventsPager'), page, pages, p=>{ page=p; load(); });
+  }
+
+  async function load(){
+    if(busy){ pending=true; return; } busy=true;
+    try{
+      const q=new URLSearchParams({page, per_page:perPage.value, q:search.value.trim(), status:statusFilter.value, gender:genderFilter.value, camera:cameraFilter.value, from:dateFrom.value, to:dateTo.value});
+      const r=await fetch('/api/events/page?'+q.toString(),{cache:'no-store',credentials:'same-origin'});
+      const d=await r.json(); if(!r.ok||!d.ok) throw new Error(d.message||'Unable to load events');
+      page=d.page; pages=d.pages; render(d);
+    }catch(e){ console.error('Event refresh failed:',e); }
+    finally{ busy=false; if(pending){ pending=false; load(); } }
+  }
+  let typing=null;
+  search.addEventListener('input',()=>{ clearTimeout(typing); typing=setTimeout(()=>{ page=1; load(); },300); });
+  [statusFilter,genderFilter,cameraFilter,dateFrom,dateTo,perPage].forEach(el=>el.addEventListener('change',()=>{ page=1; load(); }));
+  $('filters').addEventListener('submit',e=>{ e.preventDefault(); page=1; load(); });
+  $('clearFilters').addEventListener('click',()=>{ search.value=''; statusFilter.value=''; genderFilter.value=''; cameraFilter.value=''; dateFrom.value=''; dateTo.value=''; page=1; load(); });
+
+  const clearBtn=$('clearAllEvents');
+  if(clearBtn) clearBtn.addEventListener('click',async()=>{
+    if(!confirm('Clear ALL event logs and saved event images? This cannot be undone.')) return;
+    clearBtn.disabled=true;
+    try{
+      const r=await fetch('/admin/events/clear-all',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'}});
+      const d=await r.json(); if(!r.ok||!d.ok) throw new Error(d.message||'Clear failed');
+      page=1; await load();
+    }catch(e){ alert('Could not clear events: '+e.message); }
+    finally{ clearBtn.disabled=false; }
+  });
+
+  load();
+  setInterval(()=>{ if(!document.hidden && !$('eventImageModal').classList.contains('open')) load(); }, 2000);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ initial_theme|default('light') }}">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Assistant | Smart Security</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/ai_chat.css') }}">
+<style>
+.chat-panel{height:calc(100vh - 230px);min-height:460px;padding:0;overflow:hidden}
+.head-meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.badge-soft{font-size:12.5px;padding:7px 11px;border-radius:999px;background:var(--surface-2);border:1px solid var(--line);color:var(--muted)}
+</style>
+</head>
+<body class="ss">
+{% set active = 'ai' %}
+{% include '_topbar.html' %}
+<div class="ss-layout">
+{% include '_sidebar.html' %}
+<main class="ss-main">
+  <div class="page-head">
+    <div class="title-wrap">
+      <div class="title-icon"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 3l1.8 4.6L18 9.4l-4.2 1.8L12 16l-1.8-4.8L6 9.4l4.2-1.8z"/><path d="M19 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/></svg></div>
+      <div><h1>AI Assistant</h1><p>Your friendly helper for events, IN/OUT counts, visits, photos and videos.</p></div>
+    </div>
+    {% if allowed %}
+    <div class="head-meta">
+      <span class="badge-soft">{{ provider_label }} · {{ settings.ai_model }}</span>
+      <span class="badge-soft" id="usageBadge">Today: {{ usage.questions }} / {{ settings.ai_daily_limit|default('150') }} questions</span>
+      <button class="btn secondary" type="button" id="clearChat">Clear chat</button>
+    </div>
+    {% endif %}
+  </div>
+
+  {% if not allowed %}
+  <section class="panel"><div class="empty" style="padding:40px 10px;text-align:center">{{ blocked_message }}</div></section>
+  {% else %}
+  <section class="panel chat-panel" id="pageChat"></section>
+  {% endif %}
+</main>
+</div>
+{% if allowed %}
+<script src="{{ url_for('static', filename='js/ai_chat.js') }}"></script>
+<script>
+(function(){
+  var usage=document.getElementById('usageBadge');
+  var chat=SSAIChat.mount(document.getElementById('pageChat'),{provider:{{ provider_label|tojson }},
+    masked:{{ 'true' if settings.ai_mask_names|default('1')=='1' else 'false' }},limit:{{ settings.ai_daily_limit|default('150')|int }},
+    onUsage:function(u,limit){ if(usage) usage.textContent='Today: '+u.questions+' / '+limit+' questions'; }});
+  document.getElementById('clearChat').addEventListener('click',function(){ chat.clear(); });
+  chat.focus();
+})();
+</script>
+{% endif %}
+</body>
+</html>

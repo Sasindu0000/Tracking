@@ -1,0 +1,1187 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ initial_theme|default('light') }}"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Security | Admin Dashboard</title>
+<style>
+:root{--navy:var(--text)}*{box-sizing:border-box}body{margin:0;font-family:Segoe UI,Arial,sans-serif;background:var(--bg);color:var(--text)}a{text-decoration:none;color:inherit}button,input,select{font:inherit}.topbar{height:76px;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 26px;position:sticky;top:0;z-index:10}.brand{display:flex;align-items:center;gap:12px}.brand-icon{width:46px;height:46px;border-radius:12px;background:#e8f1ff;color:var(--blue);display:grid;place-items:center;font-size:25px}.brand h2{margin:0;font-size:21px}.brand p{margin:3px 0 0;color:var(--muted);font-size:12px}.top-right{display:flex;align-items:center;gap:14px}.clock{display:flex;flex-direction:column;align-items:flex-end;min-width:112px;line-height:1.25}.clock span{font-size:15px;font-weight:700;color:#14213d;font-variant-numeric:tabular-nums}.clock small{font-size:10px;color:#64748b;margin-top:3px}.camera-test{white-space:nowrap}.online{background:#e9f9ef;color:#15803d;padding:10px 14px;border-radius:20px;font-size:12px}.role-menu{position:relative}.role-menu summary{list-style:none;display:flex;align-items:center;gap:9px;cursor:pointer;font-size:14px;font-weight:600}.role-menu summary::-webkit-details-marker{display:none}.avatar{width:42px;height:42px;border-radius:50%;background:#edf2f8;display:grid;place-items:center;font-size:22px}.menu{position:absolute;right:0;top:50px;width:200px;background:#fff;border:1px solid var(--line);box-shadow:0 8px 24px #0f172a18;border-radius:10px;padding:7px}.menu a,.menu button{display:block;width:100%;padding:10px;border:0;background:#fff;text-align:left;border-radius:7px;font-size:13px;cursor:pointer}.menu a:hover,.menu button:hover{background:#f1f6ff;color:var(--blue)}.menu .logout{color:#dc2626}.layout{display:grid;grid-template-columns:225px minmax(0,1fr);min-height:calc(100vh - 76px)}aside{background:#fff;border-right:1px solid var(--line);padding:18px 10px;display:flex;flex-direction:column}.nav{display:block;padding:13px 14px;margin:3px 0;border-radius:9px;color:#50617b;font-size:14px}.nav:hover,.nav.active{background:#eaf2ff;color:var(--blue)}.logout-button{margin-top:auto;color:#dc2626;border:1px solid #fee2e2;background:#fff;padding:12px;border-radius:8px;cursor:pointer;width:100%}main{padding:22px;min-width:0}.heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}.heading h1{font-size:25px;margin:0}.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:40px;border:0;border-radius:9px;background:var(--blue);color:#fff;padding:0 16px;cursor:pointer;font-size:14px;font-weight:600;white-space:nowrap}.btn.secondary{background:var(--surface-2);color:var(--text);border:1px solid var(--line)}.btn.danger{background:var(--red-soft);color:var(--red);border:1px solid color-mix(in srgb,var(--red) 35%,transparent)}.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:17px}.stat,.panel{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:20px;box-shadow:var(--shadow)}.stat small{color:var(--muted);font-size:13px}.stat h2{font-size:28px;margin:10px 0 0}.blue{color:var(--blue)}.green{color:#16a34a}.red{color:#e11d48}.purple{color:#9333ea}.grid{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,1fr);gap:15px}.panel h3{font-size:17px;margin:0 0 14px}.field-label{display:block;font-size:12px;color:#52617a;margin:10px 0 5px}.field,.search,.camera-select{width:100%;padding:10px;border:1px solid #dbe3ef;border-radius:8px;background:#fff;color:#24334a}.camera-wrap{position:relative;width:100%;height:320px;background:#14243f;border-radius:9px;overflow:hidden;color:#e2e8f0}
+#cameraStream{
+    display:none;
+    position:absolute;
+    inset:0;
+    width:100% !important;
+    height:100% !important;
+    max-width:none !important;
+    object-fit:cover;
+    background:#14243f;
+}
+#roiCanvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;touch-action:none;z-index:2}
+.camera-wrap .cam-badge,.camera-wrap .live{z-index:3}.placeholder{height:100%;display:grid;place-content:center;text-align:center;padding:15px}.placeholder strong{color:white;font-size:17px;display:block;margin:8px}.cam-badge{position:absolute;top:10px;left:10px;background:#172b46e8;color:white;padding:8px 10px;border-radius:6px;font-size:12px}.live{position:absolute;top:10px;right:10px;background:#ef3340;color:white;padding:7px 10px;border-radius:6px;font-size:12px;font-weight:bold}#roiCanvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;touch-action:none}.button-row{display:flex;gap:8px;margin-top:10px}.button-row button{flex:1}.button-row button:disabled{opacity:.45;cursor:not-allowed}/* People Management: keep the panel compact and scroll only the people list. */
+.grid > #people{display:flex;flex-direction:column;min-height:0;max-height:780px;overflow:hidden}
+#people .heading{flex-shrink:0}
+#people #peopleSearch{flex-shrink:0;margin-bottom:10px}
+#people .table-wrap{overflow:auto;max-height:390px;min-height:0;flex:1}
+#people #peopleTable thead th{position:sticky;top:0;z-index:2}
+.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;padding:9px 7px;border-bottom:1px solid #edf0f5;white-space:nowrap}th{background:#f5f7fb;color:#475569}td img{width:36px;height:36px;object-fit:cover;border-radius:7px}.settings-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,.95fr) minmax(0,1.65fr);gap:13px;margin-top:15px;align-items:stretch}.camera-list{display:flex;flex-direction:column;gap:6px;margin:8px 0}.camera-item{display:flex;align-items:center;gap:8px;padding:9px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:12px}.camera-item.selected{background:#eaf3ff;border-color:#93c5fd}.camera-item .details{flex:1;min-width:0}.camera-item .details b{display:block;overflow:hidden;text-overflow:ellipsis}.camera-item .details small{display:block;color:var(--muted);overflow:hidden;text-overflow:ellipsis;margin-top:4px}.dot{width:10px;height:10px;border-radius:50%;background:#94a3b8;flex-shrink:0}.dot.connected{background:#16a34a}.camera-item button{border:0;background:transparent;color:#dc2626;cursor:pointer}.switch-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:11px 0;border-bottom:1px solid #edf0f5;font-size:13px}.switch-row input{width:18px;height:18px;accent-color:var(--blue)}.tabs{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;margin-bottom:12px}.tabs button{flex:1;background:#fff;border:0;border-right:1px solid var(--line);padding:10px 4px;font-size:12px;cursor:pointer}.tabs button:last-child{border-right:0}.tabs button.active{color:var(--blue);border-bottom:2px solid var(--blue)}.range-row{display:grid;grid-template-columns:1fr 48px;gap:8px;align-items:center}.range-row input{width:100%;accent-color:var(--blue)}.alarm-card{display:flex;align-items:center;gap:8px;border:1px solid #fecaca;background:#fff4f4;border-radius:9px;padding:10px;margin-bottom:10px}.alarm-icon{width:35px;height:35px;display:grid;place-items:center;background:#ffe4e6;color:#dc2626;border-radius:50%;font-size:20px}.alarm-card strong{font-size:13px}.alarm-card small{display:block;color:var(--muted);font-size:10px;margin-top:3px}.toggle{position:relative;width:46px;height:27px;display:inline-block;flex-shrink:0}.toggle input{opacity:0;width:0;height:0}.slider{position:absolute;cursor:pointer;inset:0;background:#cbd5e1;border-radius:20px}.slider:before{content:"";position:absolute;height:19px;width:19px;left:4px;top:4px;background:#fff;border-radius:50%;transition:.2s}.toggle input:checked+.slider{background:var(--blue)}.toggle input:checked+.slider:before{transform:translateX(19px)}.info{padding:9px;background:#e8f3ff;color:#075fc7;border-radius:8px;font-size:11px;line-height:1.5;margin:9px 0}.hint{font-size:11px;color:#718096;line-height:1.5;margin:8px 0}.flash{padding:11px 13px;border-radius:8px;margin-bottom:12px;font-size:13px}.flash.error{background:#fff1f2;color:#be123c}.flash.success{background:#ecfdf5;color:#047857}.status{font-size:11px;padding:5px 7px;border-radius:10px}.status.Connected{background:#e9f9ef;color:#15803d}.status.Disconnected{background:#f1f5f9;color:#64748b}.status.Blocked,.status.Unknown{background:#fff1f2;color:#be123c}.status.Authorized{background:#dcfce7;color:#15803d}.person-actions{display:flex;gap:5px}.small-btn{padding:6px 8px;font-size:11px}.event-ok{color:#16a34a}.event-denied{color:#dc2626}
+/* Recent Event Logs controls and scrollable table */
+.event-toolbar{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(125px,.8fr) minmax(125px,.8fr);gap:8px;margin-bottom:8px}
+.event-toolbar .search,.event-toolbar .field{margin:0;min-width:0}
+.event-table-wrap{max-height:330px;min-height:180px;overflow:auto;border:1px solid var(--line);border-radius:8px}
+#adminEventTable thead th{position:sticky;top:0;z-index:2}
+#adminEventTable td{white-space:normal;vertical-align:middle}\n#adminEventTable .event-thumb{width:54px;height:42px;object-fit:cover;border-radius:6px;border:1px solid var(--line);display:block}\n#adminEventTable .event-no-image{font-size:11px;color:var(--muted)}\n#adminEventTable th:last-child,#adminEventTable td:last-child{width:78px}
+#adminEventTable .event-empty td{color:var(--muted)}
+@media(max-width:750px){.event-toolbar{grid-template-columns:1fr}.event-table-wrap{max-height:280px}}
+@media(max-width:1450px){.settings-grid{grid-template-columns:1fr 1fr}.grid{grid-template-columns:1fr}}@media(max-width:750px){.layout{grid-template-columns:1fr}aside{flex-direction:row;overflow:auto;padding:8px}.nav{white-space:nowrap}.logout-button{margin-top:0;white-space:nowrap}.topbar{padding:10px 13px}.online{display:none}main{padding:12px}.settings-grid,.stats{grid-template-columns:1fr 1fr}.camera-wrap{height:220px}}
+
+/* ===== Consistent global dark theme ===== */
+html[data-theme="dark"]{color-scheme:dark}
+html[data-theme="dark"] body{background:#0b1220!important;color:#e6edf7!important}
+html[data-theme="dark"] .topbar,html[data-theme="dark"] aside,html[data-theme="dark"] .stat,html[data-theme="dark"] .panel{background:#111d30!important;color:#e6edf7!important;border-color:#2a3a51!important;box-shadow:none}
+html[data-theme="dark"] .brand h2,html[data-theme="dark"] .panel h3,html[data-theme="dark"] .heading h1,html[data-theme="dark"] .stat h2,html[data-theme="dark"] label,html[data-theme="dark"] strong{color:#e6edf7}
+html[data-theme="dark"] .brand p,html[data-theme="dark"] .field-label,html[data-theme="dark"] .hint,html[data-theme="dark"] .stat small{color:#9aabc2!important}
+html[data-theme="dark"] .clock span{color:#f1f5f9!important}html[data-theme="dark"] .clock small{color:#a8b7cc!important}
+html[data-theme="dark"] .nav{color:#bdcbe0!important}html[data-theme="dark"] .nav:hover,html[data-theme="dark"] .nav.active{background:#1b3150!important;color:#69aaff!important}
+html[data-theme="dark"] .menu{background:#111d30!important;border-color:#2a3a51!important}html[data-theme="dark"] .menu a,html[data-theme="dark"] .menu button{background:#111d30!important;color:#e6edf7!important}html[data-theme="dark"] .menu a:hover,html[data-theme="dark"] .menu button:hover{background:#1b3150!important}
+html[data-theme="dark"] .avatar,html[data-theme="dark"] .brand-icon{background:#1b3150!important;color:#7db6ff!important}
+html[data-theme="dark"] .field,html[data-theme="dark"] .search,html[data-theme="dark"] .camera-select,html[data-theme="dark"] input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),html[data-theme="dark"] select,html[data-theme="dark"] textarea{background:#0b1526!important;color:#e6edf7!important;border-color:#354761!important}
+html[data-theme="dark"] input::placeholder,html[data-theme="dark"] textarea::placeholder{color:#8194ae!important}
+html[data-theme="dark"] .camera-item{background:#142238!important;color:#e6edf7!important;border-color:#2a3a51!important}
+html[data-theme="dark"] .camera-item.selected{background:#172f4e!important;border-color:#327ed4!important}
+html[data-theme="dark"] .camera-item .details small{color:#a7b7cc!important}
+html[data-theme="dark"] .tabs{border-color:#2a3a51!important}html[data-theme="dark"] .tabs button{background:#142238!important;color:#d6e2f1!important;border-color:#2a3a51!important}html[data-theme="dark"] .tabs button.active{background:#172f4e!important;color:#79b5ff!important}
+html[data-theme="dark"] .alarm-card{background:#2b2029!important;border-color:#60404a!important;color:#f3e8ee!important}html[data-theme="dark"] .alarm-card strong{color:#f3e8ee!important}html[data-theme="dark"] .alarm-card small{color:#c4b0bd!important}html[data-theme="dark"] .alarm-icon{background:#50303c!important}
+html[data-theme="dark"] .info{background:#172f4e!important;color:#a9d1ff!important}
+html[data-theme="dark"] .flash.error{background:#3a1c2a!important;color:#ffc5d2!important}html[data-theme="dark"] .flash.success{background:#12352c!important;color:#a7f3d0!important}
+html[data-theme="dark"] table{background:#111d30!important;color:#e6edf7!important}html[data-theme="dark"] th{background:#1a2a41!important;color:#dce8f7!important}html[data-theme="dark"] td{background:#111d30!important;color:#e6edf7!important;border-color:#2a3a51!important}
+html[data-theme="dark"] .btn.secondary{background:#17263b!important;color:#e6edf7!important;border-color:#354761!important}html[data-theme="dark"] .btn.danger{background:#3b1e2a!important;color:#ffb9c7!important;border-color:#6b3445!important}
+html[data-theme="dark"] .logout-button{background:#251b2a!important;color:#ffb9c7!important;border-color:#553144!important}
+#globalDarkModeToggle{border:1px solid var(--line);background:#edf4ff;color:#153052;border-radius:8px;padding:8px 10px;cursor:pointer;font-size:12px;font-weight:600;white-space:nowrap}
+html[data-theme="dark"] #globalDarkModeToggle{background:#1b3150;color:#dcecff;border-color:#354761}
+@media(max-width:750px){.top-right{gap:8px}.clock{min-width:95px}#globalDarkModeToggle{padding:7px;font-size:11px}}
+
+
+/* Auto-dismiss flash notifications after 5 seconds */
+.flash, .alert, .toast-notification {
+  transition: opacity .25s ease, transform .25s ease;
+}
+.flash.notice-fade-out, .alert.notice-fade-out, .toast-notification.notice-fade-out {
+  opacity: 0;
+  transform: translateY(-6px);
+  pointer-events: none;
+}
+
+
+/* Final layout: alarm toggle lives in sidebar; no lower Alarm Settings card */
+.settings-grid > #camera-settings{grid-column:1;min-width:0}
+.settings-grid > #detection-settings{grid-column:2;min-width:0}
+.settings-grid > #event-logs{grid-column:3;min-width:0}
+#event-logs .event-toolbar{grid-template-columns:minmax(0,1.6fr) minmax(105px,.8fr) minmax(105px,.8fr);gap:7px}
+#event-logs .event-table-wrap{max-height:390px;min-height:220px}
+.sidebar-alarm{display:flex;align-items:center;gap:8px;padding:10px 8px;margin:24px 2px 16px;border:1px solid #fecaca;background:#fff4f4;border-radius:9px;min-width:0}
+.sidebar-alarm-icon{width:32px;height:32px;display:grid;place-items:center;flex:0 0 32px;background:#ffe4e6;border-radius:50%;font-size:18px}
+.sidebar-alarm-copy{flex:1;min-width:0}
+.sidebar-alarm-copy strong{display:block;font-size:12px;white-space:nowrap}
+.sidebar-alarm-copy small{display:block;font-size:9px;color:var(--muted);line-height:1.3;margin-top:3px}
+.sidebar-alarm .toggle{width:42px;height:24px;flex:0 0 42px}
+.sidebar-alarm .slider:before{height:16px;width:16px;left:4px;top:4px}
+.sidebar-alarm .toggle input:checked+.slider:before{transform:translateX(18px)}
+html[data-theme="dark"] .sidebar-alarm{background:#2b2029!important;border-color:#60404a!important}
+html[data-theme="dark"] .sidebar-alarm-copy strong{color:#f3e8ee!important}
+html[data-theme="dark"] .sidebar-alarm-copy small{color:#c4b0bd!important}
+html[data-theme="dark"] .sidebar-alarm-icon{background:#50303c!important}
+@media(max-width:1100px){.settings-grid{grid-template-columns:1fr 1fr}.settings-grid > #event-logs{grid-column:1 / -1}}
+@media(max-width:750px){.settings-grid{grid-template-columns:1fr}.settings-grid > #event-logs{grid-column:auto}.sidebar-alarm{margin-top:28px}}
+
+
+/* IN/OUT line counting */
+.line-count-box{margin-top:12px;border:1px solid var(--line);border-radius:10px;padding:11px;background:#fbfdff}
+.line-count-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:9px}
+.line-count-head strong{font-size:14px}
+.line-count-head small{display:block;color:var(--muted);font-size:11px;margin-top:2px}
+.line-count-values{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.lc{border-radius:9px;padding:9px 11px;display:flex;align-items:center;justify-content:space-between}
+.lc small{font-size:12px;font-weight:700;letter-spacing:.04em}
+.lc b{font-size:24px;font-variant-numeric:tabular-nums}
+.lc.in{background:#e9f9ef;color:#15803d}.lc.out{background:#fff4e6;color:#c2410c}
+.line-count-box .button-row{flex-wrap:wrap}
+.line-count-box .button-row button{flex:1 1 30%;min-width:96px;padding:9px 8px}
+#drawInLine.active,#drawOutLine.active{outline:3px solid #facc15;outline-offset:1px}
+html[data-theme="dark"] .line-count-box{background:#0f1a2c!important;border-color:#2a3a51!important}
+html[data-theme="dark"] .lc.in{background:#12372f!important;color:#bbf7d0!important}
+html[data-theme="dark"] .lc.out{background:#3a2716!important;color:#fed7aa!important}
+
+/* Wider Recent Event Logs panel */
+.settings-grid{
+  grid-template-columns:minmax(260px,.88fr) minmax(260px,.88fr) minmax(480px,1.7fr) !important;
+}
+.settings-grid > #event-logs{min-width:0}
+#event-logs .event-toolbar{
+  grid-template-columns:minmax(0,1.8fr) minmax(115px,.8fr) minmax(115px,.8fr) !important;
+}
+#event-logs .event-table-wrap{width:100%;min-width:0}
+@media(max-width:1250px){
+  .settings-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr) !important}
+  .settings-grid > #event-logs{grid-column:1 / -1}
+}
+@media(max-width:750px){
+  .settings-grid{grid-template-columns:minmax(0,1fr) !important}
+  .settings-grid > #event-logs{grid-column:auto}
+}
+
+/* Camera/Detection settings moved to the Settings page: Recent Event Logs uses the full width */
+.settings-grid{grid-template-columns:minmax(0,1fr) !important}
+.settings-grid > #event-logs{grid-column:1 / -1 !important}
+.profile-name{display:flex;flex-direction:column;line-height:1.2}
+.profile-name b{font-size:14px}.profile-name small{font-size:11px;color:var(--muted);font-weight:500}
+/* Dashboard layout: full-width Live View (People Management moved to Settings, Event Logs on its own page) */
+.grid{grid-template-columns:minmax(0,1fr) !important}
+/* Keep an exact 16:9 box so ROI points match the video; limit width instead of height on short screens */
+.camera-wrap{height:auto !important;aspect-ratio:16/9;width:100%;max-width:calc(74vh * 16 / 9);margin-left:auto;margin-right:auto}
+@media(max-width:750px){.camera-wrap{height:auto !important}}
+</style><link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+</head><body class="ss-compat">
+{% set active = 'dashboard' %}
+{% include '_topbar.html' %}
+<div class="ss-layout">
+{% include '_sidebar.html' %}
+<main class="ss-main">
+{% with messages=get_flashed_messages(with_categories=true) %}{% for category,message in messages %}<div class="flash {{ category }}">{{ message }}</div>{% endfor %}{% endwith %}
+<div class="heading"><h1>Admin Dashboard</h1></div>
+<section class="stats"><div class="stat s-blue"><span class="s-icon"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="8" r="3.2"/><circle cx="17" cy="9" r="2.5"/><path d="M3 20c0-3.3 2.7-5.6 6-5.6s6 2.3 6 5.6M15.5 14.6c3 0 5.5 2 5.5 5.4"/></svg></span><div><small>Total People</small><h2 class="blue">{{ user_count }}</h2></div></div><div class="stat s-green"><span class="s-icon"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span><div><small>Authorized</small><h2 class="green">{{ authorized_count }}</h2></div></div><div class="stat s-red"><span class="s-icon"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3l7 3v6c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6z"/><path d="M9.5 9.5l5 5M14.5 9.5l-5 5"/></svg></span><div><small>Blocked</small><h2 class="red">{{ blocked_count }}</h2></div></div><div class="stat s-purple"><span class="s-icon"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="6.5" width="13" height="11" rx="2"/><path d="M16 11l5-3v8l-5-3z"/></svg></span><div><small>Active Cameras</small><h2 class="purple">{{ active_camera_count }} / {{ cameras|length }}</h2></div></div></section>
+<section class="grid"><div class="panel" id="live-view"><h3>Live View &amp; ROI Configuration</h3><label class="field-label" for="previewCamera">Select Camera</label><select class="camera-select" id="previewCamera">{% for c in cameras %}<option value="{{ c['id'] }}" data-name="{{ c['name'] }}" data-status="{{ c['status'] }}" {% if loop.first %}selected{% endif %}>{{ c['name'] }}</option>{% endfor %}</select><div class="camera-wrap" id="cameraWrap"><img id="cameraStream" alt="Live camera preview" style="display:none;position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#14243f"><div class="placeholder" id="previewPlaceholder"><div style="font-size:42px">📹</div><strong>Camera Preview</strong><div id="previewMessage">Select a camera to start live preview.</div></div><canvas id="roiCanvas"></canvas><span class="cam-badge" id="camBadge">● Select a camera</span><span class="live">LIVE</span></div><div class="button-row" id="roi"><button class="btn" type="button" id="drawRoi">▧ Draw ROI</button><button class="btn secondary" type="button" id="clearRoi">Clear ROI</button><button class="btn" type="button" id="saveRoi">Save ROI</button></div><p class="hint" id="roiMessage">ROI points 3k ho ita wada draw karala save karanna. ROI selected camera ID ekata link wenawa.</p>
+<div class="video-enroll-box" id="video-enroll">
+  <label class="field-label" for="videoEnrollPerson">Video Capture Enrollment</label>
+  <div class="button-row">
+    <select class="camera-select" id="videoEnrollPerson" style="flex:1;min-width:0;margin:0">
+      <option value="">Select person…</option>
+      {% for p in people %}{% if p['person_id'] %}<option value="{{ p['id'] }}">{{ p['name'] }} ({{ p['person_id'] }})</option>{% endif %}{% endfor %}
+    </select>
+    <button class="btn" type="button" id="videoEnrollBtn">Record &amp; Save Profile (10s)</button>
+  </div>
+  <p class="hint" id="videoEnrollMsg">Uses the camera selected above. One person only in view, full body, for 10 seconds. Replaces this person's Appearance, Shape and Pose profiles.</p>
+</div>
+<div class="line-count-box" id="line-counting">
+  <div class="line-count-head">
+    <div><strong>IN / OUT Line Counting</strong><small id="lineCountState">{% if settings.line_counting|default('0')=='1' %}Counting is ON.{% else %}Counting is OFF.{% endif %}</small></div>
+    <label class="toggle" title="Enable or disable IN/OUT line counting"><input type="checkbox" id="lineCountingToggle" {% if settings.line_counting|default('0')=='1' %}checked{% endif %}><span class="slider"></span></label>
+  </div>
+  <div class="line-count-values">
+    <div class="lc in"><small>⬇ IN</small><b id="lineCountIn">0</b></div>
+    <div class="lc out"><small>⬆ OUT</small><b id="lineCountOut">0</b></div>
+  </div>
+  <div class="button-row">
+    <button class="btn" type="button" id="drawInLine">Draw IN Line</button>
+    <button class="btn" type="button" id="drawOutLine">Draw OUT Line</button>
+    <button class="btn" type="button" id="saveLines">Save Lines</button>
+    <button class="btn secondary" type="button" id="clearLines">Clear Lines</button>
+    <button class="btn danger" type="button" id="resetLineCount">Reset Count</button>
+  </div>
+  <p class="hint" id="lineMessage">IN line ekai OUT line ekai live video eke click 2k bagin draw karala Save Lines click karanna. IN line → OUT line = IN, OUT line → IN line = OUT.</p>
+</div></div>
+</section>
+<div id="system-settings"></div>
+</main></div>
+<script>
+
+// Live clock: explicitly use Sri Lanka time (Asia/Colombo), independent of PC timezone.
+function updateLiveClock(){
+  const clock = document.getElementById('liveClock');
+  const date = document.getElementById('liveDate');
+  const now = new Date();
+  try {
+    const timeText = new Intl.DateTimeFormat('en-LK', {
+      timeZone: 'Asia/Colombo', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true
+    }).format(now);
+    const dateText = new Intl.DateTimeFormat('en-LK', {
+      timeZone: 'Asia/Colombo', weekday: 'short', year: 'numeric', month: 'short', day: '2-digit'
+    }).format(now);
+    if (clock) clock.textContent = timeText;
+    if (date) date.textContent = dateText + ' · Sri Lanka';
+  } catch (error) {
+    if (clock) clock.textContent = now.toLocaleTimeString();
+    if (date) date.textContent = now.toLocaleDateString();
+    console.warn('Could not format Colombo time:', error);
+  }
+}
+updateLiveClock();
+window.setInterval(updateLiveClock, 1000);
+
+// Camera status updates only after backend RTSP test reads an actual frame.
+const cameraTestButtons = [...document.querySelectorAll('[data-test-camera]')];
+const cameraCheckInProgress = new Set();
+async function testCameraStatus(button){
+  const id = button.dataset.testCamera;
+  if(cameraCheckInProgress.has(id)) return;
+  cameraCheckInProgress.add(id);
+  const statusEl = document.querySelector(`[data-camera-status="${id}"]`);
+  const dotEl = document.querySelector(`[data-camera-dot="${id}"]`);
+  const messageEl = document.querySelector(`[data-camera-message="${id}"]`);
+  const oldLabel = button.textContent;
+  button.disabled = true;
+  button.textContent = 'Testing…';
+  if(messageEl) messageEl.textContent = 'Checking RTSP connection...';
+  try{
+    const response = await fetch(`/admin/cameras/${encodeURIComponent(id)}/test`, {method:'POST'});
+    const result = await response.json();
+    if(statusEl){
+      statusEl.textContent = result.status || 'Disconnected';
+      statusEl.className = 'status camera-status-text ' + (result.status || 'Disconnected');
+    }
+    if(dotEl) dotEl.classList.toggle('connected', result.status === 'Connected');
+    if(messageEl) messageEl.textContent = result.message || 'Connection check complete.';
+    updateActiveCameraCount();
+  }catch(error){
+    if(statusEl){statusEl.textContent='Disconnected';statusEl.className='status camera-status-text Disconnected';}
+    if(dotEl) dotEl.classList.remove('connected');
+    if(messageEl) messageEl.textContent='Status check failed. Check Flask terminal/network.';
+    updateActiveCameraCount();
+  }finally{
+    button.disabled = false;
+    button.textContent = oldLabel;
+    cameraCheckInProgress.delete(id);
+  }
+}
+function updateActiveCameraCount(){
+  const statuses = [...document.querySelectorAll('[data-camera-status]')];
+  const connected = statuses.filter(el => el.textContent.trim() === 'Connected').length;
+  const stat = [...document.querySelectorAll('.stat')].find(el => el.innerText.includes('Active Cameras'));
+  if(stat){
+    const heading = stat.querySelector('h2');
+    if(heading) heading.textContent = `${connected} / ${statuses.length}`;
+  }
+}
+cameraTestButtons.forEach(button => button.addEventListener('click', () => testCameraStatus(button)));
+async function refreshCameraStatuses(){
+  for(const button of cameraTestButtons) await testCameraStatus(button);
+}
+// Automatic RTSP test polling is disabled to reduce background CPU/network load.
+// Use each camera's Test button when you want to verify its connection.
+// (The manual testCameraStatus(button) handler above remains enabled.)
+
+
+document.getElementById('peopleSearch')?.addEventListener('input',function(){let q=this.value.toLowerCase();document.querySelectorAll('#peopleTable tbody tr').forEach(r=>r.style.display=r.innerText.toLowerCase().includes(q)?'':'none')});
+document.querySelectorAll('.tabs button').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('.tabs button').forEach(x=>x.classList.toggle('active',x===b));document.querySelectorAll('[data-panel]').forEach(p=>p.hidden=p.dataset.panel!==b.dataset.tab)}));
+
+const recognitionToggle = document.getElementById('face_recognition');
+if (recognitionToggle) {
+  recognitionToggle.addEventListener('change', async () => {
+    const wanted = recognitionToggle.checked;
+    recognitionToggle.disabled = true;
+    try {
+      const r = await fetch('/admin/face-recognition/toggle', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({enabled:wanted})
+      });
+      const contentType = r.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('Backend route response is HTML, not JSON. Restart using the updated App.py.');
+      }
+      const data = await r.json();
+      if (!r.ok || !data.ok) throw new Error(data.message || 'Could not update recognition');
+    } catch (e) {
+      recognitionToggle.checked = !wanted;
+      alert('Recognition setting was not saved: ' + e.message);
+    } finally { recognitionToggle.disabled = false; }
+  });
+}
+// Poll new access events so admin and user dashboards update without reloading.
+// Recent Event Logs: live polling, text/status filtering and sort order.
+let liveEventCursor = 0;
+const adminEventBody = document.getElementById('adminLiveEvents');
+const eventSearch = document.getElementById('eventSearch');
+const eventStatusFilter = document.getElementById('eventStatusFilter');
+const eventSort = document.getElementById('eventSort');
+const eventCount = document.getElementById('eventCount');
+function visibleEventRows(){
+  if(!adminEventBody) return [];
+  const q=(eventSearch?.value||'').trim().toLowerCase();
+  const status=(eventStatusFilter?.value||'').toLowerCase();
+  const rows=[...adminEventBody.querySelectorAll('tr[data-event-id]')];
+  rows.forEach(row=>{
+    row.hidden=!!((q&&!row.innerText.toLowerCase().includes(q))||(status&&!(row.dataset.status||'').includes(status)));
+  });
+  rows.sort((a,b)=>{
+    const ta=Date.parse(a.cells[0]?.textContent||'')||0, tb=Date.parse(b.cells[0]?.textContent||'')||0;
+    return eventSort?.value==='oldest'?ta-tb:tb-ta;
+  }).forEach(row=>adminEventBody.appendChild(row));
+  if(eventCount) eventCount.textContent=`Showing ${rows.filter(r=>!r.hidden).length} of ${rows.length} event(s)`;
+  const empty=adminEventBody.querySelector('.event-empty'); if(empty) empty.hidden=rows.length>0;
+  return rows;
+}
+[eventSearch,eventStatusFilter,eventSort].filter(Boolean).forEach(el=>el.addEventListener('input',visibleEventRows));
+function appendLiveEvent(ev){
+  if(!adminEventBody) return;
+  adminEventBody.querySelector('.event-empty')?.remove();
+  const tr=document.createElement('tr'); tr.dataset.eventId=String(ev.id||''); tr.dataset.status=String(ev.status||'').toLowerCase();
+  [ev.event_time,ev.status,ev.person_id||'—',ev.camera_name||'—'].forEach((v,i)=>{
+    const td=document.createElement('td'); td.textContent=v||'';
+    if(i===1) td.className=String(ev.status).toLowerCase().includes('authorized')?'event-ok':'event-denied';
+    tr.appendChild(td);
+  });
+  // Add a thumbnail in the Image column using the saved face-only crop.
+  const imageTd=document.createElement('td');
+  if(ev.image_url){
+    const link=document.createElement('a'); link.href=ev.image_url; link.target='_blank'; link.rel='noopener'; link.title='Open detected face crop';
+    const img=document.createElement('img'); img.className='event-thumb'; img.src=ev.image_url; img.alt='Detected face crop';
+    link.appendChild(img); imageTd.appendChild(link);
+  }else{
+    const noImage=document.createElement('span'); noImage.className='event-no-image'; noImage.textContent='No image'; imageTd.appendChild(noImage);
+  }
+  tr.appendChild(imageTd);
+  adminEventBody.prepend(tr);
+  while(adminEventBody.querySelectorAll('tr[data-event-id]').length>100){
+    const rows=adminEventBody.querySelectorAll('tr[data-event-id]'); rows[rows.length-1].remove();
+  }
+  visibleEventRows();
+}
+async function pollRecognitionEvents(){
+  try{
+    const r=await fetch('/api/events/live?after='+liveEventCursor,{cache:'no-store'}); if(!r.ok)return;
+    const data=await r.json(); if(!data.ok)return;
+    for(const ev of data.events||[]){liveEventCursor=Math.max(liveEventCursor,Number(ev.id||0));appendLiveEvent(ev);}
+  }catch(_){}
+}
+if(adminEventBody){ pollRecognitionEvents(); setInterval(pollRecognitionEvents,2000); visibleEventRows(); }
+
+const conf=document.getElementById('confidence'),confOut=document.getElementById('confidenceValue');function setConf(){if(conf&&confOut)confOut.value=Number(conf.value).toFixed(2)}if(conf){conf.addEventListener('input',setConf);setConf();}
+
+const faceCheckbox = document.getElementById('face_detection');
+const spoofCheckbox = document.getElementById('anti_spoofing');
+
+async function setDetectionToggle(kind, enabled) {
+  const isFace = kind === 'face';
+  const checkbox = isFace ? faceCheckbox : spoofCheckbox;
+  const status = document.getElementById(isFace ? 'faceDetectionStatus' : 'antiSpoofingStatus');
+  const endpoint = isFace
+    ? '{{ url_for("toggle_face_detection") }}'
+    : '{{ url_for("toggle_anti_spoofing") }}';
+  checkbox.disabled = true;
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({enabled})
+    });
+    const result = await response.json();
+    if (!response.ok || !result.ok) throw new Error(result.message || 'Toggle failed');
+    checkbox.checked = enabled;
+    status.textContent = isFace
+      ? (enabled ? 'Face detection is ON.' : 'Face detection is OFF.')
+      : (enabled ? 'Anti-spoofing is ON. It may increase processing load.' : 'Anti-spoofing is OFF. Face detection remains active.');
+  } catch (error) {
+    checkbox.checked = !enabled;
+    status.textContent = 'Could not change setting: ' + error.message;
+  } finally {
+    checkbox.disabled = false;
+  }
+}
+
+if (faceCheckbox) faceCheckbox.addEventListener('change', () => setDetectionToggle('face', faceCheckbox.checked));
+if (spoofCheckbox) spoofCheckbox.addEventListener('change', () => setDetectionToggle('spoof', spoofCheckbox.checked));
+
+const camSelect = document.getElementById('previewCamera');
+const streamImg = document.getElementById('cameraStream');
+const previewPlaceholder = document.getElementById('previewPlaceholder');
+const canvas = document.getElementById('roiCanvas');
+const wrap = document.getElementById('cameraWrap');
+const ctx = canvas.getContext('2d');
+const msg = document.getElementById('roiMessage');
+const drawBtn = document.getElementById('drawRoi');
+const clearBtn = document.getElementById('clearRoi');
+const saveBtn = document.getElementById('saveRoi');
+
+let drawing = false;
+let points = [];
+let saved = [];
+let savedCameraId = '';
+
+function selectedCameraId() {
+  return camSelect && camSelect.value ? camSelect.value : '';
+}
+
+function resizeRoiCanvas() {
+  const rect = wrap.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(rect.width * dpr);
+  canvas.height = Math.round(rect.height * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  paintRoi(points.length ? points : saved);
+}
+
+function paintRoi(arr) {
+  const w = wrap.clientWidth;
+  const h = wrap.clientHeight;
+  ctx.clearRect(0, 0, w, h);
+  if (!Array.isArray(arr) || arr.length === 0) {
+    if (typeof window.drawCountLines === 'function') window.drawCountLines();
+    return;
+  }
+
+  ctx.beginPath();
+  arr.forEach((p, i) => {
+    const x = p.x * w, y = p.y * h;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+
+  if (arr.length >= 3) {
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(0,230,118,.18)';
+    ctx.fill();
+    ctx.strokeStyle = '#00e676';
+  } else {
+    ctx.strokeStyle = '#ffca28';
+  }
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  arr.forEach(p => {
+    ctx.beginPath();
+    ctx.arc(p.x * w, p.y * h, 4, 0, Math.PI * 2);
+    ctx.fillStyle = '#fff';
+    ctx.fill();
+  });
+  if (typeof window.drawCountLines === 'function') window.drawCountLines();
+}
+
+function updateRoiButtons() {
+  const hasCamera = Boolean(selectedCameraId());
+  drawBtn.disabled = !hasCamera;
+  clearBtn.disabled = !hasCamera;
+  saveBtn.disabled = !hasCamera;
+  if (!hasCamera) {
+    msg.textContent = 'No camera available. Go to Camera Settings → Add Camera first.';
+  }
+}
+
+function updateCameraPreview() {
+  const option = camSelect.options[camSelect.selectedIndex];
+  streamImg.removeAttribute('src');
+  streamImg.style.display = 'none';
+  previewPlaceholder.style.display = 'grid';
+
+  if (!option || !option.value) {
+    document.getElementById('camBadge').textContent = '● No camera selected';
+    document.getElementById('previewMessage').textContent =
+      'Add a camera in Camera Settings first.';
+    points = [];
+    paintRoi([]);
+    updateRoiButtons();
+    return;
+  }
+
+  document.getElementById('camBadge').textContent = '● ' + option.dataset.name;
+  document.getElementById('previewMessage').textContent =
+    'Connecting to ' + option.dataset.name + '...';
+
+  streamImg.onerror = () => {
+    streamImg.style.display = 'none';
+    previewPlaceholder.style.display = 'grid';
+    document.getElementById('previewMessage').textContent =
+      'Preview failed. Check RTSP URL, credentials, network and Flask terminal.';
+  };
+  streamImg.onload = () => {
+    streamImg.style.display = 'block';
+    previewPlaceholder.style.display = 'none';
+  };
+  streamImg.src = '/camera-stream/' + encodeURIComponent(option.value) + '?t=' + Date.now();
+
+  drawing = false;
+  drawing = false;
+  points = [];
+  saved = [];
+  savedCameraId = selectedCameraId();
+  paintRoi([]);
+  updateRoiButtons();
+  if (savedCameraId) {
+    fetch('/admin/roi/' + encodeURIComponent(savedCameraId))
+      .then(r => r.json())
+      .then(data => {
+        if (selectedCameraId() !== String(data.camera_id)) return;
+        saved = Array.isArray(data.points) ? data.points : [];
+        paintRoi(saved);
+        msg.textContent = saved.length >= 3
+          ? 'ROI loaded for camera ID ' + savedCameraId + '.'
+          : 'No ROI saved for this camera. Draw at least 3 points and save.';
+      })
+      .catch(() => { msg.textContent = 'Could not load this camera ROI.'; });
+  }
+}
+
+drawBtn.addEventListener('click', () => {
+  if (!selectedCameraId()) {
+    msg.textContent = 'Please add and select a camera first.';
+    return;
+  }
+  drawing = true;
+  points = [];
+  saved = [];
+  paintRoi([]);
+  msg.textContent = 'Draw ROI: click 3 or more points on the live video.';
+});
+
+canvas.addEventListener('click', event => {
+  if (!drawing) return;
+  const rect = canvas.getBoundingClientRect();
+  points.push({
+    x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)),
+    y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height))
+  });
+  paintRoi(points);
+  msg.textContent = points.length + ' ROI point(s). Add more points or click Save ROI.';
+});
+
+clearBtn.addEventListener('click', async () => {
+  const cameraId = selectedCameraId();
+  if (!cameraId) {
+    msg.textContent = 'Please select a camera first.';
+    return;
+  }
+  drawing = false;
+  points = [];
+  paintRoi([]);
+  clearBtn.disabled = true;
+  msg.textContent = 'Clearing saved ROI...';
+  try {
+    const response = await fetch('{{ url_for("clear_roi") }}', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({camera_id: cameraId})
+    });
+    const result = await response.json();
+    if (!response.ok || !result.ok) throw new Error(result.message || 'Clear failed.');
+    saved = [];
+    savedCameraId = '';
+    msg.textContent = result.message || 'ROI cleared.';
+  } catch (error) {
+    msg.textContent = 'Could not clear ROI: ' + error.message;
+  } finally {
+    updateRoiButtons();
+  }
+});
+
+saveBtn.addEventListener('click', async () => {
+  const cameraId = selectedCameraId();
+  if (!cameraId) {
+    msg.textContent = 'Please select a camera first.';
+    return;
+  }
+  if (points.length < 3) {
+    msg.textContent = 'Draw at least 3 ROI points first.';
+    return;
+  }
+  saveBtn.disabled = true;
+  msg.textContent = 'Saving ROI...';
+  try {
+    const response = await fetch('{{ url_for("save_roi") }}', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({points: points, camera_id: cameraId})
+    });
+    const result = await response.json();
+    if (!response.ok || !result.ok) throw new Error(result.message || 'Save failed.');
+    saved = [...points];
+    savedCameraId = cameraId;
+    drawing = false;
+    paintRoi(saved);
+    msg.textContent = result.message || 'ROI saved successfully.';
+  } catch (error) {
+    msg.textContent = 'Could not save ROI: ' + error.message;
+  } finally {
+    updateRoiButtons();
+  }
+});
+
+camSelect.addEventListener('change', updateCameraPreview);
+window.addEventListener('resize', resizeRoiCanvas);
+resizeRoiCanvas();
+updateCameraPreview();
+</script>
+<script id="line-counting-admin">
+/* IN/OUT counting lines: drawn only on the admin canvas. Coordinates are
+   normalized to the real video picture (letterbox areas are excluded). */
+(function(){
+  const inBtn = document.getElementById('drawInLine');
+  const outBtn = document.getElementById('drawOutLine');
+  const saveLinesBtn = document.getElementById('saveLines');
+  const clearLinesBtn = document.getElementById('clearLines');
+  const resetBtn = document.getElementById('resetLineCount');
+  const toggle = document.getElementById('lineCountingToggle');
+  const stateText = document.getElementById('lineCountState');
+  const lineMsg = document.getElementById('lineMessage');
+  const inValue = document.getElementById('lineCountIn');
+  const outValue = document.getElementById('lineCountOut');
+  if (!inBtn || !canvas) return;
+
+  const lines = { IN: null, OUT: null };
+  let lineMode = null;      // 'IN' | 'OUT' | null
+  let firstPoint = null;
+  let linesDirty = false;
+
+  function videoRect(){
+    const W = wrap.clientWidth, H = wrap.clientHeight;
+    const nw = streamImg.naturalWidth, nh = streamImg.naturalHeight;
+    if (streamImg.style.display !== 'none' && nw > 0 && nh > 0) {
+      const s = Math.min(W / nw, H / nh);
+      const w = nw * s, h = nh * s;
+      return { x: (W - w) / 2, y: (H - h) / 2, w, h };
+    }
+    return { x: 0, y: 0, w: W, h: H };
+  }
+  function toCanvas(px, py){ const r = videoRect(); return [r.x + px * r.w, r.y + py * r.h]; }
+
+  function drawOneLine(line, label, color){
+    const [x1, y1] = toCanvas(line.x1, line.y1);
+    const [x2, y2] = toCanvas(line.x2, line.y2);
+    ctx.save();
+    ctx.lineWidth = 4; ctx.strokeStyle = color; ctx.setLineDash([]);
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+    [[x1, y1], [x2, y2]].forEach(([x, y]) => { ctx.beginPath(); ctx.arc(x, y, 5, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill(); });
+    const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+    ctx.font = 'bold 13px Segoe UI, Arial, sans-serif';
+    const tw = ctx.measureText(label).width + 12;
+    ctx.fillStyle = color; ctx.fillRect(mx - tw / 2, my - 22, tw, 19);
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(label, mx, my - 12.5);
+    ctx.restore();
+  }
+
+  window.drawCountLines = function(){
+    if (lines.IN) drawOneLine(lines.IN, 'IN', '#16a34a');
+    if (lines.OUT) drawOneLine(lines.OUT, 'OUT', '#ea580c');
+    if (lineMode && firstPoint) {
+      const [x, y] = toCanvas(firstPoint.x, firstPoint.y);
+      ctx.save(); ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI * 2);
+      ctx.fillStyle = lineMode === 'IN' ? '#16a34a' : '#ea580c'; ctx.fill();
+      ctx.lineWidth = 2; ctx.strokeStyle = '#fff'; ctx.stroke(); ctx.restore();
+    }
+  };
+  function repaint(){ paintRoi(points.length ? points : saved); }
+
+  function setLineMode(mode){
+    lineMode = mode; firstPoint = null;
+    inBtn.classList.toggle('active', mode === 'IN');
+    outBtn.classList.toggle('active', mode === 'OUT');
+    canvas.style.cursor = 'crosshair';
+    repaint();
+  }
+
+  async function loadLines(){
+    lines.IN = null; lines.OUT = null; linesDirty = false; setLineMode(null);
+    const cameraId = selectedCameraId();
+    if (!cameraId) { lineMsg.textContent = 'Select a camera first.'; return; }
+    try {
+      const r = await fetch('/admin/lines/' + encodeURIComponent(cameraId), { cache: 'no-store', credentials: 'same-origin' });
+      const d = await r.json();
+      if (selectedCameraId() !== String(d.camera_id)) return;
+      lines.IN = d.line_in || null; lines.OUT = d.line_out || null;
+      lineMsg.textContent = (lines.IN && lines.OUT)
+        ? 'IN/OUT lines loaded for camera ID ' + cameraId + '.'
+        : 'No IN/OUT lines saved for this camera. Draw both lines and click Save Lines.';
+    } catch (_) {
+      lineMsg.textContent = 'Could not load IN/OUT lines.';
+    }
+    repaint();
+  }
+
+  function startLine(mode){
+    if (!selectedCameraId()) { lineMsg.textContent = 'Select a camera first.'; return; }
+    if (streamImg.style.display === 'none' || !streamImg.naturalWidth) {
+      lineMsg.textContent = 'Live video eka load wenakan inna, ita passe line eka draw karanna.';
+      return;
+    }
+    drawing = false;  // stop ROI drawing so clicks belong to the line tool
+    setLineMode(mode);
+    lineMsg.textContent = 'Draw ' + mode + ' line: click the start point, then the end point on the video.';
+  }
+  inBtn.addEventListener('click', () => startLine('IN'));
+  outBtn.addEventListener('click', () => startLine('OUT'));
+  drawBtn.addEventListener('click', () => setLineMode(null));
+
+  // Capture phase: handle line clicks before the ROI click handler.
+  canvas.addEventListener('click', event => {
+    if (!lineMode) return;
+    event.stopImmediatePropagation();
+    const c = canvas.getBoundingClientRect();
+    const r = videoRect();
+    const px = (event.clientX - c.left - r.x) / r.w;
+    const py = (event.clientY - c.top - r.y) / r.h;
+    if (px < 0 || px > 1 || py < 0 || py > 1) { lineMsg.textContent = 'Click inside the video picture.'; return; }
+    const pt = { x: Math.round(px * 100000) / 100000, y: Math.round(py * 100000) / 100000 };
+    if (!firstPoint) {
+      firstPoint = pt; repaint();
+      lineMsg.textContent = lineMode + ' line start set. Click the end point.';
+      return;
+    }
+    const len = Math.hypot(pt.x - firstPoint.x, pt.y - firstPoint.y);
+    if (len < 0.02) { lineMsg.textContent = 'Line is too short. Click a point further away.'; return; }
+    lines[lineMode] = { x1: firstPoint.x, y1: firstPoint.y, x2: pt.x, y2: pt.y };
+    const done = lineMode; linesDirty = true;
+    setLineMode(null);
+    lineMsg.textContent = done + ' line drawn. ' + (lines.IN && lines.OUT ? 'Click Save Lines.' : 'Now draw the ' + (done === 'IN' ? 'OUT' : 'IN') + ' line.');
+  }, true);
+
+  saveLinesBtn.addEventListener('click', async () => {
+    const cameraId = selectedCameraId();
+    if (!cameraId) { lineMsg.textContent = 'Select a camera first.'; return; }
+    if (!lines.IN || !lines.OUT) { lineMsg.textContent = 'IN line ekai OUT line ekai dekama draw karanna.'; return; }
+    saveLinesBtn.disabled = true;
+    try {
+      const r = await fetch('{{ url_for("save_camera_lines") }}', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ camera_id: cameraId, line_in: lines.IN, line_out: lines.OUT })
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.message || 'Save failed.');
+      linesDirty = false;
+      lineMsg.textContent = d.message || 'Lines saved.';
+      refreshCounts();
+    } catch (e) { lineMsg.textContent = 'Could not save lines: ' + e.message; }
+    finally { saveLinesBtn.disabled = false; }
+  });
+
+  clearLinesBtn.addEventListener('click', async () => {
+    const cameraId = selectedCameraId();
+    if (!cameraId) { lineMsg.textContent = 'Select a camera first.'; return; }
+    if (!confirm('Clear the saved IN/OUT lines for this camera?')) return;
+    clearLinesBtn.disabled = true;
+    try {
+      const r = await fetch('{{ url_for("clear_camera_lines") }}', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ camera_id: cameraId })
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.message || 'Clear failed.');
+      lines.IN = null; lines.OUT = null; linesDirty = false; setLineMode(null);
+      lineMsg.textContent = d.message || 'Lines cleared.';
+      refreshCounts();
+    } catch (e) { lineMsg.textContent = 'Could not clear lines: ' + e.message; }
+    finally { clearLinesBtn.disabled = false; }
+  });
+
+  resetBtn.addEventListener('click', async () => {
+    const cameraId = selectedCameraId();
+    if (!cameraId) { lineMsg.textContent = 'Select a camera first.'; return; }
+    if (!confirm('Reset the IN/OUT count for this camera to 0?')) return;
+    resetBtn.disabled = true;
+    try {
+      const r = await fetch('{{ url_for("reset_line_counts") }}', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ camera_id: cameraId })
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.message || 'Reset failed.');
+      lineMsg.textContent = 'Count reset at ' + (d.since || 'now') + '.';
+      refreshCounts();
+    } catch (e) { lineMsg.textContent = 'Could not reset count: ' + e.message; }
+    finally { resetBtn.disabled = false; }
+  });
+
+  function showState(enabled, configured){
+    stateText.textContent = !enabled ? 'Counting is OFF.'
+      : (configured ? 'Counting is ON.' : 'Counting is ON, but this camera has no saved IN/OUT lines.');
+  }
+
+  toggle.addEventListener('change', async () => {
+    const wanted = toggle.checked;
+    toggle.disabled = true;
+    try {
+      const r = await fetch('{{ url_for("toggle_line_counting") }}', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: wanted })
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.message || 'Toggle failed.');
+      refreshCounts();
+    } catch (e) {
+      toggle.checked = !wanted;
+      lineMsg.textContent = 'Could not change line counting: ' + e.message;
+    } finally { toggle.disabled = false; }
+  });
+
+  async function refreshCounts(){
+    const cameraId = selectedCameraId();
+    if (!cameraId) return;
+    try {
+      const r = await fetch('/api/line-counts?camera_id=' + encodeURIComponent(cameraId), { cache: 'no-store', credentials: 'same-origin' });
+      if (!r.ok) return;
+      const d = await r.json();
+      if (!d.ok || String(d.camera_id) !== selectedCameraId()) return;
+      inValue.textContent = d.count_in;
+      outValue.textContent = d.count_out;
+      if (!toggle.disabled) toggle.checked = !!d.enabled;
+      showState(!!d.enabled, !!d.configured);
+    } catch (_) {}
+  }
+
+  camSelect.addEventListener('change', () => {
+    inValue.textContent = '0'; outValue.textContent = '0';
+    loadLines(); refreshCounts();
+  });
+  streamImg.addEventListener('load', repaint);
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && lineMode) { setLineMode(null); lineMsg.textContent = 'Line drawing cancelled.'; } });
+
+  loadLines();
+  refreshCounts();
+  setInterval(() => { if (!document.hidden) refreshCounts(); }, 2000);
+})();
+</script>
+<script>
+(function () {
+  const root = document.documentElement;
+  const button = document.getElementById('globalDarkModeToggle');
+  function applyTheme(theme) {
+    const dark = theme === 'dark';
+    root.setAttribute('data-theme', dark ? 'dark' : 'light');
+    if (button) {
+      button.textContent = dark ? '☀️ Light Mode' : '🌙 Dark Mode';
+      button.setAttribute('aria-pressed', String(dark));
+    }
+  }
+  async function loadTheme() {
+    try {
+      const response = await fetch('/api/theme', { cache: 'no-store', credentials: 'same-origin' });
+      if (!response.ok) throw new Error('Theme request failed');
+      const data = await response.json();
+      applyTheme(data.theme);
+    } catch (error) {
+      // Keep the page usable if the theme endpoint is temporarily unavailable.
+      applyTheme(root.getAttribute('data-theme') || 'light');
+    }
+  }
+  if (button) {
+    button.addEventListener('click', async function () {
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      button.disabled = true;
+      try {
+        const response = await fetch('/api/theme', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ theme: next })
+        });
+        const data = await response.json();
+        if (!response.ok || !data.ok) throw new Error(data.message || 'Could not save theme');
+        applyTheme(data.theme);
+      } catch (error) {
+        console.error('Could not save theme preference:', error);
+        alert('Theme preference could not be saved. Please check your connection and try again.');
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+  loadTheme();
+})();
+</script>
+<script>
+/* Automatically hide server flash messages after 5 seconds */
+(function () {
+  function autoDismissNotices() {
+    const notices = document.querySelectorAll('.flash, .alert, .toast-notification');
+    notices.forEach(function (notice) {
+      if (notice.dataset.autoDismissBound === '1') return;
+      notice.dataset.autoDismissBound = '1';
+      window.setTimeout(function () {
+        if (!notice.isConnected) return;
+        notice.classList.add('notice-fade-out');
+        window.setTimeout(function () {
+          if (notice.isConnected) notice.remove();
+        }, 300);
+      }, 5000);
+    });
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', autoDismissNotices);
+  } else {
+    autoDismissNotices();
+  }
+})();
+</script>
+
+
+<script>
+(function () {
+  const alarmToggle =
+    document.getElementById('sidebarAlarmToggle');
+
+  if (!alarmToggle) return;
+
+  alarmToggle.addEventListener('change', async function () {
+    const wanted = alarmToggle.checked;
+    alarmToggle.disabled = true;
+
+    try {
+      const response = await fetch(
+        '{{ url_for("toggle_alarm_system") }}',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          credentials: 'same-origin',
+          body: JSON.stringify({ enabled: wanted })
+        }
+      );
+
+      const result = await response.json();
+
+      if (!response.ok || !result.ok) {
+        throw new Error('Could not save alarm setting');
+      }
+
+      localStorage.setItem(
+        'smart-security-alarm-enabled',
+        wanted ? '1' : '0'
+      );
+
+      document.dispatchEvent(
+        new CustomEvent('smart-security-alarm-change', {
+          detail: { enabled: wanted }
+        })
+      );
+
+    } catch (error) {
+      alarmToggle.checked = !wanted;
+      alert('Alarm setting was not saved: ' + error.message);
+    } finally {
+      alarmToggle.disabled = false;
+    }
+  });
+})();
+</script>
+
+
+<script>
+(function(){
+  const toggle = document.getElementById('sidebarAlarmToggle');
+  if(!toggle) return;
+  try {
+    const saved = localStorage.getItem('smart-security-alarm-enabled');
+    if (saved === '1' || saved === '0') {
+      toggle.checked = saved === '1';
+    } else {
+      localStorage.setItem('smart-security-alarm-enabled', toggle.checked ? '1' : '0');
+    }
+  } catch (_) {}
+})();
+</script>
+
+
+<script>
+/* Preserve the exact dashboard URL, section/hash and scroll position when opening Events. */
+(function(){
+  const key='smartSecurityDashboardReturn';
+  function savePosition(){
+    try { sessionStorage.setItem(key, JSON.stringify({url: location.href, y: window.scrollY, role: document.documentElement.dataset.dashboardRole || ''})); } catch(_) {}
+  }
+  document.querySelectorAll('a[href]').forEach(function(a){
+    let u; try { u=new URL(a.href, location.href); } catch(_) { return; }
+    if(u.origin===location.origin && (u.pathname==='/events' || u.pathname.endsWith('/events'))) {
+      a.addEventListener('click', savePosition);
+    }
+  });
+  window.addEventListener('pagehide', savePosition);
+  window.addEventListener('pageshow', function(e){
+    if(!e.persisted) return;
+    try { const raw=sessionStorage.getItem(key); if(!raw)return; const d=JSON.parse(raw); if(d && d.url===location.href) window.scrollTo(0, Number(d.y)||0); } catch(_) {}
+  });
+})();
+</script>
+
+<script>
+(function(){
+ const toggle=document.getElementById('eventLoggingToggle');
+ const message=document.getElementById('eventLoggingMessage');
+ const clear=document.getElementById('clearEventLogs');
+ if(toggle) toggle.addEventListener('change', async function(){
+   toggle.disabled=true;
+   try {
+     const r=await fetch('/admin/events/toggle',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify({enabled:toggle.checked})});
+     const d=await r.json();
+     if(!r.ok||!d.ok) throw new Error(d.message||'Could not update event logging');
+     if(message) message.textContent=toggle.checked?'Events are being recorded.':'Event recording is paused.';
+     toggle.parentElement.lastChild.textContent=toggle.checked?' Event Logging ON':' Event Logging OFF';
+     if(!toggle.checked){
+       const body=document.getElementById('adminLiveEvents');
+       if(body) body.innerHTML='<tr class="event-empty"><td colspan="5" style="text-align:center;padding:24px">Event logging is OFF.</td></tr>';
+       const count=document.getElementById('eventCount'); if(count) count.textContent='Event logging is OFF';
+     }
+   } catch(e){toggle.checked=!toggle.checked;alert(e.message||'Could not update event logging');}
+   finally{toggle.disabled=false;}
+ });
+ const videoToggle=document.getElementById('eventVideoToggle');
+ if(videoToggle) videoToggle.addEventListener('change', async function(){
+   videoToggle.disabled=true;
+   try{
+     const r=await fetch('/admin/events/video-toggle',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify({enabled:videoToggle.checked})});
+     const d=await r.json();
+     if(!r.ok||!d.ok) throw new Error(d.message||'Could not update video saving');
+   }catch(e){videoToggle.checked=!videoToggle.checked;alert(e.message||'Could not update video saving');}
+   finally{videoToggle.disabled=false;}
+ });
+ if(clear) clear.addEventListener('click', async function(){
+   if(!confirm('Clear all saved event logs? This cannot be undone.')) return;
+   clear.disabled=true;
+   try{
+     const r=await fetch('/admin/events/clear',{method:'POST',credentials:'same-origin'});
+     const d=await r.json();
+     if(!r.ok||!d.ok) throw new Error(d.message||'Could not clear event logs');
+     const body=document.getElementById('adminLiveEvents');
+     if(body) body.innerHTML='<tr class="event-empty"><td colspan="5" style="text-align:center;padding:24px">No recognition events recorded yet.</td></tr>';
+     const count=document.getElementById('eventCount'); if(count) count.textContent='Showing 0 recent event(s)';
+     const search=document.getElementById('eventSearch'); if(search) search.value='';
+     const statusFilter=document.getElementById('eventStatusFilter'); if(statusFilter) statusFilter.value='';
+     const cameraFilter=document.getElementById('eventCameraFilter'); if(cameraFilter) cameraFilter.value='';
+     alert('All event logs and saved event images cleared.');
+   }catch(e){alert(e.message||'Could not clear event logs');}
+   finally{clear.disabled=false;}
+ });
+})();
+</script>
+<script id="admin-live-events-reliable">
+(function(){
+  const tbody = document.getElementById('adminLiveEvents');
+  if (!tbody) return;
+  let cursor = 0;
+  tbody.querySelectorAll('tr[data-event-id]').forEach(function(row){
+    const n = Number(row.dataset.eventId || 0);
+    if (n > cursor) cursor = n;
+  });
+  const count = document.getElementById('eventCount');
+  const search = document.getElementById('eventSearch');
+  const statusFilter = document.getElementById('eventStatusFilter');
+  const sort = document.getElementById('eventSort');
+
+  function refreshVisibility(){
+    const q = (search && search.value || '').trim().toLowerCase();
+    const s = (statusFilter && statusFilter.value || '').trim().toLowerCase();
+    const rows = Array.from(tbody.querySelectorAll('tr[data-event-id]'));
+    rows.forEach(function(row){
+      const textMatch = !q || row.innerText.toLowerCase().includes(q);
+      const statusMatch = !s || (row.dataset.status || '').includes(s);
+      row.hidden = !(textMatch && statusMatch);
+    });
+    rows.sort(function(a,b){
+      const ta = Date.parse(a.cells[0] && a.cells[0].textContent || '') || 0;
+      const tb = Date.parse(b.cells[0] && b.cells[0].textContent || '') || 0;
+      return sort && sort.value === 'oldest' ? ta-tb : tb-ta;
+    }).forEach(function(row){ tbody.appendChild(row); });
+    if(count) count.textContent = 'Showing ' + rows.filter(r=>!r.hidden).length + ' of ' + rows.length + ' event(s)';
+    const empty = tbody.querySelector('.event-empty');
+    if(empty) empty.hidden = rows.length > 0;
+  }
+
+  function addEvent(ev){
+    if(tbody.querySelector('tr[data-event-id="' + String(ev.id) + '"]')) return;
+    const empty = tbody.querySelector('.event-empty');
+    if(empty) empty.remove();
+    const tr = document.createElement('tr');
+    tr.dataset.eventId = String(ev.id);
+    tr.dataset.status = String(ev.status || '').toLowerCase();
+    [ev.event_time, ev.status, ev.person_id || '-', ev.camera_name || '—'].forEach(function(value){
+      const td = document.createElement('td');
+      td.textContent = value == null || value === '' ? '—' : String(value);
+      tr.appendChild(td);
+    });
+    // Image column: live endpoint doesn't send an image URL; show a dash rather than a broken image.
+    const imageCell = document.createElement('td');
+    imageCell.textContent = '—';
+    tr.appendChild(imageCell);
+    tbody.insertBefore(tr, tbody.firstChild);
+    // Keep the recent table bounded.
+    const rows = Array.from(tbody.querySelectorAll('tr[data-event-id]'));
+    rows.slice(50).forEach(function(row){ row.remove(); });
+    refreshVisibility();
+  }
+
+  async function poll(){
+    if(document.hidden) return;
+    try{
+      const response = await fetch('/api/events/live?after=' + encodeURIComponent(cursor), {
+        cache:'no-store', headers:{'Accept':'application/json'}
+      });
+      if(!response.ok) throw new Error('HTTP ' + response.status);
+      const data = await response.json();
+      if(!data || !data.ok || !Array.isArray(data.events)) return;
+      data.events.forEach(function(ev){
+        addEvent(ev);
+        const id = Number(ev.id || 0);
+        if(id > cursor) cursor = id;
+      });
+    }catch(error){
+      console.warn('Live event refresh failed:', error);
+    }
+  }
+  [search,statusFilter,sort].filter(Boolean).forEach(function(el){
+    el.addEventListener('input',refreshVisibility);
+    el.addEventListener('change',refreshVisibility);
+  });
+  refreshVisibility();
+  poll();
+  window.setInterval(poll, 2000);
+})();
+</script>
+
+<script>
+(() => {
+  const personSel = document.getElementById('videoEnrollPerson');
+  const btn = document.getElementById('videoEnrollBtn');
+  const out = document.getElementById('videoEnrollMsg');
+  const cam = document.getElementById('previewCamera');
+  if (!personSel || !btn || !out) return;
+  const idleLabel = btn.textContent;
+  let timer = null;
+
+  function finish(text) {
+    if (timer) { clearInterval(timer); timer = null; }
+    btn.disabled = false; personSel.disabled = false;
+    btn.textContent = idleLabel;
+    out.textContent = text;
+  }
+
+  async function poll(personPk) {
+    try {
+      const r = await fetch(`/admin/people/${encodeURIComponent(personPk)}/video-enroll/status`,
+                            {cache: 'no-store', credentials: 'same-origin'});
+      const s = await r.json();
+      if (s.state === 'recording') {
+        btn.textContent = `Recording... ${Math.max(1, s.elapsed)}s / ${s.duration}s`;
+      } else if (s.state === 'analyzing') {
+        btn.textContent = 'Analyzing...';
+        out.textContent = `${s.frames} frames captured - extracting Appearance, Shape and Pose...`;
+      } else if (s.state === 'done') {
+        finish('Saved: ' + s.summary);
+      } else {
+        finish('Failed: ' + (s.message || 'unknown error') + (s.summary ? ' — ' + s.summary : ''));
+      }
+    } catch (e) { /* transient network error: keep polling */ }
+  }
+
+  btn.addEventListener('click', async () => {
+    const personPk = personSel.value;
+    const cameraId = cam && cam.value;
+    if (!personPk) { out.textContent = 'Select a person first.'; return; }
+    if (!cameraId) { out.textContent = 'Select a camera above first.'; return; }
+    const name = personSel.options[personSel.selectedIndex].text;
+    if (!confirm(`Record 10s from the selected camera and REPLACE ${name}'s Appearance, Shape and Pose profiles?`)) return;
+    btn.disabled = true; personSel.disabled = true;
+    btn.textContent = 'Starting...';
+    try {
+      const r = await fetch(`/admin/people/${encodeURIComponent(personPk)}/video-enroll/start`, {
+        method: 'POST', credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({camera_id: cameraId})
+      });
+      const s = await r.json().catch(() => ({}));
+      if (!r.ok || !s.ok) { finish('Could not start: ' + (s.message || r.status)); return; }
+      out.textContent = `Recording ${name} — stay in view, full body, single person.`;
+      btn.textContent = `Recording... 1s / ${s.duration}s`;
+      timer = setInterval(() => poll(personPk), 2000);
+    } catch (e) {
+      finish('Could not start: ' + e.message);
+    }
+  });
+})();
+</script>
+
+{% include '_ai_widget.html' %}
+</body></html>

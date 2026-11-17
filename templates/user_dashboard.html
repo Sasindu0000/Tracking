@@ -1,0 +1,561 @@
+<!DOCTYPE html><html lang="en" data-theme="{{ initial_theme|default('light') }}"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Smart Security | User Dashboard</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:Segoe UI,Arial,sans-serif;background:var(--bg);color:var(--text)}a{text-decoration:none;color:inherit}.topbar{height:72px;background:#fff;border-bottom:1px solid #e2e8f0;display:flex;align-items:center;justify-content:space-between;padding:0 24px;position:sticky;top:0;z-index:5}.brand{display:flex;align-items:center;gap:12px}.brand-icon{background:#e8f1ff;color:#0878f9;border-radius:12px;padding:11px;font-size:23px}.brand h2{margin:0;font-size:20px}.brand p{margin:3px 0 0;color:#718096;font-size:12px}.top-right{display:flex;align-items:center;gap:10px}.live-clock{font-variant-numeric:tabular-nums;background:#f1f5f9;color:#14213d;border:1px solid #e2e8f0;border-radius:9px;padding:8px 10px;font-size:13px;font-weight:700;white-space:nowrap}.live-clock small{display:block;color:#64748b;font-size:10px;font-weight:500;margin-top:2px}.pill{padding:9px 12px;border-radius:22px;font-size:12px}.online{background:#e9f9ef;color:#15803d}.alarm-on{background:#fff1f2;color:#be123c}.alarm-off{background:#e9f9ef;color:#15803d}.role-menu{position:relative}.role-menu summary{list-style:none;display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600;font-size:13px}.role-menu summary::-webkit-details-marker{display:none}.avatar{background:#edf2f8;border-radius:50%;padding:10px}.menu{position:absolute;right:0;top:46px;background:white;border:1px solid #e2e8f0;border-radius:9px;padding:7px;width:190px;box-shadow:0 8px 24px #0f172a18}.menu a,.menu button{display:block;width:100%;padding:10px;border:0;background:white;text-align:left;border-radius:6px;font-size:13px;cursor:pointer}.menu a:hover,.menu button:hover{background:#eff6ff;color:#0878f9}.layout{display:grid;grid-template-columns:210px minmax(0,1fr);min-height:calc(100vh - 72px)}aside{background:#fff;border-right:1px solid #e2e8f0;padding:16px 10px;display:flex;flex-direction:column}.nav{display:block;padding:13px;border-radius:8px;margin:3px 0;color:#50617b;font-size:14px}.nav.active,.nav:hover{background:#eaf2ff;color:#0878f9}.logout{margin-top:auto;border:1px solid #fee2e2;background:#fff7f7;color:#dc2626;border-radius:8px;padding:12px;cursor:pointer}main{padding:22px;min-width:0}.heading h1{margin:0 0 15px;font-size:25px}.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px;margin-bottom:16px}.stat,.panel{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:20px;box-shadow:var(--shadow)}.stat small{font-size:12px;color:#64748b}.stat h2{margin:9px 0 0;font-size:27px}.blue{color:#0878f9}.green{color:#16a34a}.red{color:#e11d48}.purple{color:#9333ea}.grid{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(320px,.8fr);gap:15px;align-items:start}.panel h3{font-size:17px;margin:0 0 13px}.field{width:100%;padding:10px;border:1px solid #dbe3ef;border-radius:7px;margin-bottom:10px;background:#fff}.camera{width:100%;height:auto;aspect-ratio:16/9;min-height:220px;overflow:hidden;background:#14243f;border-radius:9px;position:relative;color:#e2e8f0;display:grid;place-content:center;text-align:center;padding:15px}.camera img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#14243f;display:none}.camera strong{display:block;color:#fff;margin:8px}#userCameraPlaceholder{position:absolute;inset:0;display:grid;place-content:center;text-align:center;padding:15px}.badge{position:absolute;top:10px;left:10px;background:#172b46;padding:7px 10px;border-radius:6px;font-size:12px}.live{position:absolute;top:10px;right:10px;background:#ef3340;padding:7px 10px;border-radius:6px;font-size:12px}.table-wrap{overflow:auto;max-height:360px;border:1px solid #edf0f5;border-radius:8px}table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;padding:11px 10px;border-bottom:1px solid #edf0f5;vertical-align:middle}th{background:#f5f7fb;color:#475569;position:sticky;top:0;z-index:1}tbody tr:hover{background:#f8fbff}tbody tr:last-child td{border-bottom:0}#userLiveEvents td[colspan="4"]{text-align:center;color:#718096;padding:28px 12px}.event-filters{display:grid;grid-template-columns:minmax(160px,1.5fr) repeat(4,minmax(120px,1fr));gap:8px;margin:0 0 12px}.event-filters input,.event-filters select{width:100%;min-width:0;padding:9px 10px;border:1px solid #dbe3ef;border-radius:7px;background:#fff;color:#14213d;font:inherit;font-size:12px}.event-count{font-size:12px;color:#64748b;margin:0 0 8px}.status-chip{display:inline-block;padding:5px 8px;border-radius:999px;font-size:11px;font-weight:600;background:#f1f5f9;color:#475569}.status-chip.authorized,.status-chip.live,.status-chip.approved{background:#dcfce7;color:#166534}.status-chip.blocked,.status-chip.denied,.status-chip.unknown,.status-chip.spoof{background:#ffe4e6;color:#be123c}.event-action{border:1px solid #bfdbfe;background:#eff6ff;color:#1d4ed8;border-radius:6px;padding:6px 9px;font-size:11px;cursor:pointer}.event-action:hover{background:#dbeafe}.event-modal{display:none;position:fixed;inset:0;background:#0f172a66;z-index:50;align-items:center;justify-content:center;padding:16px}.event-modal.open{display:flex}.event-modal-card{background:#fff;border-radius:12px;padding:20px;max-width:420px;width:100%;box-shadow:0 18px 50px #0f172a30}.event-modal-card h3{margin:0 0 14px}.event-modal-card p{font-size:13px;line-height:1.6;margin:7px 0}.event-modal-card button{margin-top:12px;padding:8px 13px;border:0;border-radius:7px;background:#0878f9;color:white;cursor:pointer}@media(max-width:1000px){.event-filters{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:520px){.event-filters{grid-template-columns:1fr}.event-filters input,.event-filters select{font-size:13px}}.recent-events-panel h3{display:flex;align-items:center;gap:8px}.recent-events-panel h3:before{content:"";display:inline-block;width:4px;height:18px;border-radius:3px;background:#0878f9}.recent-events-footer{display:flex;justify-content:flex-end;margin:12px 0 0}.recent-events-footer a{font-size:13px;font-weight:600;color:#0878f9}.recent-events-footer a:hover{text-decoration:underline}.hint{font-size:12px;color:#718096;line-height:1.5}.flash{padding:10px;border-radius:8px;margin-bottom:12px}.flash.error{background:#fff1f2;color:#be123c}.flash.success{background:#ecfdf5;color:#047857}
+.camera-heading{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:13px}
+.camera-heading h3{margin:0}
+.full-view-btn{border:1px solid #cbd5e1;background:#fff;color:#14213d;padding:8px 11px;border-radius:8px;cursor:pointer;font-size:12px;white-space:nowrap}
+.full-view-btn:hover{background:#eff6ff;border-color:#93c5fd;color:#0878f9}
+/* Camera-only full-screen mode; normal dashboard layout remains unchanged */
+#live-view.full-view-active {
+  position: fixed !important; inset: 0 !important; z-index: 10000 !important;
+  width: 100vw !important; height: 100vh !important; max-width: none !important;
+  margin: 0 !important; padding: 12px !important; overflow: hidden !important;
+  border: 0 !important; border-radius: 0 !important; box-shadow: none !important;
+  background: #050a12 !important; display: flex !important; flex-direction: column !important;
+}
+#live-view.full-view-active .camera-heading,
+#live-view.full-view-active label,
+#live-view.full-view-active > p.hint { display: none !important; }
+#live-view.full-view-active #userCameraWrap {
+  flex: 1 1 auto !important; width: 100% !important; height: 100% !important;
+  min-height: 0 !important; max-height: none !important; aspect-ratio: auto !important;
+  margin: 0 !important; border-radius: 0 !important;
+}
+#live-view.full-view-active #userCameraStream,
+#live-view.full-view-active #userCameraPlaceholder { background: #050a12 !important; }
+#live-view.full-view-active #userCameraStream { object-fit: contain !important; }
+body.full-view-open { overflow: hidden !important; }
+@media(max-width:900px){.grid{grid-template-columns:1fr}.table-wrap{max-height:300px}.stats{grid-template-columns:repeat(2,1fr)}}@media(max-width:650px){.layout{grid-template-columns:1fr}aside{flex-direction:row;overflow:auto}.nav{white-space:nowrap}.logout{margin-top:0}.topbar{padding:10px}.online{display:none}main{padding:12px}}
+
+/* Recognition Events: taller panel, aligned with Live Camera View, with its own scrolling table */
+.grid{align-items:stretch}
+.recent-events-panel{display:flex;flex-direction:column;height:800px;min-height:0;overflow:hidden;align-self:stretch}
+.recent-events-panel .event-filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;width:100%;margin:0 0 10px;flex:0 0 auto}
+.recent-events-panel #eventSearch{grid-column:1 / -1}
+.recent-events-panel .event-filters input,.recent-events-panel .event-filters select{display:block;width:100%;min-width:0;max-width:100%;box-sizing:border-box}
+.recent-events-panel .event-count{flex:0 0 auto}
+.recent-events-panel .table-wrap{flex:1 1 auto;min-height:0;max-height:none;overflow:auto;width:100%;overscroll-behavior:contain}
+.recent-events-panel table{width:100%;min-width:430px}
+.recent-events-panel th{position:sticky;top:0;z-index:2}
+@media(max-width:1000px){.grid{grid-template-columns:minmax(0,1fr)}.recent-events-panel{height:500px}}
+@media(max-width:520px){.recent-events-panel{height:460px;padding:12px}.recent-events-panel .event-filters{grid-template-columns:minmax(0,1fr)}.recent-events-panel #eventSearch{grid-column:auto}.recent-events-panel .event-filters input,.recent-events-panel .event-filters select{font-size:13px}}
+
+
+/* Dark theme overrides only — preserve original dashboard layout and placement */
+html[data-theme="dark"] { color-scheme: dark; }
+html[data-theme="dark"] body {
+  background: #0b1220 !important;
+  color: #e5edf8 !important;
+}
+html[data-theme="dark"] .topbar,
+html[data-theme="dark"] aside,
+html[data-theme="dark"] .stat,
+html[data-theme="dark"] .panel,
+html[data-theme="dark"] .menu,
+html[data-theme="dark"] .event-modal-card {
+  background: #111c2e !important;
+  color: #e5edf8 !important;
+  border-color: #29384e !important;
+}
+html[data-theme="dark"] .topbar { border-bottom-color: #29384e !important; }
+html[data-theme="dark"] aside { border-right-color: #29384e !important; }
+html[data-theme="dark"] .brand-icon,
+html[data-theme="dark"] .avatar {
+  background: #1b2d48 !important;
+  color: #93c5fd !important;
+}
+html[data-theme="dark"] .brand p,
+html[data-theme="dark"] .stat small,
+html[data-theme="dark"] .hint,
+html[data-theme="dark"] .event-count,
+html[data-theme="dark"] .live-clock small {
+  color: #9aacc5 !important;
+}
+html[data-theme="dark"] .live-clock {
+  background: #0b1424 !important;
+  color: #e5edf8 !important;
+  border-color: #35445b !important;
+}
+html[data-theme="dark"] .pill.online {
+  background: #12372f !important;
+  color: #bbf7d0 !important;
+}
+html[data-theme="dark"] .pill.alarm-on {
+  background: #3b1c2a !important;
+  color: #fecdd3 !important;
+}
+html[data-theme="dark"] .pill.alarm-off {
+  background: #12372f !important;
+  color: #bbf7d0 !important;
+}
+html[data-theme="dark"] .nav {
+  color: #a9bad0 !important;
+}
+html[data-theme="dark"] .nav.active,
+html[data-theme="dark"] .nav:hover {
+  background: #1b2d48 !important;
+  color: #93c5fd !important;
+}
+html[data-theme="dark"] .logout {
+  background: #301c2a !important;
+  color: #fda4af !important;
+  border-color: #573044 !important;
+}
+html[data-theme="dark"] .role-menu .menu a,
+html[data-theme="dark"] .role-menu .menu button {
+  background: #111c2e !important;
+  color: #e5edf8 !important;
+}
+html[data-theme="dark"] .role-menu .menu a:hover,
+html[data-theme="dark"] .role-menu .menu button:hover {
+  background: #22334c !important;
+  color: #93c5fd !important;
+}
+html[data-theme="dark"] h1,
+html[data-theme="dark"] h2,
+html[data-theme="dark"] h3,
+html[data-theme="dark"] h4,
+html[data-theme="dark"] label,
+html[data-theme="dark"] strong,
+html[data-theme="dark"] th {
+  color: #e5edf8 !important;
+}
+html[data-theme="dark"] .field,
+html[data-theme="dark"] .event-filters input,
+html[data-theme="dark"] .event-filters select {
+  background: #0b1424 !important;
+  color: #e5edf8 !important;
+  border-color: #35445b !important;
+}
+html[data-theme="dark"] input::placeholder {
+  color: #8295af !important;
+}
+html[data-theme="dark"] .camera,
+html[data-theme="dark"] #live-view.full-view-active {
+  background: #050a12 !important;
+  color: #e5edf8 !important;
+  border-color: #29384e !important;
+}
+html[data-theme="dark"] .full-view-btn {
+  background: #1b2d48 !important;
+  color: #e5edf8 !important;
+  border-color: #35445b !important;
+}
+html[data-theme="dark"] .table-wrap {
+  border-color: #29384e !important;
+}
+html[data-theme="dark"] table,
+html[data-theme="dark"] tbody tr,
+html[data-theme="dark"] td {
+  background: #111c2e !important;
+  color: #e5edf8 !important;
+  border-color: #29384e !important;
+}
+html[data-theme="dark"] th {
+  background: #1b2940 !important;
+  color: #d7e3f4 !important;
+  border-color: #29384e !important;
+}
+html[data-theme="dark"] tbody tr:hover {
+  background: #1a2a42 !important;
+}
+html[data-theme="dark"] .status-chip {
+  background: #243349 !important;
+  color: #dbeafe !important;
+}
+html[data-theme="dark"] .status-chip.authorized,
+html[data-theme="dark"] .status-chip.approved {
+  background: #12372f !important;
+  color: #bbf7d0 !important;
+}
+html[data-theme="dark"] .status-chip.blocked,
+html[data-theme="dark"] .status-chip.denied,
+html[data-theme="dark"] .status-chip.unknown,
+html[data-theme="dark"] .status-chip.spoof {
+  background: #3b1c2a !important;
+  color: #fecdd3 !important;
+}
+html[data-theme="dark"] .event-action {
+  background: #1b2d48 !important;
+  color: #93c5fd !important;
+  border-color: #365b88 !important;
+}
+html[data-theme="dark"] .event-action:hover {
+  background: #263b59 !important;
+}
+html[data-theme="dark"] .event-modal {
+  background: #020617aa !important;
+}
+html[data-theme="dark"] .event-modal-card p {
+  color: #cbd5e1 !important;
+}
+html[data-theme="dark"] .flash.error {
+  background: #3b1c2a !important;
+  color: #fecdd3 !important;
+}
+html[data-theme="dark"] .flash.success {
+  background: #12372f !important;
+  color: #bbf7d0 !important;
+}
+#globalDarkModeToggle {
+  border: 1px solid #e3eaf3;
+  background: #edf4ff;
+  color: #153052;
+  border-radius: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background .2s ease, border-color .2s ease;
+}
+
+#globalDarkModeToggle:hover {
+  background: #dbeafe;
+  border-color: #93c5fd;
+}
+
+html[data-theme="dark"] #globalDarkModeToggle {
+  background: #1b3150 !important;
+  color: #dcecff !important;
+  border-color: #354761 !important;
+}
+@media(max-width:650px) {
+  #globalDarkModeToggle { padding: 7px 8px; font-size: 11px; }
+}
+
+
+/* Clock styling matched to the supplied dashboard screenshot */
+.live-clock {
+  min-width: 145px;
+  text-align: right;
+  font-size: 14px !important;
+  font-weight: 700 !important;
+  line-height: 1.2;
+}
+.live-clock small {
+  display: block;
+  font-size: 10px !important;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+html[data-theme="dark"] .live-clock {
+  background: #0b1424 !important;
+  color: #f1f5f9 !important;
+  border-color: #29384e !important;
+}
+html[data-theme="dark"] .live-clock small {
+  color: #a9bad0 !important;
+}
+
+
+/* IN/OUT people counter (read-only on the user side) */
+.line-count-box{margin-top:12px;border:1px solid #e2e8f0;border-radius:10px;padding:11px;background:#fbfdff}
+.line-count-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:9px}
+.line-count-head strong{font-size:14px}
+.line-count-head small{color:#64748b;font-size:11px}
+.line-count-values{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.lc{border-radius:9px;padding:9px 11px;display:flex;align-items:center;justify-content:space-between}
+.lc small{font-size:12px;font-weight:700;letter-spacing:.04em}
+.lc b{font-size:24px;font-variant-numeric:tabular-nums}
+.lc.in{background:#e9f9ef;color:#15803d}.lc.out{background:#fff4e6;color:#c2410c}
+#live-view.full-view-active .line-count-box{flex:0 0 auto;margin-top:8px}
+html[data-theme="dark"] .line-count-box{background:#0f1a2c!important;border-color:#29384e!important}
+html[data-theme="dark"] .line-count-head small{color:#9aacc5!important}
+html[data-theme="dark"] .lc.in{background:#12372f!important;color:#bbf7d0!important}
+html[data-theme="dark"] .lc.out{background:#3a2716!important;color:#fed7aa!important}
+
+/* Clean clock: no background or border; theme switch changes text only */
+.live-clock {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 8px 2px !important;
+  color: #14213d !important;
+}
+.live-clock small {
+  color: #64748b !important;
+}
+html[data-theme="dark"] .live-clock {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  color: #f1f5f9 !important;
+}
+html[data-theme="dark"] .live-clock small {
+  color: #a9bad0 !important;
+}
+
+</style><link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+</head><body class="ss-compat">
+{% set active = 'dashboard' %}{% set nav_role = 'user' %}
+{% include '_topbar.html' %}
+<div class="ss-layout">
+{% include '_sidebar.html' %}
+<main class="ss-main">{% with messages=get_flashed_messages(with_categories=true) %}{% for category,message in messages %}<div class="flash {{ category }}">{{ message }}</div>{% endfor %}{% endwith %}<div class="heading"><h1>User Dashboard</h1></div>
+<section class="stats"><div class="stat s-blue"><span class="s-icon"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><circle cx="12" cy="10" r="3"/><path d="M7 17c1-2.2 2.8-3.2 5-3.2s4 1 5 3.2"/></svg></span><div><small>Total Detections</small><h2 class="blue">{{ total_detections }}</h2></div></div><div class="stat s-green"><span class="s-icon"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span><div><small>Authorized</small><h2 class="green">{{ authorized_count }}</h2></div></div><div class="stat s-red"><span class="s-icon"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3l7 3v6c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6z"/><path d="M9.5 9.5l5 5M14.5 9.5l-5 5"/></svg></span><div><small>Unknown / Denied</small><h2 class="red">{{ unknown_count }}</h2></div></div><div class="stat s-purple"><span class="s-icon"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="6.5" width="13" height="11" rx="2"/><path d="M16 11l5-3v8l-5-3z"/></svg></span><div><small>Connected Cameras</small><h2 class="purple">{{ camera_count }} / {{ cameras|length }}</h2></div></div></section>
+<section class="grid"><div class="panel" id="live-view"><div class="camera-heading"><h3>Live Camera View</h3><button type="button" id="fullViewBtn" class="full-view-btn" aria-pressed="false">⛶ Full View</button></div><label class="hint" for="cameraSelect">Select Camera</label><select class="field" id="cameraSelect">{% for c in cameras %}<option value="{{ c['id'] }}" data-name="{{ c['name'] }}" data-resolution="{{ c['resolution'] }}" data-status="{{ c['status'] }}">{{ c['name'] }} — {{ c['status'] }}</option>{% else %}<option value="">No cameras added</option>{% endfor %}</select><div class="camera" id="userCameraWrap"><img id="userCameraStream" alt="Live camera stream"><div id="userCameraPlaceholder"><div style="font-size:40px">📹</div><strong>Camera Preview</strong><div id="cameraMessage">Select a camera to start connection.</div><div id="userConnectionTimer" class="hint">Waiting for camera</div></div><span class="badge" id="cameraBadge">Select camera</span><span class="live">LIVE</span></div><div class="line-count-box" id="userLineCount" {% if settings.line_counting|default('0')!='1' %}hidden{% endif %}><div class="line-count-head"><strong>People Count</strong><small id="userLineCountState">Selected camera</small></div><div class="line-count-values"><div class="lc in"><small>⬇ IN</small><b id="userLineCountIn">0</b></div><div class="lc out"><small>⬆ OUT</small><b id="userLineCountOut">0</b></div></div></div></div>
+<div class="panel recent-events-panel"><h3>Recognition Events</h3>
+<div class="event-filters" aria-label="Filter recognition events">
+<input type="search" id="eventSearch" placeholder="Search ID or name…" aria-label="Search ID or name">
+<select id="eventStatusFilter" aria-label="Filter by status"><option value="">All statuses</option><option value="authorized">Authorized</option><option value="blocked">Blocked</option><option value="unknown">Unknown</option><option value="spoof">Spoof</option></select>
+<input type="date" id="eventDateFrom" aria-label="From date" title="From date">
+<input type="date" id="eventDateTo" aria-label="To date" title="To date">
+<select id="eventSort" aria-label="Sort events"><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="name">Name A–Z</option><option value="id">ID ascending</option></select>
+</div>
+<div class="table-wrap"><table><thead><tr><th>Time</th><th>Status</th><th>ID</th><th>Name</th><th>Action</th></tr></thead><tbody id="userLiveEvents">{% for e in recent_events %}<tr data-id="{{ e['person_id'] or '-' }}" data-event-id="{{ e['id'] }}" data-name="{{ e['person_name'] if e['person_name'] and e['person_name']|lower not in ['unknown','none','null','-'] else '-' }}" data-status="{{ e['status'] }}" data-time="{{ e['event_time'] }}" data-camera="{{ e['camera_name'] }}" data-image="{% if 'image_filename' in e.keys() and e['image_filename'] %}{{ url_for('static', filename='uploads/events/' ~ e['image_filename']) }}{% elif 'image_url' in e.keys() and e['image_url'] %}{{ e['image_url'] }}{% endif %}"><td>{{ e['event_time'] }}</td><td><span class="status-chip {{ (e['status'] or 'unknown')|lower|replace(' ','-') }}">{{ e['status'] }}</span></td><td>{{ e['person_id'] or '-' }}</td><td>{{ e['person_name'] if e['person_name'] and e['person_name']|lower not in ['unknown','none','null','-'] else '-' }}</td><td><button class="event-action" type="button">Details</button></td></tr>{% else %}<tr class="empty-row"><td colspan="5" style="text-align:center;color:#718096;padding:25px">No recognition events recorded yet.</td></tr>{% endfor %}</tbody></table></div>
+<div class="rows-foot"><div class="rows-ctl"><label for="eventRows">Rows</label><select id="eventRows"><option value="10">10</option><option value="30" selected>30</option><option value="50">50</option><option value="100">100</option></select><span id="eventCount">{{ recent_events|length }} shown · {{ recent_events|length }} total</span></div><div class="rows-pager" id="eventPager"></div></div></div>
+<div class="event-modal" id="eventModal" role="dialog" aria-modal="true" aria-labelledby="eventModalTitle"><div class="event-modal-card"><h3 id="eventModalTitle">Event details</h3><div id="eventModalContent"></div><button type="button" id="eventModalClose">Close</button></div></div></section>
+</main></div>
+<script src="{{ url_for('static', filename='js/pager.js') }}"></script>
+<script>const s=document.getElementById('cameraSelect'),img=document.getElementById('userCameraStream'),ph=document.getElementById('userCameraPlaceholder'),wrap=document.getElementById('userCameraWrap'),message=document.getElementById('cameraMessage'),timer=document.getElementById('userConnectionTimer');let tick=null,start=0;function stop(){if(tick)clearInterval(tick);tick=null}function upd(){stop();img.style.display='none';img.removeAttribute('src');ph.style.display='grid';let o=s.options[s.selectedIndex];if(!o||!o.value){message.textContent='No cameras configured.';timer.textContent='Waiting for camera';return}document.getElementById('cameraBadge').textContent='● '+o.dataset.name;let [w,h]=(o.dataset.resolution||'1920x1080').split(/[x×]/).map(Number);if(w>0&&h>0)wrap.style.aspectRatio=w+'/'+h;message.textContent='Opening RTSP stream…';start=Date.now();timer.textContent='Connecting… 0s';tick=setInterval(()=>timer.textContent='Connecting… '+Math.floor((Date.now()-start)/1000)+'s',1000);img.src='/camera-stream/'+o.value+'?t='+Date.now();img.onload=()=>{ph.style.display='none';img.style.display='block';stop();timer.textContent='Live stream received'};img.onerror=()=>{ph.style.display='grid';img.style.display='none';stop();message.textContent='Stream failed. Check camera connection.';timer.textContent='Connection failed'}}s.addEventListener('change',upd);upd();
+function updateLiveClock() {
+  const now = new Date();
+  const timeEl = document.getElementById('liveClockTime');
+  const dateEl = document.getElementById('liveClockDate');
+  const tz = 'Asia/Colombo';
+  if (timeEl) {
+    timeEl.textContent = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true
+    }).format(now);
+  }
+  if (dateEl) {
+    const date = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, weekday: 'short', month: 'short', day: '2-digit', year: 'numeric'
+    }).format(now);
+    dateEl.textContent = date + ' · Sri Lanka';
+  }
+}
+updateLiveClock();
+setInterval(updateLiveClock, 1000);
+
+
+
+const eventBody=document.getElementById('userLiveEvents');
+const eventSearch=document.getElementById('eventSearch');
+const eventStatusFilter=document.getElementById('eventStatusFilter');
+const eventDateFrom=document.getElementById('eventDateFrom');
+const eventDateTo=document.getElementById('eventDateTo');
+const eventSort=document.getElementById('eventSort');
+const eventCount=document.getElementById('eventCount');
+const eventRowsSel=document.getElementById('eventRows'), eventPager=document.getElementById('eventPager');
+let eventPage=1;
+try{const saved=localStorage.getItem('ssDashRows');if(['10','30','50','100'].includes(saved))eventRowsSel.value=saved;}catch(_){}
+function eventRows(){return [...eventBody.querySelectorAll('tr:not(.empty-row):not(.nomatch-row)')];}
+function filterEvents(){
+ if(!eventBody)return;
+ const q=(eventSearch.value||'').trim().toLowerCase(), status=(eventStatusFilter.value||'').toLowerCase(), from=eventDateFrom.value, to=eventDateTo.value;
+ const rows=eventRows();
+ rows.sort((a,b)=>{const ta=(a.dataset.time||'').replace(' ','T'),tb=(b.dataset.time||'').replace(' ','T');if(eventSort.value==='oldest')return ta.localeCompare(tb);if(eventSort.value==='name')return (a.dataset.name||'').localeCompare(b.dataset.name||'');if(eventSort.value==='id')return Number(a.dataset.id||0)-Number(b.dataset.id||0);return tb.localeCompare(ta);});
+ const matched=[];for(const row of rows){const date=(row.dataset.time||'').slice(0,10), rowStatus=(row.dataset.status||'').toLowerCase();const statusMatch=!status||rowStatus.includes(status);const dateMatch=(!from||date>=from)&&(!to||date<=to);const textMatch=!q||(row.dataset.id||'').toLowerCase().includes(q)||(row.dataset.name||'').toLowerCase().includes(q);const visible=statusMatch&&dateMatch&&textMatch;row.hidden=true;if(visible)matched.push(row);eventBody.appendChild(row);}
+ const per=Number(eventRowsSel.value)||30, pages=Math.max(1,Math.ceil(matched.length/per));
+ eventPage=Math.min(Math.max(1,eventPage),pages);
+ const pageRows=matched.slice((eventPage-1)*per,eventPage*per);pageRows.forEach(r=>r.hidden=false);
+ const empty=eventBody.querySelector('.empty-row');if(empty)empty.hidden=rows.length>0;
+ let none=eventBody.querySelector('.nomatch-row');
+ if(rows.length&&!matched.length){if(!none){none=document.createElement('tr');none.className='nomatch-row';none.innerHTML='<td colspan="5" style="text-align:center;color:#718096;padding:25px">No events match these filters.</td>';}eventBody.appendChild(none);}else if(none)none.remove();
+ const filtered=matched.length!==rows.length;
+ if(eventCount)eventCount.textContent=`${pageRows.length} shown · ${matched.length} total`+(filtered?` (filtered from ${rows.length})`:'');
+ if(window.ssRenderPager)ssRenderPager(eventPager,eventPage,pages,p=>{eventPage=p;filterEvents();});
+}
+[eventSearch,eventStatusFilter,eventDateFrom,eventDateTo,eventSort].forEach(el=>el&&el.addEventListener(el.tagName==='INPUT'?'input':'change',()=>{eventPage=1;filterEvents();}));
+eventRowsSel.addEventListener('change',()=>{eventPage=1;try{localStorage.setItem('ssDashRows',eventRowsSel.value);}catch(_){}filterEvents();});
+filterEvents();
+const eventModal=document.getElementById('eventModal');
+if(eventBody)eventBody.addEventListener('click',e=>{const btn=e.target.closest('.event-action');if(!btn)return;const row=btn.closest('tr');document.getElementById('eventModalContent').innerHTML='';const content=document.getElementById('eventModalContent');for(const [label,value] of [['Time',row.dataset.time],['Status',row.dataset.status],['ID',row.dataset.id],['Name',row.dataset.name],['Camera',row.dataset.camera]]){const p=document.createElement('p');const b=document.createElement('strong');b.textContent=label+': ';p.append(b,document.createTextNode(value||'—'));content.appendChild(p);}const apprBox=document.createElement('div');content.appendChild(apprBox);if(row.dataset.eventId){fetch('/api/events/'+encodeURIComponent(row.dataset.eventId)+'/appearance',{cache:'no-store'}).then(r=>r.json()).then(d=>{const a=d&&d.appearance;if(!a)return;for(const [label,value] of [['Gender',a.gender],['Age (estimate)',a.age_range],['Top colour',a.upper_color],['Bottom colour',a.lower_color]]){if(!value)continue;const p=document.createElement('p');const b=document.createElement('strong');b.textContent=label+': ';p.append(b,document.createTextNode(value));apprBox.appendChild(p);}}).catch(()=>{});}const imageUrl=row.dataset.image||'';if(imageUrl){const imageTitle=document.createElement('p');const imageLabel=document.createElement('strong');imageLabel.textContent='Event image:';imageTitle.appendChild(imageLabel);content.appendChild(imageTitle);const snapshot=document.createElement('img');snapshot.src=imageUrl;snapshot.alt='Recognition event snapshot';snapshot.style.cssText='display:block;width:100%;max-height:280px;object-fit:contain;background:#0b1424;border:1px solid #29384e;border-radius:8px;margin-top:8px';snapshot.onerror=()=>{snapshot.remove();const fallback=document.createElement('p');fallback.textContent='Event image unavailable';content.appendChild(fallback)};content.appendChild(snapshot);}else{const noImage=document.createElement('p');noImage.textContent='Event image: Not available';content.appendChild(noImage);}eventModal.classList.add('open');});
+document.getElementById('eventModalClose').addEventListener('click',()=>eventModal.classList.remove('open'));eventModal.addEventListener('click',e=>{if(e.target===eventModal)eventModal.classList.remove('open')});
+
+const userEventBody = document.getElementById('userLiveEvents');
+const totalDetectionValue = document.querySelector('.stats .stat:first-child h2');
+/* Start at the newest event already rendered by Flask, so old events are not counted twice. */
+let userEventCursor = userEventBody
+  ? Math.max(0, ...[...userEventBody.querySelectorAll('tr[data-event-id]')].map(row => Number(row.dataset.eventId || 0)))
+  : 0;
+async function pollUserRecognitionEvents(){
+  try {
+    const r = await fetch('/api/events/live?after=' + userEventCursor, {cache:'no-store'});
+    if (!r.ok) return;
+    const data = await r.json();
+    if (!data.ok) return;
+    const newEvents = data.events || [];
+    if (newEvents.length && totalDetectionValue) {
+      const currentTotal = Number((totalDetectionValue.textContent || '0').replace(/[^0-9.-]/g, '')) || 0;
+      totalDetectionValue.textContent = String(currentTotal + newEvents.length);
+    }
+    for (const ev of newEvents) {
+      userEventCursor = Math.max(userEventCursor, Number(ev.id || 0));
+      if (userEventBody) {
+        const tr = document.createElement('tr');
+        const personId=String(ev.person_id||'-');
+        const personName=String(ev.person_name||'').trim();
+        const displayName=(!personName || ['unknown','none','null','-'].includes(personName.toLowerCase()))?'-':personName;
+        tr.dataset.id=personId; tr.dataset.eventId=String(ev.id||''); tr.dataset.name=displayName; tr.dataset.status=ev.status||''; tr.dataset.time=ev.event_time||''; tr.dataset.camera=ev.camera_name||''; tr.dataset.image=String(ev.image_url||ev.image||'');
+        const vals=[ev.event_time,ev.status,personId,displayName];
+        vals.forEach((value,i)=>{const td=document.createElement('td');if(i===1){const chip=document.createElement('span');chip.className='status-chip '+String(value||'unknown').toLowerCase().replace(/\s+/g,'-');chip.textContent=value||'';td.appendChild(chip);}else td.textContent=value||'';tr.appendChild(td);});
+        const actionTd=document.createElement('td'),actionBtn=document.createElement('button');actionBtn.className='event-action';actionBtn.type='button';actionBtn.textContent='Details';actionTd.appendChild(actionBtn);tr.appendChild(actionTd);
+        const empty=userEventBody.querySelector('.empty-row');if(empty)empty.remove();userEventBody.prepend(tr);filterEvents();
+      }
+    }
+  } catch (_) {}
+}
+pollUserRecognitionEvents();
+setInterval(pollUserRecognitionEvents, 5000);
+
+/* IN/OUT counts for the selected camera. Lines are never sent to or drawn on this page. */
+(function(){
+  const box = document.getElementById('userLineCount');
+  const inEl = document.getElementById('userLineCountIn');
+  const outEl = document.getElementById('userLineCountOut');
+  const stateEl = document.getElementById('userLineCountState');
+  if (!box || !s) return;
+  async function refreshUserLineCounts(){
+    const cameraId = s.value;
+    if (!cameraId) { box.hidden = true; return; }
+    try {
+      const r = await fetch('/api/line-counts?camera_id=' + encodeURIComponent(cameraId), { cache: 'no-store', credentials: 'same-origin' });
+      if (!r.ok) return;
+      const d = await r.json();
+      if (!d.ok || String(d.camera_id) !== s.value) return;
+      box.hidden = !d.enabled;
+      inEl.textContent = d.count_in;
+      outEl.textContent = d.count_out;
+      const opt = s.options[s.selectedIndex];
+      stateEl.textContent = (opt && opt.dataset.name ? opt.dataset.name : 'Camera') + (d.configured ? '' : ' · not configured');
+    } catch (_) {}
+  }
+  s.addEventListener('change', () => { inEl.textContent = '0'; outEl.textContent = '0'; refreshUserLineCounts(); });
+  refreshUserLineCounts();
+  setInterval(() => { if (!document.hidden) refreshUserLineCounts(); }, 3000);
+})();
+
+
+const fullViewBtn = document.getElementById('fullViewBtn');
+const liveViewPanel = document.getElementById('live-view');
+function setFullView(active){
+  if(!fullViewBtn || !liveViewPanel) return;
+  liveViewPanel.classList.toggle('full-view-active', active);
+  document.body.classList.toggle('full-view-open', active);
+  fullViewBtn.setAttribute('aria-pressed', String(active));
+  fullViewBtn.textContent = active ? '✕ Exit Full View' : '⛶ Full Screen View';
+  if(active) liveViewPanel.scrollIntoView({block:'nearest'});
+}
+if(fullViewBtn && liveViewPanel){
+  fullViewBtn.textContent = '⛶ Full Screen View';
+  fullViewBtn.addEventListener('click',async()=>{
+    const active = !liveViewPanel.classList.contains('full-view-active');
+    setFullView(active);
+    if(active && liveViewPanel.requestFullscreen){
+      try { await liveViewPanel.requestFullscreen(); } catch (_) {}
+    } else if(!active && document.fullscreenElement && document.exitFullscreen){
+      try { await document.exitFullscreen(); } catch (_) {}
+    }
+  });
+  document.addEventListener('fullscreenchange',()=>{
+    if(!document.fullscreenElement && liveViewPanel.classList.contains('full-view-active')) setFullView(false);
+  });
+  document.addEventListener('keydown',e=>{if(e.key==='Escape')setFullView(false)});
+}
+</script>
+<script>
+(function () {
+  const root = document.documentElement;
+  const button = document.getElementById('globalDarkModeToggle');
+  function applyTheme(theme) {
+    const dark = theme === 'dark';
+    root.setAttribute('data-theme', dark ? 'dark' : 'light');
+    if (button) {
+      button.textContent = dark ? '☀️ Light Mode' : '🌙 Dark Mode';
+      button.setAttribute('aria-pressed', String(dark));
+    }
+  }
+  async function loadTheme() {
+    try {
+      const response = await fetch('/api/theme', { cache: 'no-store', credentials: 'same-origin' });
+      if (!response.ok) throw new Error('Theme request failed');
+      const data = await response.json();
+      applyTheme(data.theme);
+    } catch (error) {
+      // Keep the page usable if the theme endpoint is temporarily unavailable.
+      applyTheme(root.getAttribute('data-theme') || 'light');
+    }
+  }
+  if (button) {
+    button.addEventListener('click', async function () {
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      button.disabled = true;
+      try {
+        const response = await fetch('/api/theme', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ theme: next })
+        });
+        const data = await response.json();
+        if (!response.ok || !data.ok) throw new Error(data.message || 'Could not save theme');
+        applyTheme(data.theme);
+      } catch (error) {
+        console.error('Could not save theme preference:', error);
+        alert('Theme preference could not be saved. Please check your connection and try again.');
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+  loadTheme();
+})();
+</script>
+
+
+<script>
+(function(){
+  const pill = document.getElementById('userAlarmStatus');
+  if(!pill) return;
+  function applyAlarmState(value){
+    const enabled = String(value) === '1' || value === true;
+    pill.classList.toggle('alarm-on', enabled);
+    pill.classList.toggle('alarm-off', !enabled);
+    pill.textContent = enabled ? '🔔 Alarm ON' : '🔕 Alarm OFF';
+    pill.dataset.enabled = enabled ? '1' : '0';
+  }
+  applyAlarmState(pill.textContent.includes('Alarm ON') ? '1' : '0');
+  try {
+    const saved = localStorage.getItem('smart-security-alarm-enabled');
+    if(saved !== null) applyAlarmState(saved);
+  } catch (_) {}
+  window.addEventListener('storage', function(event){
+    if(event.key === 'smart-security-alarm-enabled' && event.newValue !== null) {
+      applyAlarmState(event.newValue);
+    }
+  });
+  // Keep the selected alarm state stable across reloads in this browser.
+  // The admin page updates this shared same-origin key when the toggle changes.
+  window.addEventListener('smart-security-alarm-change', function(event){
+    applyAlarmState(event.detail && event.detail.enabled ? '1' : '0');
+  });
+})();
+</script>
+
+
+<script>
+/* Preserve the exact dashboard URL, section/hash and scroll position when opening Events. */
+(function(){
+  const key='smartSecurityDashboardReturn';
+  function savePosition(){
+    try { sessionStorage.setItem(key, JSON.stringify({url: location.href, y: window.scrollY, role: document.documentElement.dataset.dashboardRole || ''})); } catch(_) {}
+  }
+  document.querySelectorAll('a[href]').forEach(function(a){
+    let u; try { u=new URL(a.href, location.href); } catch(_) { return; }
+    if(u.origin===location.origin && (u.pathname==='/events' || u.pathname.endsWith('/events'))) {
+      a.addEventListener('click', savePosition);
+    }
+  });
+  window.addEventListener('pagehide', savePosition);
+  window.addEventListener('pageshow', function(e){
+    if(!e.persisted) return;
+    try { const raw=sessionStorage.getItem(key); if(!raw)return; const d=JSON.parse(raw); if(d && d.url===location.href) window.scrollTo(0, Number(d.y)||0); } catch(_) {}
+  });
+})();
+</script>
+
+{% include '_ai_widget.html' %}
+</body></html>

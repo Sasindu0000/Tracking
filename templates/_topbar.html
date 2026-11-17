@@ -1,0 +1,63 @@
+{# Shared top bar. Optional context: nav_role ('admin' | 'user'). #}
+{% set _role = nav_role if nav_role is defined else (view_role if view_role is defined else 'user') %}
+<header class="ss-topbar">
+  <a class="ss-brand" href="{{ url_for('admin_dashboard') if _role == 'admin' else (url_for('user_view') if user and user['role'] == 'admin' else url_for('dashboard')) }}">
+    <span class="ss-brand-icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6z"/></svg></span>
+    <span><b>Smart Security</b><small>Human Identification System</small></span>
+  </a>
+  <div class="ss-top-right">
+    <div class="ss-clock" aria-live="off"><span id="ssClock">--:--:--</span><small id="ssDate">Loading…</small></div>
+    <button type="button" class="ss-theme-btn" id="ssThemeToggle">🌙 Dark Mode</button>
+    <span class="ss-pill ok">● System Online</span>
+    {% if _role == 'user' %}
+    <span id="userAlarmStatus" class="ss-pill {{ 'alarm-on' if chrome.alarm_enabled else 'alarm-off' }}" role="status" aria-live="polite">{{ '🔔 Alarm ON' if chrome.alarm_enabled else '🔕 Alarm OFF' }}</span>
+    {% endif %}
+    <details class="ss-user">
+      <summary>
+        {% set _photo = user['photo_filename'] if user and 'photo_filename' in user.keys() else '' %}
+        <span class="ss-avatar">{% if _photo %}<img src="{{ url_for('static', filename=_photo) }}" alt="">{% else %}<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7z"/></svg>{% endif %}</span>
+        <span class="ss-role-name"><b>{{ user['full_name'] or user['username'] }}</b><small>{{ ('Administrator' if _role == 'admin' else 'Administrator · User View') if user['role'] == 'admin' else 'User' }}</small></span><span aria-hidden="true">⌄</span>
+      </summary>
+      <div class="ss-menu">
+        {% if user['role'] == 'admin' %}
+          {% if _role == 'admin' %}
+          <a href="{{ url_for('user_view') }}">👥 &nbsp; Switch to User View</a>
+          <a href="{{ url_for('admin_settings') }}">⚙ &nbsp; System Settings</a>
+          {% else %}
+          <a href="{{ url_for('switch_admin_view') }}">⚙ &nbsp; Switch to Admin View</a>
+          {% endif %}
+        {% endif %}
+        <a href="{{ url_for('profile') }}">♙ &nbsp; Profile</a>
+        <form method="post" action="{{ url_for('logout') }}"><button class="ss-logout-item" type="submit">↪ &nbsp; Logout</button></form>
+      </div>
+    </details>
+  </div>
+</header>
+<script>
+/* Shared clock (Sri Lanka time) and theme switch for every logged-in page. */
+(function(){
+  var clock=document.getElementById('ssClock'), date=document.getElementById('ssDate');
+  function tick(){
+    var now=new Date();
+    try{
+      clock.textContent=new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Colombo',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:true}).format(now);
+      date.textContent=new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Colombo',weekday:'short',month:'short',day:'2-digit',year:'numeric'}).format(now)+' · Sri Lanka';
+    }catch(_){ clock.textContent=now.toLocaleTimeString(); }
+  }
+  tick(); setInterval(tick,1000);
+  var root=document.documentElement, btn=document.getElementById('ssThemeToggle');
+  function apply(t){ var dark=t==='dark'; root.setAttribute('data-theme',dark?'dark':'light'); btn.textContent=dark?'☀️ Light Mode':'🌙 Dark Mode'; btn.setAttribute('aria-pressed',String(dark)); }
+  apply(root.getAttribute('data-theme'));
+  fetch('/api/theme',{cache:'no-store',credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){ if(d&&d.theme) apply(d.theme); }).catch(function(){});
+  btn.addEventListener('click',function(){
+    var next=root.getAttribute('data-theme')==='dark'?'light':'dark';
+    btn.disabled=true; apply(next);
+    fetch('/api/theme',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({theme:next})})
+      .then(function(r){return r.json();}).then(function(d){ if(!d.ok) throw new Error(d.message||'Theme not saved'); })
+      .catch(function(e){ apply(next==='dark'?'light':'dark'); alert('Theme preference could not be saved.'); })
+      .finally(function(){ btn.disabled=false; });
+  });
+  /* Close the profile menu when clicking elsewhere */
+  document.addEventListener('click',function(e){ document.querySelectorAll('details.ss-user[open]').forEach(function(d){ if(!d.contains(e.target)) d.removeAttribute('open'); }); });
+})();
+</script>

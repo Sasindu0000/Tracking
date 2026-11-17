@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ initial_theme|default('light') }}">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Security | Access History</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<style>
+/* Toggle */
+.toggle{position:relative;width:50px;height:28px;display:inline-block;flex-shrink:0}
+.toggle input{opacity:0;width:0;height:0}
+.slider{position:absolute;inset:0;background:#94a3b8;border-radius:28px;cursor:pointer;transition:.2s}
+.slider:before{content:"";position:absolute;width:22px;height:22px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
+.toggle input:checked+.slider{background:var(--green)}
+.toggle input:checked+.slider:before{transform:translateX(22px)}
+.sidebar-alarm .toggle{width:44px;height:25px}.sidebar-alarm .slider:before{width:19px;height:19px}
+.sidebar-alarm .toggle input:checked+.slider{background:var(--blue)}.sidebar-alarm .toggle input:checked+.slider:before{transform:translateX(19px)}
+/* Header */
+.page-head{display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap;margin-bottom:18px}
+.title-wrap{display:flex;align-items:center;gap:16px;min-width:0}
+.title-icon{width:58px;height:58px;border-radius:14px;background:var(--blue);color:#fff;display:grid;place-items:center}
+.title-wrap h1{margin:0;font-size:28px;letter-spacing:-.01em}
+.title-wrap p{margin:5px 0 0;color:var(--muted);font-size:15px}
+.history-switch{display:flex;align-items:center;gap:14px;padding:12px 16px;border:1.5px solid var(--green);border-radius:14px;background:var(--surface)}
+.history-switch.off{border-color:var(--line)}
+.history-switch .sw-icon{width:44px;height:44px;border-radius:11px;background:var(--green-soft);color:var(--green);display:grid;place-items:center}
+.history-switch.off .sw-icon{background:var(--chip-gray-bg);color:var(--muted)}
+.history-switch strong{display:block;font-size:16px}.history-switch small{display:block;font-size:12px;color:var(--muted);margin-top:2px}
+.sw-pill{min-width:46px;text-align:center;padding:6px 10px;border-radius:8px;font-weight:700;font-size:14px;background:var(--green-soft);color:var(--green)}
+.history-switch.off .sw-pill{background:var(--chip-gray-bg);color:var(--muted)}
+.notice{padding:11px 14px;border-radius:10px;font-size:13px;margin-bottom:14px;border:1px solid var(--line);background:var(--surface);color:var(--muted)}
+.notice.warn{border-color:#f0c36d;background:var(--amber-soft);color:var(--amber)}
+/* Stat cards */
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin-bottom:18px}
+.stat{display:flex;align-items:center;gap:16px;padding:18px;border-radius:14px;background:var(--surface);border:1.5px solid var(--line)}
+.stat .s-icon{width:62px;height:62px;border-radius:13px;display:grid;place-items:center}
+.stat small{display:block;font-size:15px;font-weight:600}
+.stat b{display:block;font-size:34px;line-height:1.1;margin-top:4px;font-variant-numeric:tabular-nums}
+.stat.green{border-color:color-mix(in srgb,var(--green) 60%,transparent)}.stat.green .s-icon{background:var(--green-soft);color:var(--green)}.stat.green b{color:var(--green)}
+.stat.red{border-color:color-mix(in srgb,var(--red) 60%,transparent);background:linear-gradient(90deg,var(--red-soft),var(--surface))}.stat.red .s-icon{background:var(--red-soft);color:var(--red)}.stat.red b{color:var(--red)}
+.stat.blue{border-color:color-mix(in srgb,var(--blue) 45%,transparent)}.stat.blue .s-icon{background:var(--blue-soft);color:var(--blue)}.stat.blue b{color:var(--blue)}
+.stat.purple{border-color:color-mix(in srgb,var(--purple) 55%,transparent)}.stat.purple .s-icon{background:var(--purple-soft);color:var(--purple)}.stat.purple b{color:var(--purple)}
+/* Filters */
+.filters{display:grid;grid-template-columns:minmax(250px,1.25fr) minmax(200px,1.1fr) repeat(3,minmax(140px,.8fr)) auto;gap:12px;margin-bottom:16px}
+.ctrl{display:flex;align-items:center;gap:8px;height:46px;padding:0 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--text);min-width:0}
+.ctrl input,.ctrl select{border:0;background:transparent;color:var(--text);outline:none;min-width:0;width:100%;font-size:14px}
+.ctrl select option{background:var(--surface);color:var(--text)}
+.ctrl.dates input{width:auto;flex:1}
+.ctrl.dates span{color:var(--muted)}
+.ctrl:focus-within{border-color:var(--blue)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:46px;padding:0 20px;border:0;border-radius:10px;background:var(--blue);color:#fff;font-weight:600;font-size:15px;cursor:pointer;white-space:nowrap}
+.btn:disabled{opacity:.6;cursor:wait}
+/* Table */
+.table-card{background:var(--surface);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.table-wrap{overflow:auto}
+table{width:100%;border-collapse:collapse;font-size:14px;min-width:1050px}
+th{text-align:left;padding:14px 12px;background:var(--surface-2);font-size:14px;font-weight:700;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:middle;white-space:nowrap}
+tbody tr:hover td{background:var(--row-hover)}
+tbody tr:last-child td{border-bottom:0}
+.person{display:flex;align-items:center;gap:12px}
+.person img,.person .ph{width:52px;height:52px;border-radius:8px;object-fit:cover;background:var(--surface-2);border:1px solid var(--line)}
+.person .ph{display:grid;place-items:center;color:var(--muted);font-weight:700}
+.person b{display:block;font-size:14px}.person small{display:block;color:var(--muted);font-size:13px;margin-top:2px}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:7px;font-size:13px;font-weight:600}
+.chip.authorized,.chip.inside,.chip.completed-auth{background:var(--chip-green-bg);color:var(--chip-green)}
+.chip.unknown,.chip.blocked{background:var(--chip-red-bg);color:var(--chip-red)}
+.chip.completed-unknown{background:var(--chip-amber-bg);color:var(--chip-amber)}
+.chip.no-exit,.chip.exit-only{background:var(--chip-gray-bg);color:var(--chip-gray)}
+.chip .dot{width:8px;height:8px;border-radius:50%;background:currentColor}
+.time{display:flex;align-items:center;gap:9px}
+.time .ti{width:28px;height:28px;border-radius:6px;display:grid;place-items:center}
+.time .ti.in{background:var(--green-soft);color:var(--green)}.time .ti.out{background:var(--red-soft);color:var(--red)}
+.time small{display:block;font-size:11px;color:var(--muted)}
+.dash{color:var(--muted)}
+.snap{width:58px;height:58px;border-radius:8px;object-fit:cover;border:1px solid var(--line);cursor:zoom-in;display:block}
+.empty td{text-align:center;padding:40px 12px;color:var(--muted);white-space:normal}
+.foot{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:18px}
+.foot .info{color:var(--muted);font-size:15px;min-width:220px}
+.pager{display:flex;gap:8px;align-items:center}
+.pager button{min-width:42px;height:42px;padding:0 10px;border-radius:9px;border:1px solid var(--line);background:var(--surface);color:var(--text);cursor:pointer;font-size:15px}
+.pager button.active{background:var(--blue);border-color:var(--blue);color:#fff}
+.pager button:disabled{opacity:.45;cursor:default}
+.pager .gap{color:var(--muted);padding:0 4px}
+/* Snapshot modal */
+.modal{display:none;position:fixed;inset:0;background:#020617cc;z-index:50;align-items:center;justify-content:center;padding:20px}
+.modal.open{display:flex}
+.modal img{max-width:min(90vw,520px);max-height:80vh;border-radius:12px;border:1px solid var(--line);background:#000}
+.modal p{color:#e2e8f0;text-align:center;margin:10px 0 0;font-size:14px}
+.foot .rows-ctl{min-width:220px}
+.foot-actions{display:flex;gap:10px;flex-wrap:wrap}
+.sel-col{width:38px;text-align:center}
+.sel-col input{width:17px;height:17px;accent-color:var(--blue);cursor:pointer}
+.row-del{border:1px solid transparent;background:transparent;color:var(--muted);width:34px;height:34px;border-radius:9px;cursor:pointer;display:grid;place-items:center}
+.row-del:hover{color:var(--red);background:var(--red-soft);border-color:color-mix(in srgb,var(--red) 30%,transparent)}
+tr.selected td{background:var(--blue-soft)!important}
+.bulk-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 14px;margin-bottom:10px;border-radius:12px;
+  background:var(--blue-soft);border:1px solid color-mix(in srgb,var(--blue) 30%,transparent);font-size:14px}
+.bulk-bar[hidden]{display:none}
+.del-warn{margin-top:12px;padding:10px 12px;border-radius:9px;background:var(--red-soft);color:var(--red);font-size:13px}
+.del-confirm{margin-top:10px;display:flex;flex-direction:column;gap:6px;font-size:13px;font-weight:600}
+.del-confirm[hidden]{display:none}
+.del-confirm input{height:40px;padding:0 10px;border:1px solid var(--line);border-radius:9px;background:var(--surface-2);color:var(--text)}
+.export-check input:disabled+span{opacity:.5}
+.export-card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:22px;width:100%;max-width:520px;color:var(--text)}
+.export-card h3{margin:0 0 14px;font-size:20px}
+.export-label{font-size:13px;font-weight:600;margin-bottom:8px}
+.period-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.period-grid label{display:flex;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:var(--surface-2);cursor:pointer;font-size:14px}
+.period-grid label:has(input:checked){border-color:var(--blue);background:var(--blue-soft)}
+.period-grid input{accent-color:var(--blue)}
+.export-dates{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+.export-dates label{display:flex;flex-direction:column;gap:5px;font-size:13px;font-weight:600}
+.export-dates input{height:40px;padding:0 10px;border:1px solid var(--line);border-radius:9px;background:var(--surface-2);color:var(--text)}
+.export-dates input:disabled{opacity:.55}
+.export-check{display:flex;align-items:center;gap:8px;margin-top:14px;font-size:13px;color:var(--muted)}
+.export-summary{margin-top:12px;padding:10px 12px;border-radius:9px;background:var(--surface-2);font-size:13px;color:var(--muted)}
+.export-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:16px}
+.off-panel{padding:60px 20px;text-align:center;color:var(--muted);background:var(--surface);border:1px solid var(--line);border-radius:14px}
+.off-panel strong{display:block;color:var(--text);font-size:18px;margin-bottom:6px}
+@media(max-width:1350px){.filters{grid-template-columns:repeat(3,minmax(0,1fr))}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:820px){.filters{grid-template-columns:1fr}.stats{grid-template-columns:1fr}}
+</style>
+</head>
+<body class="ss">
+{% set icon_clip %}<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1"/><path d="M9 10h6M9 14h6M9 18h4"/></svg>{% endset %}
+{% set active = 'access' %}
+{% include '_topbar.html' %}
+<div class="ss-layout">
+{% include '_sidebar.html' %}
+<main class="ss-main">
+  <div class="page-head">
+    <div class="title-wrap">
+      <div class="title-icon">{{ icon_clip|safe }}</div>
+      <div>
+        <h1>Access History – Authorized &amp; Unknown</h1>
+        <p>View entry and exit records of all detected people (Authorized and Unknown).</p>
+      </div>
+    </div>
+    {% if is_admin %}
+    <div class="history-switch {% if settings.access_history|default('0')!='1' %}off{% endif %}" id="historySwitch">
+      <div class="sw-icon">{{ icon_clip|safe }}</div>
+      <div><strong>Access History</strong><small>Record and show IN/OUT history.</small></div>
+      <label class="toggle" title="Turn Access History recording ON or OFF"><input type="checkbox" id="historyToggle" {% if settings.access_history|default('0')=='1' %}checked{% endif %}><span class="slider"></span></label>
+      <span class="sw-pill" id="historyPill">{{ 'ON' if settings.access_history|default('0')=='1' else 'OFF' }}</span>
+    </div>
+    {% endif %}
+  </div>
+
+  {% if is_admin %}
+  <div class="notice" id="delNotice" hidden style="background:var(--green-soft);color:var(--green);border:1px solid color-mix(in srgb,var(--green) 35%,transparent)"></div>
+  <div class="notice warn" id="adminOffNotice" {% if settings.access_history|default('0')=='1' %}hidden{% endif %}>Access History is OFF: new IN/OUT visits are not being recorded and users cannot see this page. Existing records are still shown to you.</div>
+  {% endif %}
+
+  <div id="userOffPanel" class="off-panel" hidden>
+    <strong>Access History is turned off</strong>
+    The administrator has turned off Access History for users. Please check again later.
+  </div>
+
+  <div id="historyContent">
+    <section class="stats">
+      <div class="stat green"><div class="s-icon"><svg width="34" height="34" viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="8" r="3.5"/><circle cx="17" cy="9" r="2.8"/><path d="M2 20c0-3.6 3.1-6 7-6s7 2.4 7 6zM15.5 14.2c3.6-.4 6.5 1.6 6.5 5.8h-4.6c0-2.3-.7-4.3-1.9-5.8z"/></svg></div><div><small>Authorized Entries</small><b id="stAuth">0</b></div></div>
+      <div class="stat red"><div class="s-icon"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 11h16M7 11l1.5-6h7L17 11" stroke-linejoin="round"/><circle cx="8" cy="16" r="3"/><circle cx="16" cy="16" r="3"/><path d="M11 16h2"/></svg></div><div><small>Unknown Entries</small><b id="stUnknown">0</b></div></div>
+      <div class="stat blue"><div class="s-icon"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/><path d="M3 12h12M11 8l4 4-4 4"/></svg></div><div><small>Currently Inside</small><b id="stInside">0</b></div></div>
+      <div class="stat purple"><div class="s-icon"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/><path d="M7 14h.01M12 14h.01M17 14h.01M7 17.5h.01M12 17.5h.01" stroke-width="2.6"/></svg></div><div><small>Total Records</small><b id="stTotal">0</b></div></div>
+    </section>
+
+    <form class="filters" id="filters" autocomplete="off">
+      <label class="ctrl dates" title="Date range">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>
+        <input type="date" id="fFrom" value="{{ today }}" aria-label="From date"><span>—</span><input type="date" id="fTo" value="{{ today }}" aria-label="To date">
+      </label>
+      <label class="ctrl"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input type="search" id="fQuery" placeholder="Search by name or ID…" aria-label="Search by name or ID"></label>
+      <label class="ctrl"><select id="fStatus" aria-label="Status"><option value="">All Statuses</option><option value="inside">Inside</option><option value="completed">Completed</option><option value="no_exit">No Exit</option><option value="exit_only">Exit Only</option></select></label>
+      <label class="ctrl"><select id="fType" aria-label="Person type"><option value="">All Persons</option><option value="authorized">Authorized</option><option value="unknown">Unknown</option><option value="blocked">Blocked</option></select></label>
+      <label class="ctrl"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="7" width="13" height="10" rx="2"/><path d="M16 11l5-3v8l-5-3"/></svg><select id="fCamera" aria-label="Camera"><option value="">All Cameras</option>{% for c in cameras %}<option value="{{ c['id'] }}">{{ c['name'] }}</option>{% endfor %}</select></label>
+      <button class="btn" type="submit" id="applyBtn"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 4v5h-5"/></svg>Apply</button>
+    </form>
+
+    {% if is_admin %}
+    <div class="bulk-bar" id="bulkBar" hidden>
+      <span id="bulkText">0 selected</span>
+      <div style="display:flex;gap:8px"><button class="btn secondary" type="button" id="bulkClear">Clear selection</button>
+        <button class="btn danger" type="button" id="bulkDelete">🗑 Delete selected</button></div>
+    </div>
+    {% endif %}
+    <div class="table-card"><div class="table-wrap">
+      <table>
+        <thead><tr>{% if is_admin %}<th class="sel-col"><input type="checkbox" id="selAll" aria-label="Select all rows on this page"></th>{% endif %}<th>#</th><th>Person</th><th>Person Type</th><th>Camera</th><th>IN Time</th><th>OUT Time</th><th>Duration</th><th>Status</th><th>Snapshot</th>{% if is_admin %}<th></th>{% endif %}</tr></thead>
+        <tbody id="rows"><tr class="empty"><td colspan="{{ 11 if is_admin else 9 }}">Loading access history…</td></tr></tbody>
+      </table>
+    </div></div>
+
+    <div class="foot">
+      <div class="rows-ctl">
+        <label for="ahRows">Rows</label>
+        <select id="ahRows"><option value="10" selected>10</option><option value="30">30</option><option value="50">50</option><option value="100">100</option></select>
+        <span id="pageInfo">0 shown · 0 total</span>
+      </div>
+      <div class="pager" id="pager"></div>
+      <div class="foot-actions">
+      {% if is_admin %}<button class="btn danger" type="button" id="deleteBtn">🗑 Delete…</button>{% endif %}
+      <a class="btn" id="exportBtn" href="#" role="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg>Export CSV</a>
+      </div>
+    </div>
+  </div>
+</main>
+</div>
+{% if is_admin %}
+<div class="modal" id="deleteModal" role="dialog" aria-modal="true" aria-labelledby="deleteTitle">
+  <div class="export-card">
+    <h3 id="deleteTitle">Delete Access History</h3>
+    <div class="export-label">What should be deleted?</div>
+    <div class="period-grid" id="delGrid">
+      <label id="delSelOpt"><input type="radio" name="delmode" value="ids"> <span>Selected records (<b id="delSelCount">0</b>)</span></label>
+      <label><input type="radio" name="delmode" value="current" checked> Current filter (dates + filters)</label>
+      <label><input type="radio" name="delmode" value="older30"> Older than 30 days</label>
+      <label><input type="radio" name="delmode" value="older90"> Older than 90 days</label>
+      <label><input type="radio" name="delmode" value="custom"> Custom date range</label>
+      <label><input type="radio" name="delmode" value="all"> All records</label>
+    </div>
+    <div class="export-dates" id="delDates"><label>From<input type="date" id="delFrom"></label><label>To<input type="date" id="delTo"></label></div>
+    <label class="export-check"><input type="checkbox" id="delCrossings"> <span>Also delete the IN/OUT line counts for the same period</span></label>
+    <div class="export-summary" id="delSummary">Checking…</div>
+    <div class="del-confirm" id="delConfirmBox" hidden>Type DELETE to confirm deleting all records<input id="delConfirm" autocomplete="off" placeholder="DELETE"></div>
+    <div class="del-warn">Deleted records and their snapshot photos cannot be recovered. Export a CSV first if you need a copy.</div>
+    <div class="export-actions"><button class="btn secondary" type="button" id="delCancel">Cancel</button><button class="btn danger" type="button" id="delGo" disabled>Delete</button></div>
+  </div>
+</div>
+{% endif %}
+<div class="modal" id="exportModal" role="dialog" aria-modal="true" aria-labelledby="exportTitle">
+  <div class="export-card">
+    <h3 id="exportTitle">Export Access History (CSV)</h3>
+    <div class="export-label">Time period</div>
+    <div class="period-grid" id="periodGrid">
+      <label><input type="radio" name="period" value="current" checked> Current date filter</label>
+      <label><input type="radio" name="period" value="today"> Today</label>
+      <label><input type="radio" name="period" value="yesterday"> Yesterday</label>
+      <label><input type="radio" name="period" value="7"> Last 7 days</label>
+      <label><input type="radio" name="period" value="30"> Last 30 days</label>
+      <label><input type="radio" name="period" value="month"> This month</label>
+      <label><input type="radio" name="period" value="all"> All time</label>
+      <label><input type="radio" name="period" value="custom"> Custom range</label>
+    </div>
+    <div class="export-dates"><label>From<input type="date" id="exFrom"></label><label>To<input type="date" id="exTo"></label></div>
+    <label class="export-check"><input type="checkbox" id="exUseFilters" checked> Also apply the current search, status, person and camera filters</label>
+    <div class="export-summary" id="exSummary"></div>
+    <div class="export-actions"><button class="btn secondary" type="button" id="exCancel">Cancel</button><a class="btn" id="exDownload" href="#">⬇ Download CSV</a></div>
+  </div>
+</div>
+<div class="modal" id="snapModal"><div><img id="snapImg" alt="Snapshot"><p id="snapCaption"></p></div></div>
+
+<script>
+(function(){
+  const IS_ADMIN = {{ 'true' if is_admin else 'false' }};
+  const $ = id => document.getElementById(id);
+  const state = { page: 1, perPage: 10 };
+  try { const savedRows = localStorage.getItem('ssAccessRows'); if (['10','30','50','100'].includes(savedRows)) { state.perPage = Number(savedRows); } } catch(_) {}
+  let lastQuery = '';
+
+  /* Formatting helpers */
+  function fmtTime(text){
+    if (!text) return null;
+    const [d, t] = text.split(' ');
+    const [hh, mm, ss] = (t || '00:00:00').split(':').map(Number);
+    const ampm = hh >= 12 ? 'PM' : 'AM', h12 = ((hh + 11) % 12) + 1;
+    const pad = n => String(n).padStart(2,'0');
+    return { time: `${pad(h12)}:${pad(mm)}:${pad(ss)} ${ampm}`, date: d };
+  }
+  function el(tag, cls, text){ const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  const ICON_IN = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/><path d="M3 12h11M10 8l4 4-4 4"/></svg>';
+  const ICON_OUT = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4"/><path d="M21 12H10M17 8l4 4-4 4"/></svg>';
+
+  function timeCell(text, kind, showDate){
+    const td = el('td');
+    const t = fmtTime(text);
+    if (!t) { td.appendChild(el('span','dash','—')); return td; }
+    const wrap = el('div','time');
+    const icon = el('span','ti ' + kind); icon.innerHTML = kind === 'in' ? ICON_IN : ICON_OUT;
+    const txt = el('div'); txt.appendChild(el('span', null, t.time));
+    if (showDate) txt.appendChild(el('small', null, t.date));
+    wrap.append(icon, txt); td.appendChild(wrap); return td;
+  }
+
+  function typeChip(type){
+    const k = String(type || 'Unknown').toLowerCase();
+    const c = el('span','chip ' + k);
+    c.textContent = (k === 'authorized' ? '✓ ' : k === 'blocked' ? '⛔ ' : '? ') + type;
+    return c;
+  }
+  function statusChip(row){
+    const s = row.status;
+    if (s === 'Inside') { const c = el('span','chip inside'); c.append(el('span','dot'), document.createTextNode('Inside')); return c; }
+    if (s === 'Completed') return el('span','chip ' + (row.person_type === 'Authorized' ? 'completed-auth' : 'completed-unknown'), '✓ Completed');
+    if (s === 'No Exit') return el('span','chip no-exit','No Exit');
+    return el('span','chip exit-only','Exit Only');
+  }
+
+  const selected = new Set();
+  function updateBulk(){
+    if (!IS_ADMIN) return;
+    $('bulkBar').hidden = selected.size === 0;
+    $('bulkText').textContent = selected.size + ' selected';
+    const boxes = [...document.querySelectorAll('#rows .row-sel')];
+    $('selAll').checked = boxes.length > 0 && boxes.every(b => b.checked);
+    $('selAll').indeterminate = !$('selAll').checked && boxes.some(b => b.checked);
+  }
+
+  function render(data){
+    $('stAuth').textContent = data.stats.authorized_entries;
+    $('stUnknown').textContent = data.stats.unknown_entries;
+    $('stInside').textContent = data.stats.inside;
+    $('stTotal').textContent = data.stats.total;
+    const body = $('rows'); body.innerHTML = '';
+    const showDate = data.date_from !== data.date_to;
+    if (!data.rows.length) {
+      const tr = el('tr','empty'), td = el('td');
+      td.colSpan = IS_ADMIN ? 11 : 9;
+      td.textContent = 'No access records for the selected filters. Records are created when a person crosses the IN/OUT lines set on the Admin Dashboard Live View.';
+      tr.appendChild(td); body.appendChild(tr);
+    }
+    data.rows.forEach((row, i) => {
+      const tr = el('tr');
+      if (IS_ADMIN) {
+        const cTd = el('td','sel-col'), cb = el('input','row-sel'); cb.type = 'checkbox'; cb.value = row.id;
+        cb.setAttribute('aria-label', 'Select record ' + row.id); cb.checked = selected.has(row.id);
+        tr.classList.toggle('selected', cb.checked);
+        cb.addEventListener('change', () => { if (cb.checked) selected.add(row.id); else selected.delete(row.id); tr.classList.toggle('selected', cb.checked); updateBulk(); });
+        cTd.appendChild(cb); tr.appendChild(cTd);
+      }
+      tr.appendChild(el('td', null, String((data.page - 1) * data.per_page + i + 1)));
+      const pTd = el('td'), person = el('div','person');
+      const photo = row.photo_url || row.snapshot_url;
+      if (photo) { const img = el('img'); img.src = photo; img.alt = row.person_name; img.loading = 'lazy'; img.onerror = () => img.replaceWith(el('div','ph', (row.person_name||'?').slice(0,1))); person.appendChild(img); }
+      else person.appendChild(el('div','ph', (row.person_name || '?').slice(0,1)));
+      const name = el('div'); name.append(el('b', null, row.person_name), el('small', null, '(ID: ' + (row.person_id || '—') + ')'));
+      person.appendChild(name); pTd.appendChild(person); tr.appendChild(pTd);
+      const tTd = el('td'); tTd.appendChild(typeChip(row.person_type)); tr.appendChild(tTd);
+      tr.appendChild(el('td', null, row.camera));
+      tr.appendChild(timeCell(row.in_time, 'in', showDate));
+      tr.appendChild(timeCell(row.out_time, 'out', showDate));
+      const dTd = el('td'); if (row.duration) dTd.textContent = row.duration; else dTd.appendChild(el('span','dash','—')); tr.appendChild(dTd);
+      const sTd = el('td'); sTd.appendChild(statusChip(row)); tr.appendChild(sTd);
+      const snTd = el('td');
+      if (row.snapshot_url) {
+        const s = el('img','snap'); s.src = row.snapshot_url; s.alt = 'Snapshot'; s.loading = 'lazy';
+        s.addEventListener('click', () => { $('snapImg').src = row.snapshot_url; $('snapCaption').textContent = row.person_name + ' (' + row.person_id + ') · ' + (row.in_time || row.out_time); $('snapModal').classList.add('open'); });
+        snTd.appendChild(s);
+      } else snTd.appendChild(el('span','dash','—'));
+      tr.appendChild(snTd);
+      if (IS_ADMIN) {
+        const aTd = el('td'), del = el('button','row-del'); del.type = 'button'; del.title = 'Delete this record'; del.setAttribute('aria-label','Delete this record');
+        del.innerHTML = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>';
+        del.addEventListener('click', () => openDelete([row.id], row.person_name + ' (' + (row.person_id || '—') + ') · ' + (row.in_time || row.out_time)));
+        aTd.appendChild(del); tr.appendChild(aTd);
+      }
+      body.appendChild(tr);
+    });
+    $('pageInfo').textContent = `${data.rows.length} shown · ${data.total} total`;
+    updateBulk();
+    renderPager(data.page, data.pages);
+  }
+
+  function renderPager(page, pages){
+    const pager = $('pager'); pager.innerHTML = '';
+    const btn = (label, target, opts = {}) => {
+      const b = el('button', opts.active ? 'active' : '', label); b.type = 'button';
+      if (opts.disabled) b.disabled = true; else b.addEventListener('click', () => { state.page = target; load(); });
+      if (opts.aria) b.setAttribute('aria-label', opts.aria);
+      pager.appendChild(b);
+    };
+    btn('‹', page - 1, { disabled: page <= 1, aria: 'Previous page' });
+    const shown = new Set([1, pages, page - 1, page, page + 1]);
+    if (page <= 3) [2,3,4,5].forEach(n => shown.add(n));
+    let prev = 0;
+    [...shown].filter(n => n >= 1 && n <= pages).sort((a,b) => a-b).forEach(n => {
+      if (n - prev > 1) pager.appendChild(el('span','gap','…'));
+      btn(String(n), n, { active: n === page }); prev = n;
+    });
+    btn('›', page + 1, { disabled: page >= pages, aria: 'Next page' });
+  }
+
+  function query(){
+    const p = new URLSearchParams({ from: $('fFrom').value, to: $('fTo').value, q: $('fQuery').value.trim(),
+      status: $('fStatus').value, ptype: $('fType').value, camera: $('fCamera').value });
+    return p;
+  }
+  function applyEnabled(enabled){
+    if (IS_ADMIN) {
+      $('historySwitch').classList.toggle('off', !enabled);
+      $('historyPill').textContent = enabled ? 'ON' : 'OFF';
+      $('adminOffNotice').hidden = enabled;
+      if (!$('historyToggle').disabled) $('historyToggle').checked = enabled;
+    } else {
+      $('userOffPanel').hidden = enabled;
+      $('historyContent').hidden = !enabled;
+    }
+  }
+
+  let loading = false;
+  async function load(silent){
+    if (loading) return; loading = true;
+    const p = query(); p.set('page', state.page); p.set('per_page', state.perPage);
+    if (!silent) $('applyBtn').disabled = true;
+    try {
+      const r = await fetch('/api/access-history?' + p.toString(), { cache:'no-store', credentials:'same-origin' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const data = await r.json();
+      applyEnabled(!!data.enabled);
+      if (IS_ADMIN || data.enabled) { state.page = data.page; render(data); }
+
+    } catch (err) {
+      if (!silent) { $('rows').innerHTML = ''; const tr = el('tr','empty'), td = el('td', null, 'Could not load access history. Check the Flask terminal.'); td.colSpan = IS_ADMIN ? 11 : 9; tr.appendChild(td); $('rows').appendChild(tr); }
+    } finally { loading = false; $('applyBtn').disabled = false; }
+  }
+
+  $('filters').addEventListener('submit', e => { e.preventDefault(); state.page = 1; load(); });
+
+  /* ---------- Delete (admin only) ---------- */
+  let delIds = [], delCheckTimer = null;
+  function delPayload(dryRun){
+    const mode = document.querySelector('input[name="delmode"]:checked').value;
+    const body = { dry_run: dryRun, include_crossings: $('delCrossings').checked && mode !== 'ids' };
+    if (mode === 'ids') Object.assign(body, { mode: 'ids', ids: delIds });
+    else if (mode === 'current') Object.assign(body, { mode: 'range', from: $('fFrom').value, to: $('fTo').value, use_filters: true,
+        q: $('fQuery').value.trim(), status: $('fStatus').value, ptype: $('fType').value, camera: $('fCamera').value });
+    else if (mode === 'custom') Object.assign(body, { mode: 'range', from: $('delFrom').value, to: $('delTo').value || $('delFrom').value });
+    else if (mode === 'older30' || mode === 'older90') Object.assign(body, { mode: 'older', days: mode === 'older30' ? 30 : 90 });
+    else Object.assign(body, { mode: 'all' });
+    return body;
+  }
+  async function postDelete(body){
+    const r = await fetch('{{ url_for("delete_access_history") if is_admin else "" }}', { method:'POST', credentials:'same-origin',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+    const d = await r.json().catch(() => ({ ok:false, message:'HTTP ' + r.status }));
+    if (!r.ok || !d.ok) throw new Error(d.message || ('HTTP ' + r.status));
+    return d;
+  }
+  function delUi(){
+    const mode = document.querySelector('input[name="delmode"]:checked').value;
+    $('delDates').style.display = mode === 'custom' ? '' : 'none';
+    $('delCrossings').disabled = mode === 'ids';
+    $('delConfirmBox').hidden = mode !== 'all';
+    $('delGo').disabled = true; $('delSummary').textContent = 'Checking…';
+    clearTimeout(delCheckTimer);
+    delCheckTimer = setTimeout(async () => {
+      try {
+        const d = await postDelete(delPayload(true));
+        $('delSummary').textContent = d.count === 0 ? 'No records match, nothing to delete.'
+          : d.count + ' record(s) will be deleted' + (d.crossings ? ' and ' + d.crossings + ' IN/OUT count(s)' : '') + ', with their snapshot photos.';
+        $('delGo').dataset.count = d.count;
+        $('delGo').disabled = d.count === 0 || (mode === 'all' && $('delConfirm').value.trim() !== 'DELETE');
+      } catch (e) { $('delSummary').textContent = 'Could not check: ' + e.message; }
+    }, 200);
+  }
+  function openDelete(ids, label){
+    delIds = ids || [...selected];
+    $('delSelOpt').style.display = delIds.length ? '' : 'none';
+    document.querySelector('input[name="delmode"][value="' + (delIds.length ? 'ids' : 'current') + '"]').checked = true;
+    $('deleteTitle').textContent = ids && ids.length === 1 && label ? 'Delete this record?' : 'Delete Access History';
+    if (ids && ids.length === 1 && label) $('delSelOpt').querySelector('span').textContent = label;
+    else $('delSelOpt').querySelector('span').innerHTML = 'Selected records (<b id="delSelCount">' + delIds.length + '</b>)';
+    $('delFrom').value = $('fFrom').value; $('delTo').value = $('fTo').value; $('delConfirm').value = ''; $('delCrossings').checked = false;
+    $('deleteModal').classList.add('open'); delUi();
+  }
+  if (IS_ADMIN) {
+    $('deleteBtn').addEventListener('click', () => openDelete(null));
+    $('bulkDelete').addEventListener('click', () => openDelete(null));
+    $('bulkClear').addEventListener('click', () => { selected.clear(); document.querySelectorAll('#rows .row-sel').forEach(b => { b.checked = false; b.closest('tr').classList.remove('selected'); }); updateBulk(); });
+    $('selAll').addEventListener('change', () => {
+      document.querySelectorAll('#rows .row-sel').forEach(b => { b.checked = $('selAll').checked; const id = Number(b.value);
+        if (b.checked) selected.add(id); else selected.delete(id); b.closest('tr').classList.toggle('selected', b.checked); });
+      updateBulk();
+    });
+    $('delGrid').addEventListener('change', delUi);
+    ['delFrom','delTo','delCrossings'].forEach(id => $(id).addEventListener('change', delUi));
+    $('delConfirm').addEventListener('input', () => { $('delGo').disabled = !(Number($('delGo').dataset.count) > 0 && $('delConfirm').value.trim() === 'DELETE'); });
+    $('delCancel').addEventListener('click', () => $('deleteModal').classList.remove('open'));
+    $('deleteModal').addEventListener('click', e => { if (e.target.id === 'deleteModal') $('deleteModal').classList.remove('open'); });
+    $('delGo').addEventListener('click', async () => {
+      $('delGo').disabled = true; $('delSummary').textContent = 'Deleting…';
+      try {
+        const d = await postDelete(delPayload(false));
+        if (delPayload(false).mode === 'ids') delIds.forEach(id => selected.delete(id)); else selected.clear();
+        $('deleteModal').classList.remove('open');
+        $('delNotice').textContent = '✓ ' + d.message; $('delNotice').hidden = false; setTimeout(() => { $('delNotice').hidden = true; }, 5000);
+        load();
+      } catch (e) { $('delSummary').textContent = 'Delete failed: ' + e.message; $('delGo').disabled = false; }
+    });
+  }
+  $('ahRows').value = String(state.perPage);
+  $('ahRows').addEventListener('change', () => { state.perPage = Number($('ahRows').value); state.page = 1; try { localStorage.setItem('ssAccessRows', String(state.perPage)); } catch(_) {} load(); });
+
+  /* Export CSV: choose the time period first */
+  const iso = d => { const z = new Date(d.getTime() - d.getTimezoneOffset() * 60000); return z.toISOString().slice(0, 10); };
+  function periodRange(p){
+    const now = new Date(), today = iso(now);
+    if (p === 'current') return [$('fFrom').value || today, $('fTo').value || $('fFrom').value || today];
+    if (p === 'today') return [today, today];
+    if (p === 'yesterday') { const y = new Date(now); y.setDate(y.getDate() - 1); return [iso(y), iso(y)]; }
+    if (p === '7' || p === '30') { const f = new Date(now); f.setDate(f.getDate() - (Number(p) - 1)); return [iso(f), today]; }
+    if (p === 'month') return [today.slice(0, 8) + '01', today];
+    if (p === 'all') return ['2000-01-01', today];
+    return [$('exFrom').value || today, $('exTo').value || $('exFrom').value || today];
+  }
+  function updateExport(){
+    const p = document.querySelector('input[name="period"]:checked').value;
+    const custom = p === 'custom';
+    $('exFrom').disabled = !custom; $('exTo').disabled = !custom;
+    let [from, to] = periodRange(p);
+    if (to < from) [from, to] = [to, from];
+    if (!custom) { $('exFrom').value = from; $('exTo').value = to; }
+    const q = $('exUseFilters').checked ? query() : new URLSearchParams();
+    q.set('from', from); q.set('to', to);
+    $('exDownload').href = '/access-history/export.csv?' + q.toString();
+    $('exSummary').textContent = (p === 'all' ? 'All records' : (from === to ? 'Records on ' + from : 'Records from ' + from + ' to ' + to))
+      + ($('exUseFilters').checked ? ', with the current filters.' : ', all people and cameras.');
+  }
+  $('exportBtn').addEventListener('click', e => { e.preventDefault(); updateExport(); $('exportModal').classList.add('open'); });
+  $('periodGrid').addEventListener('change', updateExport);
+  ['exFrom','exTo','exUseFilters'].forEach(id => $(id).addEventListener('change', updateExport));
+  $('exCancel').addEventListener('click', () => $('exportModal').classList.remove('open'));
+  $('exDownload').addEventListener('click', () => setTimeout(() => $('exportModal').classList.remove('open'), 300));
+  $('exportModal').addEventListener('click', e => { if (e.target.id === 'exportModal') $('exportModal').classList.remove('open'); });
+  $('snapModal').addEventListener('click', () => $('snapModal').classList.remove('open'));
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') { $('snapModal').classList.remove('open'); $('exportModal').classList.remove('open'); if (IS_ADMIN) $('deleteModal').classList.remove('open'); } });
+
+  /* Admin: Access History ON/OFF */
+  if (IS_ADMIN) {
+    const t = $('historyToggle');
+    t.addEventListener('change', async () => {
+      const wanted = t.checked; t.disabled = true;
+      try {
+        const r = await fetch('{{ url_for("toggle_access_history") if is_admin else "" }}', { method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ enabled: wanted }) });
+        const d = await r.json();
+        if (!r.ok || !d.ok) throw new Error(d.message || 'Could not change Access History');
+        applyEnabled(wanted);
+      } catch (err) { t.checked = !wanted; alert(err.message); }
+      finally { t.disabled = false; }
+    });
+    /* Alarm toggle: same endpoint and behaviour as the Admin Dashboard sidebar */
+    const alarm = $('sidebarAlarmToggle');
+    if (alarm) {
+      try { const saved = localStorage.getItem('smart-security-alarm-enabled'); if (saved === '1' || saved === '0') alarm.checked = saved === '1'; } catch(_) {}
+      alarm.addEventListener('change', async () => {
+        const wanted = alarm.checked; alarm.disabled = true;
+        try {
+          const r = await fetch('{{ url_for("toggle_alarm_system") if is_admin else "" }}', { method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ enabled: wanted }) });
+          const d = await r.json();
+          if (!r.ok || !d.ok) throw new Error(d.message || 'Could not save alarm setting');
+          try { localStorage.setItem('smart-security-alarm-enabled', wanted ? '1' : '0'); } catch(_) {}
+        } catch (err) { alarm.checked = !wanted; alert('Alarm setting was not saved: ' + err.message); }
+        finally { alarm.disabled = false; }
+      });
+    }
+  }
+
+  load();
+  /* Keep the table live without disturbing the current page or filters */
+  setInterval(() => { if (!document.hidden && !$('snapModal').classList.contains('open') && !$('exportModal').classList.contains('open') && !(IS_ADMIN && $('deleteModal').classList.contains('open'))) load(true); }, 5000);
+})();
+</script>
+</body>
+</html>

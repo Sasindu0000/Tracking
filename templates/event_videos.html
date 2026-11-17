@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ initial_theme|default('light') }}">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Event Videos | Smart Security</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<script src="{{ url_for('static', filename='js/pager.js') }}"></script>
+<style>
+#videosTable{min-width:720px}
+</style>
+</head>
+<body class="ss">
+{% set active = 'videos' %}
+{% include '_topbar.html' %}
+<div class="ss-layout">
+{% include '_sidebar.html' %}
+<main class="ss-main">
+  <div class="page-head">
+    <div class="title-wrap">
+      <div class="title-icon"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9l5 3-5 3z"/></svg></div>
+      <div><h1>Event Videos</h1><p>10-second clips saved for Blocked and Unknown detections.</p></div>
+    </div>
+    <a class="btn secondary" href="{{ url_for('events') }}">▤ Event Logs</a>
+  </div>
+
+  {% if settings.video_logging|default('0') != '1' %}
+  <div class="flash error">Save Video Clips is OFF, so new clips are not being saved.{% if view_role=='admin' %} Turn it on in System Settings → Event Settings.{% endif %} Existing clips are still listed.</div>
+  {% endif %}
+
+  <section class="panel">
+    <form class="filter-bar" id="videoFilters" autocomplete="off">
+      <label class="ctrl"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input id="videoSearch" type="search" placeholder="Search time, status, name or camera…" aria-label="Search videos"></label>
+      <label class="ctrl"><select id="videoStatus" aria-label="Status"><option value="">All statuses</option><option value="blocked">Blocked</option><option value="unknown">Unknown</option></select></label>
+      <label class="ctrl"><select id="videoCamera" aria-label="Camera"><option value="">All cameras</option>{% for c in videos|map(attribute='camera_name')|reject('none')|unique|sort %}<option value="{{ c }}">{{ c }}</option>{% endfor %}</select></label>
+      <label class="ctrl dates" title="Date range"><input id="videoFrom" type="date" aria-label="From date"><span>—</span><input id="videoTo" type="date" aria-label="To date"></label>
+      <button class="btn secondary" type="button" id="videoClear">Clear</button>
+    </form>
+    <div class="table-wrap"><table id="videosTable">
+      <thead><tr><th>Event Time</th><th>Status</th><th>Name</th><th>Camera</th><th>Video</th></tr></thead>
+      <tbody>
+      {% for v in videos %}
+      {% set st = (v['status'] or 'Unknown')|lower %}
+      <tr data-row="1" data-time="{{ v['event_time'] or '' }}" data-status="{{ 'blocked' if st in ['blocked','denied','unauthorized'] else 'unknown' }}" data-camera="{{ v['camera_name'] or '' }}">
+        <td>{{ v['event_time'] or '—' }}</td>
+        <td><span class="chip {{ 'blocked' if st in ['blocked','denied','unauthorized'] else 'unknown' }}">{{ v['status'] or 'Unknown' }}</span></td>
+        <td>{{ v['person_name'] if v['person_name'] and v['person_name']|lower not in ['unknown','none','null'] else '—' }}</td>
+        <td>{{ v['camera_name'] or '—' }}</td>
+        <td><a class="btn small" href="{{ url_for('play_event_video', event_id=v['id']) }}">▶ Play Video</a></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="empty">No saved Blocked/Unknown clips yet. Turn on Save Video Clips and wait for a new detection.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    <div class="rows-foot">
+      <div class="rows-ctl">
+        <label for="videoRows">Rows</label>
+        <select id="videoRows"><option value="10">10</option><option value="30" selected>30</option><option value="50">50</option><option value="100">100</option></select>
+        <span id="videoSummary">0 shown · {{ videos|length }} total</span>
+      </div>
+      <div class="rows-pager" id="videoPager"></div>
+    </div>
+  </section>
+</main>
+</div>
+<script>
+(function(){
+  const $=id=>document.getElementById(id);
+  const rows=[...document.querySelectorAll('#videosTable tbody tr[data-row]')];
+  const emptyRow=document.querySelector('#videosTable tbody tr:not([data-row])');
+  let page=1;
+  let noMatch=null;
+  function apply(){
+    const q=$('videoSearch').value.trim().toLowerCase(), st=$('videoStatus').value, cam=$('videoCamera').value, from=$('videoFrom').value, to=$('videoTo').value;
+    const matches=rows.filter(r=>{
+      const day=(r.dataset.time||'').slice(0,10);
+      return (!q||r.innerText.toLowerCase().includes(q)) && (!st||r.dataset.status===st) && (!cam||r.dataset.camera===cam) && (!from||day>=from) && (!to||day<=to);
+    });
+    const per=Number($('videoRows').value), pages=Math.max(1,Math.ceil(matches.length/per));
+    page=Math.min(page,pages);
+    const show=new Set(matches.slice((page-1)*per,page*per));
+    rows.forEach(r=>r.hidden=!show.has(r));
+    if(rows.length && !matches.length){
+      if(!noMatch){ noMatch=document.createElement('tr'); noMatch.innerHTML='<td colspan="5" class="empty">No videos match these filters.</td>'; document.querySelector('#videosTable tbody').appendChild(noMatch); }
+      noMatch.hidden=false;
+    } else if(noMatch) noMatch.hidden=true;
+    $('videoSummary').textContent=show.size+' shown · '+matches.length+' total'+(matches.length!==rows.length?' (filtered from '+rows.length+')':'');
+    ssRenderPager($('videoPager'),page,pages,p=>{ page=p; apply(); });
+  }
+  $('videoSearch').addEventListener('input',()=>{ page=1; apply(); });
+  ['videoStatus','videoCamera','videoFrom','videoTo','videoRows'].forEach(id=>$(id).addEventListener('change',()=>{ page=1; apply(); }));
+  $('videoFilters').addEventListener('submit',e=>e.preventDefault());
+  $('videoClear').addEventListener('click',()=>{ ['videoSearch','videoStatus','videoCamera','videoFrom','videoTo'].forEach(id=>$(id).value=''); page=1; apply(); });
+  apply();
+})();
+</script>
+</body>
+</html>

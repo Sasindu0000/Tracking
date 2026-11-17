@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ initial_theme|default('light') }}">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ 'Edit Person' if person else 'Add Person' }} | Smart Security</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<style>
+.ss-main .panel{max-width:none;width:100%}
+.field{margin-top:14px}
+.upload{border:1px dashed var(--blue);background:var(--blue-soft);border-radius:12px;padding:16px;margin-top:16px}
+.upload input{margin-top:10px;width:100%;color:var(--text)}
+.count{font-weight:700;color:var(--blue);margin-top:8px}
+.actions{display:flex;gap:10px;justify-content:flex-end;margin-top:22px}
+</style>
+</head>
+<body class="ss">
+{% set active = 'settings' %}
+{% include '_topbar.html' %}
+<div class="ss-layout">
+{% include '_sidebar.html' %}
+<main class="ss-main">
+  <div class="page-head">
+    <div class="title-wrap">
+      <div class="title-icon"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10" cy="8" r="3.5"/><path d="M3 20c0-3.6 3.1-6 7-6s7 2.4 7 6"/><path d="M19 8v6M16 11h6"/></svg></div>
+      <div><h1>{{ 'Edit Person' if person else 'Add Person' }}</h1><p>Register five clear images of the same person, with slightly different angles or lighting.</p></div>
+    </div>
+    <a class="btn secondary" href="{{ url_for('admin_settings') }}#people">← Back to People Management</a>
+  </div>
+  {% with messages=get_flashed_messages(with_categories=true) %}{% for category,message in messages %}<div class="flash {{ category }}">{{ message }}</div>{% endfor %}{% endwith %}
+  <section class="panel">
+<form method="post" enctype="multipart/form-data">
+<div class="form-grid">
+<div class="field"><label class="f" for="person_id">Person ID *</label><input class="input" id="person_id" name="person_id" required value="{{ person['person_id'] if person else '' }}"></div>
+<div class="field"><label class="f" for="name">Full Name *</label><input class="input" id="name" name="name" required value="{{ person['name'] if person else '' }}"></div>
+<div class="field"><label class="f" for="department">Department</label><input class="input" id="department" name="department" value="{{ person['department'] if person else '' }}"></div>
+<div class="field"><label class="f" for="status">Status</label><select class="input" id="status" name="status"><option value="Authorized" {% if not person or person['status']=='Authorized' %}selected{% endif %}>Authorized</option><option value="Blocked" {% if person and person['status']=='Blocked' %}selected{% endif %}>Blocked</option><option value="Unknown" {% if person and person['status']=='Unknown' %}selected{% endif %}>Unknown</option></select></div>
+</div>
+<div class="field"><label class="f" for="notes">Notes</label><textarea class="input" id="notes" name="notes">{{ person['notes'] if person else '' }}</textarea></div>
+<div class="upload"><label for="photos"><strong>{{ 'Replace face image set (select all 5)' if person else 'Face Images (select exactly 5)' }} *</strong></label><p class="hint">JPG, JPEG, PNG, or WEBP. Use one face per image; include front, left/right angle, and normal lighting variations. {{ 'Leave empty to keep current images.' if person else 'All five images are required.' }}</p><input id="photos" name="photos" type="file" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" multiple {% if not person %}required{% endif %}><div class="count" id="count">0 images selected</div></div>
+<div class="actions"><a class="btn secondary" href="{{ url_for('admin_settings') }}#people">Cancel</a><button class="btn" type="submit">{{ 'Save Changes' if person else 'Register Person' }}</button></div>
+</form>
+  </section>
+</main>
+</div>
+<script>const input=document.getElementById('photos'),count=document.getElementById('count');input.addEventListener('change',()=>{const n=input.files.length;count.textContent=`${n} image${n===1?'':'s'} selected`;count.style.color=(n===5||({{ 'true' if person else 'false' }}&&n===0))?'#15803d':'#b45309';if(n!==0&&n!==5)count.textContent+= ' — select exactly 5';});document.querySelector('form').addEventListener('submit',e=>{const n=input.files.length;const editing={{ 'true' if person else 'false' }};if((!editing&&n!==5)||(editing&&n!==0&&n!==5)){e.preventDefault();alert(editing?'Select exactly 5 images to replace the current set, or leave empty to keep it.':'Please select exactly 5 face images.');}});</script>
+</body></html>

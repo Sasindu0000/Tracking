@@ -1,0 +1,12 @@
+# Smart Security - never commit these (passwords, keys, biometric data)
+secret_key.txt
+data_key.txt
+ai_api_key.txt
+security.db
+security.db-*
+static/uploads/
+models/
+yolo_export_env/
+.venv/
+__pycache__/
+*.pyc

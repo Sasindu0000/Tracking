@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ initial_theme|default('light') }}">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My Profile | Smart Security</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<style>.field{margin-bottom:16px}
+.photo-row{display:flex;align-items:center;gap:20px;flex-wrap:wrap;padding-bottom:20px;margin-bottom:20px;border-bottom:1px solid var(--line)}
+.photo-big{width:112px;height:112px;border-radius:50%;overflow:hidden;background:var(--blue-soft);color:var(--blue);display:grid;place-items:center;border:3px solid var(--surface-2);box-shadow:0 0 0 1px var(--line);flex:none}
+.photo-big img{width:100%;height:100%;object-fit:cover;display:block}
+.photo-tools{display:flex;flex-direction:column;gap:8px}
+.photo-tools .btns{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.photo-tools input[type=file]{display:none}
+.photo-tools .remove{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--muted)}
+.photo-name{font-size:13px;color:var(--muted)}
+</style>
+</head>
+<body class="ss">
+{% set active = 'profile' %}
+{% include '_topbar.html' %}
+<div class="ss-layout">
+{% include '_sidebar.html' %}
+<main class="ss-main">
+  <div class="page-head">
+    <div class="title-wrap">
+      <div class="title-icon"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7"/></svg></div>
+      <div><h1>My Profile</h1><p>View and update your account information.</p></div>
+    </div>
+  </div>
+  {% with messages = get_flashed_messages(with_categories=true) %}{% for category, message in messages %}<div class="flash {{ 'error' if category == 'error' else 'success' }}">{{ message }}</div>{% endfor %}{% endwith %}
+  <section class="panel">
+    <form method="POST" action="{{ url_for('profile') }}" enctype="multipart/form-data">
+      {% set _photo = user['photo_filename'] if 'photo_filename' in user.keys() else '' %}
+      <div class="photo-row">
+        <div class="photo-big" id="photoPreview" data-has="{{ '1' if _photo else '0' }}">{% if _photo %}<img src="{{ url_for('static', filename=_photo) }}" alt="Profile photo">{% else %}<svg width="54" height="54" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7"/></svg>{% endif %}</div>
+        <div class="photo-tools">
+          <b>Profile Photo</b>
+          <div class="btns">
+            <label class="btn secondary" for="photo" style="cursor:pointer">📷 {{ 'Change Photo' if _photo else 'Upload Photo' }}</label>
+            <input id="photo" name="photo" type="file" accept="image/jpeg,image/png,image/webp">
+            {% if _photo %}<label class="remove"><input type="checkbox" name="remove_photo" value="1" id="removePhoto"> Remove photo</label>{% endif %}
+          </div>
+          <span class="photo-name" id="photoName">JPG, PNG or WEBP · max 8 MB · shown in the top bar</span>
+        </div>
+      </div>
+      <div class="form-grid">
+        <div class="field"><label class="f" for="username">Username</label><input class="input" id="username" type="text" value="{{ user['username'] }}" readonly></div>
+        <div class="field"><label class="f" for="role">Role</label><input class="input" id="role" type="text" value="{{ 'Administrator' if user['role']=='admin' else 'User' }}" readonly></div>
+        <div class="field"><label class="f" for="full_name">Full Name</label><input class="input" id="full_name" name="full_name" type="text" value="{{ user['full_name'] or '' }}" maxlength="100" required></div>
+        <div class="field"><label class="f" for="email">Email Address</label><input class="input" id="email" name="email" type="email" value="{{ user['email'] or '' }}" maxlength="254"></div>
+        <div class="field"><label class="f" for="department">Department</label><input class="input" id="department" name="department" type="text" value="{{ user['department'] or '' }}" maxlength="100"></div>
+      </div>
+      <div style="display:flex;gap:10px;margin-top:6px">
+        <button class="btn" type="submit">Save Changes</button>
+        <a class="btn secondary" id="profileCancel" href="{{ url_for('admin_dashboard') if view_role=='admin' else (url_for('user_view') if user['role']=='admin' else url_for('dashboard')) }}">Cancel</a>
+      </div>
+      {% if view_role=='admin' %}<p class="hint" style="margin-top:14px">To change your password, go to System Settings → User Management → Change Password.</p>{% endif %}
+    </form>
+  </section>
+</main>
+</div>
+<script>
+(function(){
+  const input=document.getElementById('photo'), box=document.getElementById('photoPreview'), name=document.getElementById('photoName'), rm=document.getElementById('removePhoto');
+  const original=box.innerHTML;
+  input.addEventListener('change',function(){
+    const f=input.files&&input.files[0];
+    if(!f){ box.innerHTML=original; return; }
+    if(!/^image\/(jpeg|png|webp)$/.test(f.type)||f.size>8*1024*1024){ alert('Please choose a JPG, PNG or WEBP image up to 8 MB.'); input.value=''; box.innerHTML=original; return; }
+    const url=URL.createObjectURL(f); box.innerHTML='<img alt="New profile photo">'; box.querySelector('img').src=url;
+    name.textContent=f.name+' — click Save Changes to apply'; if(rm) rm.checked=false;
+  });
+  if(rm) rm.addEventListener('change',()=>{ box.style.opacity=rm.checked?'.35':''; if(rm.checked){ input.value=''; box.innerHTML=original; name.textContent='Photo will be removed when you click Save Changes'; } });
+})();
+document.getElementById('profileCancel').addEventListener('click',function(e){
+  try{ if(document.referrer && new URL(document.referrer).origin===location.origin && history.length>1){ e.preventDefault(); history.back(); } }catch(_){ }
+});
+</script>
+</body>
+</html>

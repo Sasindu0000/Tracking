@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ initial_theme|default('light') }}">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ 'Edit Camera' if camera else 'Add Camera' }} | Smart Security</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<style>
+.cam-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.cam-grid .full{grid-column:1 / -1}
+.field{margin:0}
+.field .f{display:block;margin-bottom:6px}
+.cam-actions{display:flex;gap:10px;margin-top:20px}
+@media(max-width:720px){.cam-grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body class="ss">
+{% set active = 'settings' %}
+{% include '_topbar.html' %}
+<div class="ss-layout">
+{% include '_sidebar.html' %}
+<main class="ss-main">
+  <div class="page-head">
+    <div class="title-wrap">
+      <div class="title-icon"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="6.5" width="13" height="11" rx="2"/><path d="M16 11l5-3v8l-5-3z"/></svg></div>
+      <div><h1>{{ 'Edit Camera' if camera else 'Add Camera' }}</h1><p>Set the camera name, RTSP URL and preview resolution. The camera's native FPS is used.</p></div>
+    </div>
+    <a class="btn secondary" href="{{ url_for('admin_settings') }}#cameras">← Back to Camera Settings</a>
+  </div>
+  {% with messages=get_flashed_messages(with_categories=true) %}{% for category,m in messages %}<div class="flash {{ 'success' if category=='success' else 'error' }}">{{ m }}</div>{% endfor %}{% endwith %}
+  <section class="panel">
+    <form method="post">
+      <div class="cam-grid">
+        <div class="field">
+          <label class="f" for="camName">Camera Name</label>
+          <input class="input" id="camName" name="name" required maxlength="100" value="{{ camera['name'] if camera else '' }}" placeholder="e.g. Main Entrance">
+        </div>
+        <div class="field">
+          <label class="f" for="camRes">Resolution</label>
+          <select class="input" id="camRes" name="resolution">
+            <option value="1920x1080" {% if camera and camera['resolution']=='1920x1080' %}selected{% endif %}>1920 × 1080</option>
+            <option value="1280x720" {% if camera and camera['resolution']=='1280x720' %}selected{% endif %}>1280 × 720</option>
+            <option value="3840x2160" {% if camera and camera['resolution']=='3840x2160' %}selected{% endif %}>3840 × 2160</option>
+          </select>
+        </div>
+        <div class="field full">
+          <label class="f" for="camUrl">RTSP URL</label>
+          <input class="input" id="camUrl" name="rtsp_url" required value="{{ camera['rtsp_url'] if camera else '' }}" placeholder="rtsp://username:password@192.168.1.100:554/stream1">
+          <p class="hint" style="margin-top:6px">The username and password are stored encrypted and hidden in the camera list.</p>
+        </div>
+      </div>
+      <div class="cam-actions">
+        <button class="btn" type="submit">{{ 'Save Camera Changes' if camera else 'Add Camera' }}</button>
+        <a class="btn secondary" href="{{ url_for('admin_settings') }}#cameras">Cancel</a>
+      </div>
+    </form>
+  </section>
+</main>
+</div>
+</body></html>

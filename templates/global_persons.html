@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ initial_theme|default('light') }}">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Global Person Tracking | Smart Security</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<style>
+.ss-main .panel{max-width:none;width:100%;overflow-x:auto}
+table.gp{width:100%;border-collapse:collapse;font-size:14px}
+table.gp th,table.gp td{padding:9px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+table.gp th{color:var(--muted);font-weight:600}
+.kind{display:inline-block;padding:2px 8px;border-radius:8px;font-size:12px;font-weight:700;background:var(--chip-gray-bg);color:var(--muted)}
+.kind.known{background:var(--green-soft);color:var(--green)}
+.actions{display:flex;gap:10px;justify-content:flex-end;margin-top:16px}
+</style>
+</head>
+<body class="ss">
+{% set active = 'settings' %}
+{% include '_topbar.html' %}
+<div class="ss-layout">
+{% include '_sidebar.html' %}
+<main class="ss-main">
+  <div class="page-head">
+    <div class="title-wrap">
+      <div><h1>Global Person Tracking</h1><p>One row per identity (registered, U-code or B-code) seen on any camera. Read-only, latest 200.</p></div>
+    </div>
+  </div>
+  {% with messages=get_flashed_messages(with_categories=true) %}{% for category,message in messages %}<div class="flash {{ category }}">{{ message }}</div>{% endfor %}{% endwith %}
+  <section class="panel">
+    {% if rows %}
+    <table class="gp">
+      <thead><tr><th>Global ID</th><th>Kind</th><th>Label</th><th>First seen</th><th>Last seen</th><th>Sightings</th><th>Cameras</th></tr></thead>
+      <tbody>
+      {% for r in rows %}
+        <tr>
+          <td>{{ r.global_id }}</td>
+          <td><span class="kind {{ r.kind|lower }}">{{ r.kind }}</span></td>
+          <td>{{ r.label or '—' }}</td>
+          <td>{{ r.first_seen }}</td>
+          <td>{{ r.last_seen }}</td>
+          <td>{{ r.observations }}</td>
+          <td>{{ r.cameras_visited }}{% if r.cameras %} · {{ r.cameras }}{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <form method="post" action="{{ url_for('clear_global_persons') }}"
+          onsubmit="return confirm('Clear all Global Person Tracking history? Identities themselves are kept.')">
+      <div class="actions"><button class="btn danger" type="submit">Clear History</button></div>
+    </form>
+    {% else %}
+    <p class="hint">No sightings recorded yet.</p>
+    {% endif %}
+  </section>
+</main>
+</div>
+{% include '_ai_widget.html' %}
+</body></html>

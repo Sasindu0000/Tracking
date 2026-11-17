@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin Login | Smart Security</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<style>
+.ss-auth h1{margin:10px 0 6px;font-size:26px;text-align:center}
+.ss-auth .sub{color:var(--muted);text-align:center;margin:0 0 6px;line-height:1.5}
+.ss-auth label{display:block;font-size:13px;font-weight:600;margin:16px 0 6px}
+.ss-auth input{width:100%;box-sizing:border-box;padding:12px;border:1px solid var(--line);border-radius:9px;background:var(--input);color:var(--text);font:15px "Segoe UI",Arial,sans-serif}
+.ss-auth input:focus{outline:2px solid var(--blue);border-color:var(--blue)}
+.ss-auth .primary{display:block;width:100%;margin-top:22px;padding:13px;border:0;border-radius:9px;background:var(--blue);color:#fff;font:700 15px "Segoe UI",Arial,sans-serif;text-align:center;text-decoration:none;cursor:pointer}
+.ss-auth .secondary{display:block;width:100%;box-sizing:border-box;margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:9px;background:var(--surface-2);color:var(--text);font:600 14px "Segoe UI",Arial,sans-serif;text-align:center;text-decoration:none}
+.ss-auth .error{background:var(--red-soft);color:var(--red);border-radius:9px;padding:10px 12px;font-size:14px;margin:12px 0 0}
+.ss-auth .logo{width:64px;height:64px;border-radius:16px;background:var(--blue);color:#fff;display:grid;place-items:center;margin:0 auto}
+.ss-auth .back{display:block;text-align:center;margin-top:16px;color:var(--muted);font-size:14px;text-decoration:none}
+
+</style>
+</head>
+<body>
+<div class="ss-auth">
+<button type="button" class="ss-theme-btn" id="ssThemeToggle">🌙 Dark Mode</button>
+<main class="ss-auth-card">
+  <div class="logo"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6z"/></svg></div>
+  <h1>Admin Login</h1>
+  <p class="sub">Sign in with your administrator credentials.</p>
+  {% with messages = get_flashed_messages(with_categories=true) %}{% for category, message in messages %}<p class="error">{{ message }}</p>{% endfor %}{% endwith %}
+  <form method="POST" action="{{ url_for('admin_login') }}">
+    <label for="username">Admin Username</label><input id="username" name="username" autocomplete="username" required autofocus>
+    <label for="password">Admin Password</label><input id="password" name="password" type="password" autocomplete="current-password" required>
+    <button class="primary" type="submit">Login as Administrator</button>
+  </form>
+  <a class="secondary" href="{{ url_for('login') }}">👤 User Login</a>
+  <a class="back" href="{{ url_for('home') }}">← Back to Welcome</a>
+</main>
+</div>
+<script>
+/* Login pages: theme is remembered in this browser (no account yet). */
+(function(){
+  var key='smart-security-theme', root=document.documentElement, btn=document.getElementById('ssThemeToggle');
+  function apply(t){ var d=t==='dark'; root.setAttribute('data-theme',d?'dark':'light'); if(btn) btn.textContent=d?'☀️ Light Mode':'🌙 Dark Mode'; }
+  var saved='light'; try{ saved=localStorage.getItem(key)||'light'; }catch(_){ }
+  apply(saved);
+  if(btn) btn.addEventListener('click',function(){ var next=root.getAttribute('data-theme')==='dark'?'light':'dark'; try{ localStorage.setItem(key,next); }catch(_){ } apply(next); });
+  window.addEventListener('storage',function(e){ if(e.key===key) apply(e.newValue||'light'); });
+})();
+</script>
+<script src="{{ url_for('static', filename='js/pwtoggle.js') }}" defer></script>
+</body>
+</html>
