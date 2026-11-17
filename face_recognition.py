@@ -75,6 +75,15 @@ def rebuild_gallery(db_path=None):
     print(f"[FaceRecognition] Gallery ready: {len(gallery)} registered face(s).")
     return len(gallery)
 
+def best_match(embedding):
+    """Closest registered person with NO threshold applied (or None when the
+    gallery is empty). app.py uses it for the three-band decision: a face just
+    below the threshold is "uncertain" and does not turn a known person's track
+    into a stranger. This function was missing, so app.py's import silently
+    failed and every slightly-blurred/half-turned face counted as Unknown."""
+    return recognize_embedding(embedding, threshold=-1.0)
+
+
 def recognize_embedding(embedding, threshold=0.42):
     query = _normalise(embedding)
     if query is None:

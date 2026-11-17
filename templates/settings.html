@@ -364,6 +364,8 @@ tbody tr:hover td{background:var(--row-hover)}
         </select></div>
       <div class="row"><div><b>Recognize Authorized Persons by Body/Clothing</b><small id="authorizedBodyReidMessage">A REGISTERED person keeps their real name, status and box colour even while their face is not visible - turned away, far from the camera, or on a different camera - matched by clothing/body shape (OSNet) against a profile built automatically from their own earlier face confirmations. An unregistered visitor is never given an identity this way; they always stay Unknown. {{ 'ON.' if settings.authorized_body_reid|default('1')=='1' else 'OFF: a registered person shows as a plain Unknown/body box whenever their face is not visible.' }}</small></div>
         <label class="toggle"><input type="checkbox" id="authorizedBodyReidToggle" {% if settings.authorized_body_reid|default('1')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
+      <div class="row"><div><b>Body Naming: This Visit Only</b><small id="bodyReidSessionOnlyMessage">ON (recommended): a person with no visible face is only given a registered name if that person's FACE was confirmed during the current visit (last 3 minutes), and only after the same name wins 3 separate times. Stops an unknown visitor in similar clothes from being labelled as a registered person who isn't even here. OFF: older behaviour - also matches against each person's saved long-term clothing profile from earlier days (more false "Authorized" labels).</small></div>
+        <label class="toggle"><input type="checkbox" id="bodyReidSessionOnlyToggle" {% if settings.body_reid_session_only|default('1')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
       {% set _abrt = settings.authorized_body_reid_threshold|default('0.65') %}
       <div class="row"><div><b>Authorized Match Sensitivity</b><small id="authorizedBodyReidThresholdMessage">How sure a body/clothing match needs to be before a new, faceless sighting is labelled with a registered person's name. Kept stricter than "Body/Clothing Match Sensitivity" below by default, since mistaking a stranger for an authorized person is a bigger mistake than losing an anonymous box. Lower it only if a registered person isn't being picked back up when their face is briefly out of view; raise it if a different person is ever mistakenly shown with someone else's name.</small></div>
         <select class="input" id="authorizedBodyReidThreshold" style="width:auto;min-width:170px" aria-label="Authorized match sensitivity">
@@ -384,12 +386,28 @@ tbody tr:hover td{background:var(--row-hover)}
       <div class="row"><div><b>Re-ID Diagnostics in Console</b><small id="reidDiagnosticsMessage">Prints a line to the server console every few seconds per camera: whether OSNet is loaded, how many faceless people were seen, how many got an appearance vector, the best match similarity found, and whether it crossed the threshold above. Turn this on if tracking isn't behaving as expected, read the console/terminal running app.py, then turn it off again. {{ 'ON.' if settings.reid_diagnostics|default('0')=='1' else 'OFF.' }}</small></div>
         <label class="toggle"><input type="checkbox" id="reidDiagnosticsToggle" {% if settings.reid_diagnostics|default('0')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
     </div>
-    <div class="panel-head" style="margin-top:20px"><div><h2>Hybrid Re-ID (Experimental)</h2><p>Two new signals alongside the OSNet appearance match above - body SHAPE (silhouette ratios from the person mask) and POSE (skeleton proportions). Each one only ever LEARNS a profile in the background right now, from the same clean face confirmations as the clothing profile; neither one yet changes who gets recognised as anyone - that fusion step is still being built. Safe to turn on early to start collecting profiles.</p></div></div>
+    <div class="panel-head" style="margin-top:20px"><div><h2>Hybrid Re-ID (Experimental)</h2><p>Two signals alongside the OSNet clothing match above - body SHAPE (silhouette ratios from the person mask) and POSE (skeleton proportions). The toggles below learn each registered person's stored profile. The Feature Weights decide how much clothing, shape and pose count when (1) a tracked box decides which body it may move to, and (2) a registered person is confirmed from their body alone.</p></div></div>
     <div class="box">
       <div class="row"><div><b>Body-Shape Profile Learning</b><small id="bodyShapeReidMessage">{{ 'ON: building shape profiles in the background.' if settings.body_shape_reid|default('0')=='1' else 'OFF.' }}</small></div>
         <label class="toggle"><input type="checkbox" id="bodyShapeReidToggle" {% if settings.body_shape_reid|default('0')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
       <div class="row"><div><b>Pose Profile Learning</b><small id="poseReidMessage">{{ 'ON: building pose profiles in the background.' if settings.pose_reid|default('0')=='1' else 'OFF.' }}</small></div>
         <label class="toggle"><input type="checkbox" id="poseReidToggle" {% if settings.pose_reid|default('0')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
+      {% set _wa = settings.fusion_weight_appearance|default('0.40') %}
+      {% set _wb = settings.fusion_weight_body_shape|default('0.35') %}
+      {% set _wp = settings.fusion_weight_pose|default('0.25') %}
+      {% set _tlm = settings.track_lock_margin|default('0.08') %}
+      <div class="row" style="align-items:flex-start"><div><b>Feature Weights &amp; Track Lock</b><small id="featureWeightsMessage">How much each feature counts. Weights are relative (they're rescaled to 100%), and a feature that can't be read this frame is skipped, not scored as 0. Clothing is the strongest signal; shape and pose help separate people dressed alike. <b>Track Lock margin</b>: a tracked box only moves to a body when that body wins by at least this much over every other candidate - otherwise it holds still for a moment instead of jumping to someone else. Higher = safer against swaps, but a box may pause more often in a crowd.</small></div>
+        <div style="display:grid;grid-template-columns:auto auto;gap:6px 10px;align-items:center;min-width:260px">
+          <label for="fwAppearance">Clothing</label>
+          <select class="input" id="fwAppearance" style="width:auto">{% for v in ['0.15','0.25','0.35','0.40','0.45','0.50'] %}<option value="{{ v }}" {% if _wa==v %}selected{% endif %}>{{ v }}</option>{% endfor %}</select>
+          <label for="fwShape">Body shape</label>
+          <select class="input" id="fwShape" style="width:auto">{% for v in ['0','0.15','0.25','0.35','0.40','0.45','0.50'] %}<option value="{{ v }}" {% if _wb==v %}selected{% endif %}>{{ v }}</option>{% endfor %}</select>
+          <label for="fwPose">Pose</label>
+          <select class="input" id="fwPose" style="width:auto">{% for v in ['0','0.15','0.25','0.35','0.40','0.45','0.50'] %}<option value="{{ v }}" {% if _wp==v %}selected{% endif %}>{{ v }}</option>{% endfor %}</select>
+          <label for="trackLockMargin">Track Lock margin</label>
+          <select class="input" id="trackLockMargin" style="width:auto">{% for v, label in [('0.05','0.05 Loose'),('0.08','0.08 Normal'),('0.12','0.12 Strict'),('0.15','0.15 Very strict'),('0.20','0.20 Maximum')] %}<option value="{{ v }}" {% if _tlm==v %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+          <span></span><button class="btn" type="button" id="saveFeatureWeights">Save Weights</button>
+        </div></div>
     </div>
   </section>
 
@@ -787,7 +805,21 @@ tbody tr:hover td{background:var(--row-hover)}
   })();
   bindEventSwitch('reidDiagnosticsToggle','{{ url_for("toggle_reid_diagnostics") }}','reidDiagnosticsMessage','Printing Re-ID diagnostics to the server console every few seconds per camera (extraction counts, best similarity seen, threshold, bridge result) - look at the console/terminal running app.py. ON.','Printing Re-ID diagnostics to the server console every few seconds per camera (extraction counts, best similarity seen, threshold, bridge result) - look at the console/terminal running app.py. OFF.');
   bindEventSwitch('bodyShapeReidToggle','{{ url_for("toggle_body_shape_reid") }}','bodyShapeReidMessage','ON: building shape profiles in the background.','OFF.');
+  bindEventSwitch('bodyReidSessionOnlyToggle','{{ url_for("toggle_body_reid_session_only") }}','bodyReidSessionOnlyMessage','ON: faceless people are only named as someone whose face was confirmed this visit, after 3 consistent matches.','OFF: faceless people can also be named from long-term clothing profiles (more false Authorized labels).');
   bindEventSwitch('poseReidToggle','{{ url_for("toggle_pose_reid") }}','poseReidMessage','ON: building pose profiles in the background.','OFF.');
+  (function(){
+    const btn=$('saveFeatureWeights'); if(!btn) return;
+    btn.addEventListener('click',async()=>{
+      btn.disabled=true;
+      try{
+        const d=await postJSON('{{ url_for("set_feature_weights") }}',{
+          appearance:$('fwAppearance').value, body_shape:$('fwShape').value,
+          pose:$('fwPose').value, margin:$('trackLockMargin').value});
+        $('featureWeightsMessage').textContent=d.message;
+      }catch(e){ $('featureWeightsMessage').textContent='Could not save: '+e.message; }
+      finally{ btn.disabled=false; }
+    });
+  })();
 
   /* Create / edit account modal */
   const modal=$('userModal'), form=$('userForm');

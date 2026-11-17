@@ -128,6 +128,23 @@ def cosine(a, b):
     return float(np.dot(a, b) / (na * nb))
 
 
+# See body_shape_extractor.similarity(): cosine() of proportion vectors is
+# ~1.0 for nearly everyone; this measures the average relative difference.
+SIMILARITY_TOLERANCE = 0.20
+
+
+def similarity(a, b, tolerance=SIMILARITY_TOLERANCE):
+    """0..1: how alike two pose-proportion vectors are (1.0 = identical)."""
+    if a is None or b is None:
+        return 0.0
+    a, b = np.asarray(a, dtype=np.float32), np.asarray(b, dtype=np.float32)
+    if a.shape != b.shape or a.size == 0:
+        return 0.0
+    scale = np.maximum((np.abs(a) + np.abs(b)) / 2.0, 1e-6)
+    rel = float(np.mean(np.abs(a - b) / scale))
+    return max(0.0, 1.0 - rel / float(tolerance))
+
+
 def blend_vectors(old, new, alpha=0.2):
     """Running average, same convention as body_shape_extractor.blend_vectors()/
     cross_cam_reid.blend_embeddings() - one odd frame (a half-raised arm, a bent

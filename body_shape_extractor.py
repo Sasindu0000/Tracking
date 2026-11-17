@@ -120,6 +120,31 @@ def cosine(a, b):
     return float(np.dot(a, b) / (na * nb))
 
 
+# Body proportions differ only a little between people, so cosine() of two
+# ratio vectors is ~0.97-1.0 for almost ANY two people - useless for telling
+# them apart, and it inflated fused scores. similarity() instead measures the
+# average RELATIVE difference per ratio: 0 % -> 1.0, SIMILARITY_TOLERANCE or
+# more -> 0.0. Use this for identity decisions.
+SIMILARITY_TOLERANCE = 0.20
+
+
+def similarity(a, b, tolerance=SIMILARITY_TOLERANCE):
+    """0..1: how alike two shape vectors are (1.0 = identical proportions)."""
+    if a is None or b is None:
+        return 0.0
+    a, b = np.asarray(a, dtype=np.float32), np.asarray(b, dtype=np.float32)
+    if a.shape != b.shape or a.size == 0:
+        return 0.0
+    # Compare only the WIDTH ratios (shoulder/chest/waist vs hip). The last value,
+    # height/hip, mostly measures how much of the body is in view (a half-visible
+    # or cut-off person looks "short"), not who the person is.
+    if a.size == len(VECTOR_KEYS):
+        a, b = a[:3], b[:3]
+    scale = np.maximum((np.abs(a) + np.abs(b)) / 2.0, 1e-6)
+    rel = float(np.mean(np.abs(a - b) / scale))
+    return max(0.0, 1.0 - rel / float(tolerance))
+
+
 def blend_vectors(old, new, alpha=0.2):
     """Running average of a track's/person's shape vector, same convention as
     cross_cam_reid.blend_embeddings() - one odd frame (bad pose, loose coat)
