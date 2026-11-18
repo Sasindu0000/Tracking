@@ -720,6 +720,7 @@ def init_db():
         # (0.65) since CANDIDATE is meant to be an easier, provisional bar.
         "fusion_weight_appearance":"0.40", "fusion_weight_body_shape":"0.35", "fusion_weight_pose":"0.25",
         "track_lock_margin":"0.08", "body_reid_session_only":"1",
+        "body_reid_direct_entry":"1", "body_profile_max_age_hours":"24", "fusion_weight_colour":"0.20",
         "candidate_threshold":"0.45",
         "appearance_analysis":"1",
         "person_detection":"0", "person_fps":"3", "person_boxes":"1",
@@ -1535,7 +1536,7 @@ IDENTITY_ORPHAN_SECONDS = 4.0
 # the match threshold itself - only gives a few more, independent chances to clear
 # the SAME threshold, so it cannot turn a genuine stranger into a false Authorized
 # any more easily than a single lucky frame already could.
-BODY_REID_RETRY_SECONDS = 3.0
+BODY_REID_RETRY_SECONDS = 12.0  # long enough to collect the multi-frame votes while someone walks in
 
 
 # How long a track that already carries a confirmed identity (Authorized/Blocked)
@@ -1584,6 +1585,25 @@ POSITION_BRIDGE_SANITY_SIM = 0.30
 # body naturally has, not a different person standing nearby.
 POSITION_ONLY_BRIDGE_RADIUS_MULT = 1.15
 
+# Turn-around hold. An authorized person whose FACE was just confirmed (door ROI
+# or tracking area) turns their back: OSNet now sees the back of their clothes,
+# similarity to the track's own (front) appearance falls below min_sim, and the
+# green box used to be lost once POSITION_ONLY_BRIDGE_SECONDS ran out. Within
+# FACE_TURN_HOLD_SECONDS of that face confirmation, the SAME body - the only body
+# near the spot, no other tracked person closer, not crowded - is accepted as the
+# person's turned view and stored on the track as a second ("back") view, so it
+# is matched genuinely (>= min_sim) from then on, however long they stay turned.
+FACE_TURN_HOLD_SECONDS = 4.0
+FACE_TURN_MIN_SIM = 0.15  # below this the crop is junk/another thing, not a turned view
+
+# Covered face. A face-confirmed authorized person who then covers their face
+# (mask, hand, phone, hood) gives a face that reads as "Unknown" - which used to
+# REMOVE their name after UNKNOWN_FACE_UNNAME_HITS cycles. The name is kept while
+# the body's clothes still match that same track's own appearance at least this
+# much (stricter than ordinary continuity, so a box that drifted onto a stranger
+# in different clothes is still unnamed).
+FACE_COVER_KEEP_SIM = 0.60
+
 # How often (seconds) the explicit duplicate-identity merge sweep runs, inside
 # update_tracks(), per camera. This is a deliberate, independent safety net on
 # top of the per-cycle guards above (position-only nearest-owner check, the
@@ -1595,6 +1615,24 @@ POSITION_ONLY_BRIDGE_RADIUS_MULT = 1.15
 # anticipated - they are folded back into a single box immediately, instead
 # of only ever being prevented from happening in the first place.
 DUPLICATE_MERGE_INTERVAL_SECONDS = 1.0
+
+# Drawn-box motion prediction (get_smoothed_boxes). Person detection runs only a
+# few times a second (Settings "person_fps", 3 by default) while boxes are drawn
+# ~15x a second, so between two detections the box is moved along the person's
+# measured velocity - at most BOX_PREDICT_MAX_LEAD seconds ahead and at most
+# BOX_PREDICT_MAX_SHIFT x the box size - and stops extrapolating once no fresh
+# detection has arrived for BOX_PREDICT_STALE_SECONDS (person stopped / lost).
+BOX_PREDICT_MAX_LEAD = 0.40
+BOX_PREDICT_MAX_SHIFT = 0.60
+BOX_PREDICT_STALE_SECONDS = 0.80
+BOX_PREDICT_MIN_SPEED = 0.15   # box sizes per second; slower = jitter, not walking
+
+# Drawing: two tracked boxes overlapping this much are the same person shown twice -
+# only the better one (named over Unknown, then most recently seen) is drawn.
+DRAW_DUPLICATE_IOU = 0.50
+# A raw person-detection box overlapping a tracked box this much is not drawn: the
+# tracked box already shows that person (it used to add a 2nd, lagging box).
+DRAW_PERSON_COVERED_IOU = 0.30
 
 
 def _valid_count_line(obj):
@@ -2214,14 +2252,17 @@ def _load_authorized_appearance_gallery(db):
     gallery = {}
     rows = db.execute(
         """SELECT aa.person_id, aa.appearance_embedding, aa.appearance_embedding_alt,
-                  aa.upper_color, aa.lower_color
+                  aa.upper_color, aa.lower_color,
+                  (julianday('now') - julianday(aa.updated_at)) * 24.0
            FROM authorized_appearance aa JOIN people p ON p.person_id = aa.person_id""").fetchall()
-    for person_id, blob, alt_blob, upper_color, lower_color in rows:
+    for person_id, blob, alt_blob, upper_color, lower_color, age_hours in rows:
         vec = _norm_vec(np.frombuffer(blob, dtype=np.float32)) if blob else None
         alt_vec = _norm_vec(np.frombuffer(alt_blob, dtype=np.float32)) if alt_blob else None
         if person_id and vec is not None:
             gallery[person_id] = {"appearance": vec, "appearance_alt": alt_vec,
-                                   "upper_color": str(upper_color or ""), "lower_color": str(lower_color or "")}
+                                   "upper_color": str(upper_color or ""), "lower_color": str(lower_color or ""),
+                                   "age_hours": float(age_hours) if age_hours is not None else 1e9,
+                                   "loaded_at": time.monotonic()}
     return gallery
 
 
@@ -2378,16 +2419,21 @@ def update_authorized_session_appearance(person_id, appearance):
             entry["last_seen"] = now
 
 
-def touch_authorized_session(person_id):
+def touch_authorized_session(person_id, appearance=None):
     """Keep person_id's current visit open while their track is being followed by
     a genuine appearance match (no new face needed) - otherwise a long walk in the
-    tracking area expired the visit and a brief track break turned them Unknown."""
+    tracking area expired the visit and a brief track break turned them Unknown.
+    With `appearance`, also OPENS a visit when none exists (someone confirmed by
+    the strict direct-entry check), so a later track break re-matches quickly."""
     if not person_id:
         return
     with AUTHORIZED_SESSION_LOCK:
         entry = _authorized_session_profiles.get(person_id)
         if entry is not None:
             entry["last_seen"] = time.monotonic()
+        elif appearance is not None:
+            _authorized_session_profiles[person_id] = {"appearance": appearance, "samples": 1,
+                                                       "last_seen": time.monotonic()}
 
 
 def match_authorized_session_appearance(appearance, threshold):
@@ -2522,7 +2568,8 @@ def _authorized_fusion_confirm(matched, appearance_sim, frame, person_box, camer
     shape_entry = None
     pose_entry = None
     if (body_shape_extractor is not None and person_box is not None
-            and current_settings.get("body_shape_reid", "0") == "1"):
+            and current_settings.get("body_shape_reid", "0") == "1"
+            and not _box_is_partial(person_box, frame)):
         try:
             live_vec, live_quality = body_shape_extractor.extract_shape_vector(person_box)
             if live_vec is not None:
@@ -2584,7 +2631,7 @@ BODY_VETO_CLOTHING_OVERRIDE = 0.10 # clothing this far above the threshold is ne
 #     separate times (see _vote_authorized) before the box turns Authorized.
 UNKNOWN_NEGATIVE_MARGIN = 0.03
 AUTH_BODY_CONFIRM_HITS = 3
-AUTH_BODY_CONFIRM_WINDOW = 8.0   # seconds a new faceless track keeps collecting votes
+AUTH_BODY_CONFIRM_WINDOW = 12.0  # seconds a new faceless track keeps collecting votes
 
 
 _ucode_lookalike_cache = {}   # {(code, person_id): bool} - U-code's face resembles that registered person
@@ -2642,24 +2689,301 @@ def _best_unknown_visitor_similarity(appearance, person_id=None):
         return 0.0
 
 
+# DIRECT ENTRY with the face covered: no face this visit, so there is no visit
+# profile to match. Fall back to the person's SAVED profile, but only under
+# stricter rules than the visit profile (setting body_reid_direct_entry, ON):
+DIRECT_ENTRY_EXTRA_THRESHOLD = 0.05  # clothing must clear the threshold by this much more
+DIRECT_ENTRY_MARGIN = 0.05           # ...and beat the next most similar registered person by this
+DIRECT_ENTRY_VOTES = 5               # ...and win this many separate times
+DIRECT_ENTRY_AGE_CHOICES = ("12", "24", "48", "168")
+DIRECT_ENTRY_AGE_DEFAULT = 24.0      # saved profile must be this fresh (hours) - outfits change daily
+
+
+def _direct_entry_max_age(settings):
+    text = str((settings or {}).get("body_profile_max_age_hours", ""))
+    return float(text) if text in DIRECT_ENTRY_AGE_CHOICES else DIRECT_ENTRY_AGE_DEFAULT
+
+
+def match_authorized_direct_entry(appearance, threshold, settings):
+    """Strict saved-profile match for a faceless body nobody has confirmed this visit."""
+    global _authorized_appearance_gallery
+    if cross_cam_reid is None or appearance is None:
+        return None
+    max_age = _direct_entry_max_age(settings)
+    with AUTHORIZED_APPEARANCE_LOCK:
+        if _authorized_appearance_gallery is None:
+            try:
+                with sqlite3.connect(DB_PATH, timeout=2) as load_db:
+                    _authorized_appearance_gallery = _load_authorized_appearance_gallery(load_db)
+            except sqlite3.Error:
+                _authorized_appearance_gallery = {}
+        scored = []
+        for pid, entry in _authorized_appearance_gallery.items():
+            sim = cross_cam_reid.cosine(entry["appearance"], appearance)
+            if entry.get("appearance_alt") is not None:
+                sim = max(sim, cross_cam_reid.cosine(entry["appearance_alt"], appearance))
+            age = entry.get("age_hours", 1e9) + (time.monotonic() - entry.get("loaded_at", time.monotonic())) / 3600.0
+            scored.append((sim, pid, entry, age))
+    if not scored:
+        return None
+    scored.sort(key=lambda t: t[0], reverse=True)
+    best_sim, best_id, best_entry, best_age = scored[0]
+    if best_sim < float(threshold) + DIRECT_ENTRY_EXTRA_THRESHOLD:
+        return None
+    if len(scored) > 1 and best_sim - scored[1][0] < DIRECT_ENTRY_MARGIN:
+        return None  # could just as well be another registered person
+    if best_age > max_age:
+        return None  # saved outfit is too old to vouch for today's clothes
+    try:
+        with sqlite3.connect(DB_PATH, timeout=2) as db:
+            row = db.execute("SELECT name, status FROM people WHERE person_id=?", (best_id,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    if not row:
+        return None
+    return {"person_id": best_id, "name": row[0], "status": row[1], "similarity": best_sim,
+            "upper_color": best_entry.get("upper_color", ""), "lower_color": best_entry.get("lower_color", ""),
+            "direct_entry": True}
+
+
+# ---- Feature-based identification (face NOT visible) ------------------------
+# In the tracking area, with no face, the FEATURES decide - all four together,
+# with the admin weights (Settings -> Tracking -> Feature Weights):
+#   clothing (OSNet), colour (top/bottom), body shape, pose.
+# A feature that can't be read this frame is skipped (its weight goes to the
+# others), never scored as 0. Colour gives partial credit for near shades -
+# it used to be a hard pass/fail, and "dark grey" saved vs "black" read under
+# a shadow rejected the right person every time.
+_COLOUR_GROUPS = (
+    ("black", "dark grey", "grey", "light grey", "white"),   # achromatic, ordered by lightness
+    ("navy", "blue", "light blue"),                           # one blue shirt: navy in shade, blue in light
+    ("dark green", "green", "olive"),
+    ("maroon", "red", "pink"),
+)
+_COLOUR_FAMILIES = {
+    "navy": "blue", "blue": "blue", "light blue": "blue", "teal": "blue",
+    "green": "green", "dark green": "green", "olive": "green",
+    "red": "red", "maroon": "red", "pink": "red", "purple": "red",
+    "orange": "warm", "yellow": "warm", "brown": "warm", "beige": "warm",
+}
+FEATURE_CLOTHING_FLOOR = 0.10   # clothing must reach (threshold - this) - shape/pose alone never name anyone
+
+
+def _box_is_partial(box, frame):
+    """True when a person box is cut off by the top or bottom of the frame (very
+    close to the camera, or half out of view). Body SHAPE is measured at fixed
+    heights of a head-to-feet box, so on a cut-off box it lands on the wrong body
+    parts (neck instead of shoulders...) and must not be used at all."""
+    if box is None or frame is None:
+        return False
+    h = frame.shape[0]
+    return float(box.get("y1", 0)) <= 3 or float(box.get("y2", h)) >= h - 3
+FEATURE_MARGIN = 0.05           # winner must beat the next registered person's score by this
+TOP_COLOUR_VETO = 0.3           # top colour similarity below this = a different shirt: never named
+
+
+def _colour_part_similarity(a, b):
+    """1.0 same colour, 0.6 neighbouring shade, 0.25 same family, 0.0 different;
+    None when either side is unknown/unread."""
+    a, b = str(a or "").strip().lower(), str(b or "").strip().lower()
+    if not a or not b or a == "unknown" or b == "unknown":
+        return None
+    if a == b:
+        return 1.0
+    for group in _COLOUR_GROUPS:
+        if a in group and b in group:
+            # One dark-grey shirt reads "black" in shade and "grey" in light (2 steps
+            # apart on the grey scale). Coloured shades two steps apart (navy vs light
+            # blue) are genuinely different shirts.
+            steps = abs(group.index(a) - group.index(b))
+            if steps == 1:
+                return 0.6
+            return 0.3 if (steps == 2 and group is _COLOUR_GROUPS[0]) else 0.0
+    # Very dark colours read as black/navy/dark grey interchangeably in shadow.
+    dark = {"black", "dark grey", "navy", "dark green", "maroon"}
+    if a in dark and b in dark:
+        return 0.5
+    fa, fb = _COLOUR_FAMILIES.get(a), _COLOUR_FAMILIES.get(b)
+    return 0.25 if fa and fa == fb else 0.0
+
+
+def _colour_similarity(live_upper, live_lower, stored_upper, stored_lower):
+    parts = [s for s in (_colour_part_similarity(live_upper, stored_upper),
+                         _colour_part_similarity(live_lower, stored_lower)) if s is not None]
+    return (sum(parts) / len(parts)) if parts else None
+
+
+_feature_diag_last = {}
+
+
+def identify_by_features(appearance, threshold, frame, person_box, settings, camera_id=None):
+    """Best registered person for a FACELESS body, scored on clothing + colour +
+    body shape + pose with the admin weights. Returns a match dict (similarity =
+    fused score; direct_entry=True when that person was not seen by face this
+    visit) or None. Candidates: people confirmed by face this visit, plus - when
+    "Recognize Direct Entry" is ON - anyone whose saved profile is recent enough."""
+    global _authorized_appearance_gallery
+    if cross_cam_reid is None or appearance is None or feature_fusion is None:
+        return None
+    if person_box is not None and (person_box.get("face_unknown") or person_box.get("face_pid")):
+        return None  # FACE FIRST: this body's own face is visible - the face decides, not features
+    settings = settings or {}
+    weights = feature_fusion.weights_from_settings(lambda k, d: settings.get(k, d))
+    direct_on = settings.get("body_reid_direct_entry", "1") == "1"
+    session_only = settings.get("body_reid_session_only", "1") == "1"
+    max_age = _direct_entry_max_age(settings)
+    with AUTHORIZED_APPEARANCE_LOCK:
+        if _authorized_appearance_gallery is None:
+            try:
+                with sqlite3.connect(DB_PATH, timeout=2) as load_db:
+                    _authorized_appearance_gallery = _load_authorized_appearance_gallery(load_db)
+            except sqlite3.Error:
+                _authorized_appearance_gallery = {}
+        gallery = dict(_authorized_appearance_gallery)
+    now = time.monotonic()
+    with AUTHORIZED_SESSION_LOCK:
+        sessions = {pid: e["appearance"] for pid, e in _authorized_session_profiles.items()
+                    if now - e["last_seen"] <= AUTHORIZED_SESSION_GAP_SECONDS}
+    # Live features of this body - read ONCE, compared with every candidate.
+    live_upper = live_lower = None
+    if weights.get("colour", 0) > 0 and sample_clothes_person is not None and frame is not None and person_box is not None:
+        try:
+            sample = sample_clothes_person(frame, person_box)
+            live_upper = (sample.get("upper") or {}).get("name")
+            live_lower = (sample.get("lower") or {}).get("name")
+        except Exception:
+            pass
+    live_shape = (None, 0.0)
+    if (weights.get("body_shape", 0) > 0 and body_shape_extractor is not None and person_box is not None
+            and not _box_is_partial(person_box, frame)):
+        try:
+            live_shape = body_shape_extractor.extract_shape_vector(person_box)
+        except Exception:
+            pass
+    live_pose = (None, 0.0)
+    if (weights.get("pose", 0) > 0 and pose_estimator is not None and pose_feature_extractor is not None
+            and frame is not None and person_box is not None):
+        try:
+            pose = pose_estimator.estimate_pose_from_box(frame, person_box)
+            if pose is not None:
+                live_pose = pose_feature_extractor.extract_pose_vector(pose["keypoints"], pose["box_h"])
+        except Exception:
+            pass
+
+    results = []
+    for pid in set(gallery) | set(sessions):
+        entry = gallery.get(pid, {})
+        in_visit = pid in sessions
+        age = entry.get("age_hours", 1e9) + (now - entry.get("loaded_at", now)) / 3600.0
+        if not in_visit:
+            if not entry or not (direct_on or not session_only):
+                continue
+            if session_only and age > max_age:
+                continue  # saved outfit too old to vouch for today's clothes
+        sims = []
+        if in_visit:
+            sims.append(cross_cam_reid.cosine(sessions[pid], appearance))
+        for key in ("appearance", "appearance_alt"):
+            if entry.get(key) is not None:
+                sims.append(cross_cam_reid.cosine(entry[key], appearance))
+        if not sims:
+            continue
+        app_sim = max(0.0, max(sims))
+        colour = _colour_similarity(live_upper, live_lower, entry.get("upper_color"), entry.get("lower_color"))
+        top = _colour_part_similarity(live_upper, entry.get("upper_color"))
+        if top is not None and top < TOP_COLOUR_VETO:
+            # The shirt is clearly a different colour (light blue vs navy, white vs
+            # navy). OSNet sees "blue shirt + dark trousers" as nearly the same - a
+            # different man in a light-blue shirt scored 0.76 on clothing alone.
+            continue
+        shape_e = pose_e = None
+        if live_shape[0] is not None:
+            stored = _load_one_body_shape_vector(pid)
+            if stored is not None:
+                shape_e = (body_shape_extractor.similarity(stored, live_shape[0]), live_shape[1])
+        if live_pose[0] is not None:
+            stored = _load_one_pose_vector(pid)
+            if stored is not None:
+                pose_e = (pose_feature_extractor.similarity(stored, live_pose[0]), live_pose[1])
+        colour_e = (colour, 1.0) if colour is not None else None
+        fused_all, _ = feature_fusion.compute_fused_score(
+            appearance=(app_sim, 1.0), colour=colour_e, body_shape=shape_e, pose=pose_e, weights=weights)
+        fused_cc, _ = feature_fusion.compute_fused_score(
+            appearance=(app_sim, 1.0), colour=colour_e, weights=weights)
+        if fused_all is None and fused_cc is None:
+            continue
+        # Shape/pose may RAISE the score but never lower a good clothing+colour match:
+        # live they often read 0.00 for the right person (body cut off, close to the
+        # camera, mid-stride), which is a bad reading - not evidence of someone else.
+        fused = max(v for v in (fused_all, fused_cc) if v is not None)
+        # ...but they may still VETO, when both are good-quality readings that clearly
+        # say "different body" and clothing on its own is only borderline.
+        if (shape_e is not None and pose_e is not None
+                and shape_e[1] >= BODY_VETO_MIN_QUALITY and pose_e[1] >= BODY_VETO_MIN_QUALITY
+                and shape_e[0] < BODY_VETO_LEVEL and pose_e[0] < BODY_VETO_LEVEL
+                and app_sim < float(threshold) + BODY_VETO_CLOTHING_OVERRIDE):
+            continue
+        results.append({"pid": pid, "fused": fused, "app": app_sim, "colour": colour,
+                        "shape": shape_e[0] if shape_e else None, "pose": pose_e[0] if pose_e else None,
+                        "in_visit": in_visit})
+    if not results:
+        return None
+    results.sort(key=lambda r: r["fused"], reverse=True)
+    best = results[0]
+    need = float(threshold) + (0.0 if best["in_visit"] else DIRECT_ENTRY_EXTRA_THRESHOLD)
+    reason = ""
+    if best["app"] < float(threshold) - FEATURE_CLOTHING_FLOOR:
+        reason = "clothing too different"
+    elif best["fused"] < need:
+        reason = "score below needed"
+    elif len(results) > 1 and best["fused"] - results[1]["fused"] < FEATURE_MARGIN:
+        reason = f"too close to {results[1]['pid']}"
+    # (No "looks like an Unknown visitor" check here any more: a registered person
+    # whose face was once misread as Unknown gets a U-code holding THEIR OWN
+    # clothes, and that U-code then blocked them - e.g. walking in back-turned.)
+    if settings.get("reid_diagnostics", "0") == "1":
+        key = (camera_id, best["pid"])
+        if now - _feature_diag_last.get(key, 0.0) >= 1.0:
+            _feature_diag_last[key] = now
+            f = lambda v: "--" if v is None else f"{v:.2f}"
+            print(f"[BodyID] cam {camera_id}: best {best['pid']} ({'this visit' if best['in_visit'] else 'saved profile'}) "
+                  f"clothing={f(best['app'])} colour={f(best['colour'])} shape={f(best['shape'])} pose={f(best['pose'])} "
+                  f"-> score {best['fused']:.2f} / need {need:.2f}  {'OK' if not reason else 'NO: ' + reason}"
+                  f"  (live colours {live_upper or '?'}/{live_lower or '?'})")
+    if reason:
+        return None
+    try:
+        with sqlite3.connect(DB_PATH, timeout=2) as db:
+            row = db.execute("SELECT name, status FROM people WHERE person_id=?", (best["pid"],)).fetchone()
+    except sqlite3.Error:
+        row = None
+    if not row:
+        return None
+    return {"person_id": best["pid"], "name": row[0], "status": row[1], "similarity": best["fused"],
+            "direct_entry": not best["in_visit"]}
+
+
 def _vote_authorized(tr, matched_auth):
     """Count consecutive wins for the same registered identity on this track.
     True once it has won AUTH_BODY_CONFIRM_HITS times (then it may be named)."""
     pid = (matched_auth or {}).get("person_id")
     vote = tr.get("auth_vote")
     if not pid:
-        if vote:
-            vote["hits"] = max(0, vote["hits"] - 1)  # a miss weakens the case
+        # An unclear frame (half visible, blurred, score just under the bar) is NO
+        # evidence - not evidence against. It used to remove a vote, so someone whose
+        # score hovered near the bar never reached the needed count. Only a win for
+        # a DIFFERENT person (below) resets the count.
         return False
     now = time.monotonic()
+    needed = DIRECT_ENTRY_VOTES if matched_auth.get("direct_entry") else AUTH_BODY_CONFIRM_HITS
     if not vote or vote.get("pid") != pid:
-        tr["auth_vote"] = {"pid": pid, "hits": 1, "first": now}
-        return AUTH_BODY_CONFIRM_HITS <= 1
+        tr["auth_vote"] = {"pid": pid, "hits": 1, "first": now, "last": now}
+        return needed <= 1
     if now - vote.get("last", 0.0) < 0.25:
-        return vote["hits"] >= AUTH_BODY_CONFIRM_HITS  # same instant: not a new, independent sample
+        return vote["hits"] >= needed  # same instant: not a new, independent sample
     vote["hits"] += 1
     vote["last"] = now
-    return vote["hits"] >= AUTH_BODY_CONFIRM_HITS
+    return vote["hits"] >= needed
 
 
 def match_authorized_appearance_verified(appearance, threshold, frame=None, person_box=None, face=None, db=None,
@@ -2685,14 +3009,10 @@ def match_authorized_appearance_verified(appearance, threshold, frame=None, pers
     exactly as before.
     """
     if for_naming:
-        session_only = (current_settings or {}).get("body_reid_session_only", "1") == "1"
-        matched = (match_authorized_session_appearance(appearance, threshold) if session_only
-                   else match_authorized_appearance_best(appearance, threshold))
-        if matched is not None and (_best_unknown_visitor_similarity(appearance, matched["person_id"])
-                                    >= float(matched["similarity"]) + UNKNOWN_NEGATIVE_MARGIN):
-            matched = None  # clearly looks MORE like a known stranger: don't name it
-    else:
-        matched = match_authorized_appearance_best(appearance, threshold)
+        # Face not visible: the FEATURES decide (clothing + colour + shape + pose,
+        # admin weights) - colour is a weighted feature here, not a hard veto.
+        return identify_by_features(appearance, threshold, frame, person_box, current_settings, camera_id)
+    matched = match_authorized_appearance_best(appearance, threshold)
     if matched is not None and sample_clothes_person is not None and frame is not None and person_box is not None:
         try:
             sample = sample_clothes_person(frame, person_box, face=face)
@@ -3397,7 +3717,8 @@ def _track_lock_filter(fpairs, tracks, bodies, body_appearance, frame, settings)
     def body_shape(pi):
         if pi not in shape_cache:
             try:
-                shape_cache[pi] = body_shape_extractor.extract_shape_vector(bodies[pi])
+                shape_cache[pi] = ((None, 0.0) if _box_is_partial(bodies[pi], frame)
+                                   else body_shape_extractor.extract_shape_vector(bodies[pi]))
             except Exception:
                 shape_cache[pi] = (None, 0.0)
         return shape_cache[pi]
@@ -3419,7 +3740,7 @@ def _track_lock_filter(fpairs, tracks, bodies, body_appearance, frame, settings)
             continue
         tr = tracks[ti]
         app_vec = body_appearance.get(pi)
-        app_sim = (cross_cam_reid.cosine(tr["appearance"], app_vec)
+        app_sim = (_track_view_sim(tr, app_vec)  # front or turned (back) view, whichever is closer
                    if cross_cam_reid is not None and tr.get("appearance") is not None and app_vec is not None
                    else float(raw))
         shape_e = pose_e = None
@@ -3452,7 +3773,7 @@ def _learn_track_body_features(tr, person_box, frame, with_pose=False):
     candidate bodies against."""
     if person_box is None or person_box.get("crowded"):
         return
-    if body_shape_extractor is not None:
+    if body_shape_extractor is not None and not _box_is_partial(person_box, frame):
         try:
             vec, q = body_shape_extractor.extract_shape_vector(person_box)
             if vec is not None and q >= 0.3:
@@ -3472,15 +3793,138 @@ def _learn_track_body_features(tr, person_box, frame, with_pose=False):
             pass
 
 
-def _name_bodies_from_outside_faces(faces, bodies, tracks, frame, next_track_id, camera_id, camera_name, box_iou):
-    """Give the body track under each confidently recognised tracking-area face that
-    person's identity (see the call site). Returns the updated next_track_id."""
+OUTSIDE_FACE_EXTRA = 0.08        # tracking-area faces must beat the recognition threshold by this
+OUTSIDE_FACE_MIN_PX = 40          # ...be at least this big (small far faces mismatch most)
+OUTSIDE_FACE_HITS = 2             # ...and match on this many separate cycles
+OUTSIDE_FACE_CLOTHING_FLOOR = 0.45  # body clothes must not clearly contradict a fresh profile
+_outside_face_votes = {}          # {(camera_id, rounded body centre, pid): (hits, last_monotonic)}
+
+
+UNKNOWN_FACE_UNNAME_HITS = 3     # cycles a clearly-unregistered face must show before a body name is removed
+
+
+def _mark_bodies_with_faces(bodies, known_faces, unknown_faces):
+    """Face first: record on each body what its own visible face says this cycle.
+    body["face_pid"] = a recognised person; body["face_unknown"] = a clearly
+    unregistered face. identify_by_features() never names such a body - its face
+    decides instead."""
+    for b in bodies or []:
+        b.pop("face_pid", None)
+        b.pop("face_unknown", None)
+    for face in known_faces or []:
+        body = _person_box_for_face(face, bodies)
+        if body is not None:
+            body["face_pid"] = str(face.get("recognized_id") or "").strip()
+    for face in unknown_faces or []:
+        body = _person_box_for_face(face, bodies)
+        if body is not None and not body.get("face_pid"):
+            body["face_unknown"] = True
+
+
+def _covered_face_keeps_name(track, body, frame):
+    """True when an "unknown" face on this body is most likely the track's OWN
+    face-confirmed person with the face covered (mask, hand, hood, phone): the
+    track got its name from a real face earlier, the body is not crowded, and the
+    clothes still match what that track looked like (>= FACE_COVER_KEEP_SIM).
+    A box that drifted onto someone else fails the clothing check and is unnamed."""
+    if not track.get("face_seen_at") or body.get("crowded") or frame is None or cross_cam_reid is None:
+        return False
+    if track.get("appearance") is None:
+        return False
+    try:
+        live = cross_cam_reid.extract_embedding_from_box(frame, body)
+    except Exception:
+        return False
+    return live is not None and _track_view_sim(track, live) >= FACE_COVER_KEEP_SIM
+
+
+def _unname_bodies_with_unknown_faces(bodies, tracks, camera_id, box_iou, settings=None, frame=None):
+    """A body whose own face is clearly NOT anyone registered must not keep a name
+    it got from clothing/body features (or from a box that drifted onto it). After
+    UNKNOWN_FACE_UNNAME_HITS cycles the name is removed. A name given by a FACE is
+    left alone - an angled face can read as Unknown for a moment - and so is a
+    face-confirmed person who has covered their face (see _covered_face_keeps_name)."""
     now = time.monotonic()
+    settings = settings or {}
+    for body in bodies or []:
+        if not body.get("face_unknown"):
+            continue
+        best_t, best_iou = None, 0.30
+        for t in tracks:
+            tb = {k: t.get("target_" + k, t[k]) for k in ("x1", "y1", "x2", "y2")}
+            iou = box_iou(tb, body)
+            if iou > best_iou:
+                best_t, best_iou = t, iou
+        if best_t is None:
+            continue
+        pid = str(best_t.get("recognized_id") or "").strip()
+        known = str(best_t.get("recognized_status") or "").strip().lower() not in ("", "unknown")
+        body_held = best_t.get("on_body") or _is_body_sourced_track(best_t)
+        if not (pid and known and body_held):
+            continue
+        key = (camera_id, best_t.get("id"), "unname")
+        if _covered_face_keeps_name(best_t, body, frame):
+            _outside_face_votes.pop(key, None)
+            if settings.get("reid_diagnostics", "0") == "1":
+                print(f"[TrackingFace] cam {camera_id}: {pid} face covered/unreadable - clothes still match, name kept")
+            continue
+        hits = _outside_face_votes.get(key, (0, 0.0))[0] + 1
+        _outside_face_votes[key] = (hits, now)
+        if hits < UNKNOWN_FACE_UNNAME_HITS:
+            continue
+        best_t["recognized_name"], best_t["recognized_id"] = "Unknown", ""
+        best_t["recognized_status"], best_t["recognized_similarity"] = "Unknown", 0.0
+        best_t.pop("auth_vote", None)
+        _outside_face_votes.pop(key, None)
+        if settings.get("reid_diagnostics", "0") == "1":
+            print(f"[TrackingFace] cam {camera_id}: removed name {pid} from a body - its own face is not registered")
+
+
+def _name_bodies_from_outside_faces(faces, bodies, tracks, frame, next_track_id, camera_id, camera_name, box_iou,
+                                    settings=None):
+    """Give the body track under each confidently recognised tracking-area face that
+    person's identity (see the call site). Returns the updated next_track_id.
+
+    Stricter than a door (ROI) face: a small, distant face seen across the room is
+    the easiest to mismatch - a seated woman was named as a registered man this way."""
+    now = time.monotonic()
+    settings = settings or {}
+    try:
+        thr = max(0.25, min(0.80, float(settings.get("recognition_threshold", "0.42"))))
+    except (TypeError, ValueError):
+        thr = 0.42
+    for key in [k for k, (_, t) in _outside_face_votes.items() if now - t > 3.0]:
+        _outside_face_votes.pop(key, None)
     for face in faces:
         pid = str(face.get("recognized_id") or "").strip()
         body = _person_box_for_face(face, bodies)
         if not pid or body is None or body.get("crowded"):
             continue  # no clear body of its own for this face: don't guess
+        sim = float(face.get("recognized_similarity", 0.0))
+        size = max(face["x2"] - face["x1"], face["y2"] - face["y1"])
+        if sim < thr + OUTSIDE_FACE_EXTRA or size < OUTSIDE_FACE_MIN_PX:
+            continue
+        # Clothes must not clearly contradict this person's profile from today.
+        if cross_cam_reid is not None and frame is not None:
+            with AUTHORIZED_APPEARANCE_LOCK:
+                entry = (_authorized_appearance_gallery or {}).get(pid)
+            if entry is not None:
+                age = entry.get("age_hours", 1e9) + (now - entry.get("loaded_at", now)) / 3600.0
+                if age <= _direct_entry_max_age(settings):
+                    try:
+                        live = cross_cam_reid.extract_embedding_from_box(frame, body)
+                        if live is not None:
+                            app_sim = max(cross_cam_reid.cosine(v, live) for v in
+                                          (entry["appearance"], entry.get("appearance_alt")) if v is not None)
+                            if app_sim < OUTSIDE_FACE_CLOTHING_FLOOR:
+                                continue
+                    except Exception:
+                        pass
+        vote_key = (camera_id, int((body["x1"] + body["x2"]) / 80), int((body["y1"] + body["y2"]) / 80), pid)
+        hits = _outside_face_votes.get(vote_key, (0, 0.0))[0] + 1
+        _outside_face_votes[vote_key] = (hits, now)
+        if hits < OUTSIDE_FACE_HITS:
+            continue
         # The track currently following that body.
         best_t, best_iou = None, 0.30
         for t in tracks:
@@ -3491,8 +3935,10 @@ def _name_bodies_from_outside_faces(faces, bodies, tracks, frame, next_track_id,
         if best_t is not None:
             cur = str(best_t.get("recognized_id") or "").strip()
             cur_known = str(best_t.get("recognized_status") or "").strip().lower() not in ("", "unknown")
-            if cur_known and cur and cur != pid:
-                continue  # already someone else: never overwrite an identity from one face
+            face_held = not (best_t.get("on_body") or _is_body_sourced_track(best_t))
+            if cur_known and cur and cur != pid and face_held:
+                continue  # another FACE named this track: one face can't overwrite it
+            # (a name that came from body features is overruled: the face has priority)
         # Only one box per person: another track holding this identity by body alone is
         # a weaker claim than this face - release it; a face-held one wins instead.
         holder = next((t for t in tracks if t is not best_t
@@ -3513,10 +3959,13 @@ def _name_bodies_from_outside_faces(faces, bodies, tracks, frame, next_track_id,
             next_track_id += 1
             tracks.append(best_t)
         newly_named = str(best_t.get("recognized_id") or "").strip() != pid
+        if newly_named:
+            best_t.pop("appearance_back", None)  # a turned view learned under the old name isn't this person's
         best_t.update({"recognized_name": face.get("recognized_name", "Unknown"), "recognized_id": pid,
                        "recognized_status": face.get("recognized_status", "Unknown"),
                        "recognized_similarity": float(face.get("recognized_similarity", 0.0)),
-                       "last_hit": now, "last_verified_hit": now, "on_body": True, "missed": 0})
+                       "last_hit": now, "last_verified_hit": now, "face_seen_at": now,
+                       "on_body": True, "missed": 0})
         best_t.pop("auth_vote", None)
         best_t.pop("body_reid_retry_until", None)
         if face.get("embedding") is not None:
@@ -3533,12 +3982,69 @@ def _name_bodies_from_outside_faces(faces, bodies, tracks, frame, next_track_id,
         _learn_track_body_features(best_t, body, frame)
         if newly_named:
             record_global_sighting(pid, "known", face.get("recognized_name", ""), camera_id, camera_name)
+            if settings.get("reid_diagnostics", "0") == "1":
+                print(f"[TrackingFace] cam {camera_id}: body named {pid} from a tracking-area face "
+                      f"(face sim {sim:.2f}, need {thr + OUTSIDE_FACE_EXTRA:.2f}, face {size:.0f}px)")
     return next_track_id
 
 
 def _is_body_sourced_track(t):
     """True for a track that was created from a body (no face) - its box is body-sized."""
     return str(t.get("source") or "").strip().lower() in ("body_reid", "body")
+
+
+def _track_view_sim(tr, appearance):
+    """Similarity of `appearance` to the closer of the track's two views (front
+    "appearance" and, once learned, the turned "appearance_back")."""
+    if cross_cam_reid is None or appearance is None:
+        return 0.0
+    return max((cross_cam_reid.cosine(v, appearance)
+                for v in (tr.get("appearance"), tr.get("appearance_back")) if v is not None), default=0.0)
+
+
+def _track_absorb_view(tr, appearance):
+    """Blend a genuine sample into whichever of the track's views it is closer to,
+    so a back-view sample never smears the front view (and vice versa)."""
+    if cross_cam_reid is None or appearance is None:
+        return
+    front, back = tr.get("appearance"), tr.get("appearance_back")
+    if (back is not None and front is not None
+            and cross_cam_reid.cosine(back, appearance) > cross_cam_reid.cosine(front, appearance)):
+        tr["appearance_back"] = cross_cam_reid.blend_embeddings(back, appearance)
+    else:
+        tr["appearance"] = cross_cam_reid.blend_embeddings(front, appearance)
+
+
+def _take_turned_view(tr, person, appearance, frame, camera_id, settings=None):
+    """The turn-around hold accepted this body: store/refresh the track's back view.
+    If the person's saved profile has no back view yet, save this one too (only a
+    clean, full-body crop) - so later, without any face, the back alone names them."""
+    if cross_cam_reid is None or appearance is None:
+        return
+    first = tr.get("appearance_back") is None
+    tr["appearance_back"] = (appearance if first
+                             else cross_cam_reid.blend_embeddings(tr["appearance_back"], appearance))
+    pid = str(tr.get("recognized_id") or "").strip()
+    if frame is not None and not _box_is_partial(person, frame):
+        with AUTHORIZED_APPEARANCE_LOCK:
+            entry = (_authorized_appearance_gallery or {}).get(pid)
+        if entry is not None and entry.get("appearance_alt") is None:
+            try:
+                maybe_learn_alt_view(pid, appearance)  # never overwrites an existing (e.g. video-enrolled) back view
+            except Exception:
+                pass
+    if first and (settings or {}).get("reid_diagnostics", "0") == "1":
+        print(f"[TurnHold] cam {camera_id}: {pid} turned away - back view learned, box kept on them")
+
+
+def _face_turn_ok(tr, person, sim):
+    """True when this low-similarity body may be the track's own person who just
+    turned around (see FACE_TURN_HOLD_SECONDS). The caller adds the position
+    checks (only body near the spot, no other tracked person closer)."""
+    pid = str(tr.get("recognized_id") or "").strip()
+    known = str(tr.get("recognized_status") or "").strip().lower() not in ("", "unknown")
+    return (pid and known and not person.get("crowded") and sim >= FACE_TURN_MIN_SIM
+            and time.monotonic() - tr.get("face_seen_at", -1e9) <= FACE_TURN_HOLD_SECONDS)
 
 
 def _scale_person_box(p, inv):
@@ -4269,6 +4775,7 @@ def _camera_worker_loop(worker):
                 tr["source"] = det.get("source", "main")
                 tr["last_hit"] = time.monotonic()
                 tr["last_verified_hit"] = tr["last_hit"]  # genuine evidence (a face match) this cycle
+                tr["face_seen_at"] = tr["last_hit"]       # opens the turn-around hold (FACE_TURN_HOLD_SECONDS)
                 if det.get("embedding") is not None:
                     tr["embedding"] = det.get("embedding")  # latest face vector (Access History unknown IDs)
                     # Only spend the OSNet inference when something that actually needs it
@@ -4369,6 +4876,10 @@ def _camera_worker_loop(worker):
                 # candidate's clothing into the track's appearance (so a wrong body
                 # can't slowly become "the" appearance and be matched from then on).
                 weak_fpairs = set()
+                # (ti, pi) pairs accepted by the turn-around hold (FACE_TURN_HOLD_SECONDS):
+                # the face-confirmed person turned away - store this sample as the track's
+                # back view instead of blending it into the front one.
+                turn_pairs = set()
                 _fb_centers = [((t2.get("target_x1", t2["x1"]) + t2.get("target_x2", t2["x2"])) / 2,
                                 (t2.get("target_y1", t2["y1"]) + t2.get("target_y2", t2["y2"])) / 2)
                                for t2 in tracks]
@@ -4390,11 +4901,27 @@ def _camera_worker_loop(worker):
                         distance = ((pcx - ocx) ** 2 + (pcy - ocy) ** 2) ** 0.5
                         if distance > max(ow, oh, pw, ph) * 1.8:
                             continue
-                        sim = cross_cam_reid.cosine(tr["appearance"], appearance)
+                        sim = _track_view_sim(tr, appearance)
                         best_seen_sim = max(best_seen_sim, sim)
                         if sim >= min_sim:
                             fpairs.append((sim, ti, pi))
-                        elif authorized_reid_on:
+                            continue
+                        if _face_turn_ok(tr, person, sim):
+                            # Face confirmed seconds ago, now turned away. Accept only if this is
+                            # the ONLY body around the spot and no other tracked person is closer.
+                            radius = max(ow, oh) * 1.8
+                            others_near = any(
+                                pj != pi and (((p2["x1"] + p2["x2"]) / 2 - ocx) ** 2
+                                              + ((p2["y1"] + p2["y2"]) / 2 - ocy) ** 2) ** 0.5 <= radius
+                                for pj, p2 in enumerate(faceless_people))
+                            other_d = min((((pcx - ox) ** 2 + (pcy - oy) ** 2) ** 0.5
+                                           for tj, (ox, oy) in enumerate(_fb_centers) if tj != ti),
+                                          default=float("inf"))
+                            if not others_near and other_d >= distance:
+                                fpairs.append((sim, ti, pi))
+                                turn_pairs.add((ti, pi))
+                                continue
+                        if authorized_reid_on:
                             has_id = bool(str(tr.get("recognized_id") or "").strip())
                             retry_until = tr.get("body_reid_retry_until")
                             still_retrying = retry_until is not None and time.monotonic() <= retry_until
@@ -4498,15 +5025,18 @@ def _camera_worker_loop(worker):
                         tr["target_" + key] = float(person[key])
                     tr["on_body"] = True
                     weak_pair = (ti, pi) in weak_fpairs
-                    if not weak_pair:
-                        tr["appearance"] = cross_cam_reid.blend_embeddings(tr.get("appearance"), person_appearance[pi])
+                    if (ti, pi) in turn_pairs:
+                        _take_turned_view(tr, person, person_appearance[pi], frame, camera_id, current_settings)
+                    elif not weak_pair:
+                        _track_absorb_view(tr, person_appearance[pi])
                         _learn_track_body_features(tr, person, frame)  # shape only; clean views only
                     tr["missed"] = 0
                     tr["last_hit"] = time.monotonic()
                     if not weak_pair:
                         tr["last_verified_hit"] = tr["last_hit"]  # genuine evidence: an actual OSNet appearance match
                         if str(tr.get("recognized_status") or "").strip().lower() not in ("", "unknown"):
-                            touch_authorized_session(str(tr.get("recognized_id") or "").strip())
+                            touch_authorized_session(str(tr.get("recognized_id") or "").strip(),
+                                                     tr.get("appearance"))
                     used_tracks.add(ti)
                     used_faceless.add(pi)
                     # BODY_REID_RETRY_SECONDS multi-frame consistency check: this track
@@ -4645,7 +5175,7 @@ def _camera_worker_loop(worker):
                             fh_frame is not None and (person["y2"] >= fh_frame - 2 or person["y1"] <= 2))
                         cand_appearance = person_appearance.get(pi)
                         if not looks_partial and cand_appearance is not None and tr.get("appearance") is not None:
-                            cand_sim = cross_cam_reid.cosine(tr["appearance"], cand_appearance)
+                            cand_sim = _track_view_sim(tr, cand_appearance)
                             if cand_sim < POSITION_BRIDGE_SANITY_SIM:
                                 continue
                         best_pi = pi
@@ -4660,7 +5190,7 @@ def _camera_worker_loop(worker):
                     tr["last_hit"] = time.monotonic()
                     appearance = person_appearance.get(best_pi)
                     if appearance is not None:
-                        tr["appearance"] = cross_cam_reid.blend_embeddings(tr.get("appearance"), appearance)
+                        _track_absorb_view(tr, appearance)
                         # This track's identity is already certain (confirmed by face
                         # earlier this visit), it's being kept by position ALONE this
                         # cycle (face not visible), and a fresh appearance sample just
@@ -4760,6 +5290,7 @@ def _camera_worker_loop(worker):
                            "embedding": det.get("embedding"),
                            "source": det.get("source", "main"), "last_hit": time.monotonic(),
                            "last_verified_hit": time.monotonic(),  # brand-new track: this cycle's face IS the evidence
+                           "face_seen_at": time.monotonic(),
                            "missed": 0})
                 person_box = None  # set below only when an OSNet extraction actually runs this cycle
                 # Same de-duplication as the existing-track branch above: this det/people_full
@@ -4906,7 +5437,8 @@ def _camera_worker_loop(worker):
                                                                            for_naming=True)
                                     if authorized_reid_on and not person_crowded else None)
                     gallery_candidate = matched_auth  # needs the multi-frame vote before it may name anyone
-                    if matched_auth is None and authorized_reid_on and identity_orphans and not person_crowded:
+                    if (matched_auth is None and authorized_reid_on and identity_orphans and not person_crowded
+                            and not person.get("face_unknown")):  # its own face says: not registered
                         # A fresh appearance sample missing the threshold is exactly the
                         # "sometimes authorized, sometimes Unknown" flicker reported for
                         # Re-ID tracking: a track that was confirmed authorized a moment
@@ -5121,15 +5653,42 @@ def _camera_worker_loop(worker):
 
         def get_smoothed_boxes(frame_width, frame_height):
             result = []
+            now_s = time.monotonic()
             for tr in tracks:
                 # Adaptive smoothing: stabilize small detector jitter but quickly follow fast movement.
                 old_cx = (tr["x1"] + tr["x2"]) / 2.0
                 old_cy = (tr["y1"] + tr["y2"]) / 2.0
                 target_cx = (tr["target_x1"] + tr["target_x2"]) / 2.0
                 target_cy = (tr["target_y1"] + tr["target_y2"]) / 2.0
-                movement = ((target_cx - old_cx) ** 2 + (target_cy - old_cy) ** 2) ** 0.5
                 box_size = max(1.0, tr["target_x2"] - tr["target_x1"],
                                tr["target_y2"] - tr["target_y1"])
+                # Motion prediction (see BOX_PREDICT_MAX_LEAD): body boxes only get a new
+                # detection a few times a second, but are drawn ~15x a second - without
+                # this the box stood still, then jumped, and trailed a fast walker.
+                last_tgt = tr.get("_tgt")
+                if last_tgt is None or abs(target_cx - last_tgt[0]) + abs(target_cy - last_tgt[1]) > 0.5:
+                    if last_tgt is not None:
+                        dt = now_s - tr.get("_tgt_at", now_s)
+                        if 0.03 <= dt <= BOX_PREDICT_STALE_SECONDS:
+                            vx, vy = (target_cx - last_tgt[0]) / dt, (target_cy - last_tgt[1]) / dt
+                            pvx, pvy = tr.get("_vel", (0.0, 0.0))
+                            vx, vy = 0.6 * vx + 0.4 * pvx, 0.6 * vy + 0.4 * pvy
+                            if (vx * vx + vy * vy) ** 0.5 < box_size * BOX_PREDICT_MIN_SPEED:
+                                vx = vy = 0.0  # detector jitter on a standing person: don't drift
+                            tr["_vel"] = (vx, vy)
+                        else:
+                            tr["_vel"] = (0.0, 0.0)
+                    tr["_tgt"], tr["_tgt_at"] = (target_cx, target_cy), now_s
+                since = now_s - tr.get("_tgt_at", now_s)
+                if since > BOX_PREDICT_STALE_SECONDS:
+                    tr["_vel"] = (0.0, 0.0)  # no fresh detection for a while: stop extrapolating
+                vx, vy = tr.get("_vel", (0.0, 0.0))
+                if vx or vy:
+                    lead = min(since, BOX_PREDICT_MAX_LEAD)
+                    cap = box_size * BOX_PREDICT_MAX_SHIFT
+                    target_cx += max(-cap, min(cap, vx * lead))
+                    target_cy += max(-cap, min(cap, vy * lead))
+                movement = ((target_cx - old_cx) ** 2 + (target_cy - old_cy) ** 2) ** 0.5
                 if movement > box_size * 0.65:
                     pos_alpha = 0.95  # fast movement: follow the face almost immediately
                 elif movement > box_size * 0.12:
@@ -5171,8 +5730,23 @@ def _camera_worker_loop(worker):
                                "recognized_name": tr.get("recognized_name", "Unknown"),
                                "recognized_id": tr.get("recognized_id", ""),
                                "recognized_status": tr.get("recognized_status", "Unknown"),
-                               "recognized_similarity": tr.get("recognized_similarity", 0.0)})
+                               "recognized_similarity": tr.get("recognized_similarity", 0.0),
+                               "last_hit": tr.get("last_hit", 0.0)})
             return result
+
+        def dedupe_drawn_boxes(boxes):
+            """One drawn box per person: of boxes overlapping >= DRAW_DUPLICATE_IOU, keep
+            the named one (then the most recently seen). Tracking itself is unchanged -
+            this only stops the same person being drawn two or three times."""
+            def rank(b):
+                st = str(b.get("recognized_status") or "").strip().lower()
+                known = st not in ("", "unknown") and bool(str(b.get("recognized_id") or "").strip())
+                return (1 if known else 0, b.get("last_hit", 0.0))
+            kept = []
+            for b in sorted(boxes, key=rank, reverse=True):
+                if all(box_iou(b, k) < DRAW_DUPLICATE_IOU for k in kept):
+                    kept.append(b)
+            return kept
 
         hw_state = {"use_hw": VIDEO_HW_DECODE, "hw_open": False, "frames_since_open": 0}
 
@@ -5513,6 +6087,7 @@ def _camera_worker_loop(worker):
                         # the "Tracking Area" filtering done right after people_full, above.
                         filtered = []
                         outside_known_faces = []  # recognised faces OUTSIDE the ROI: identity-only, see below
+                        outside_unknown_faces = []  # clearly-unregistered faces outside the ROI
                         for face in scaled:
                             x1, y1, x2, y2 = face["x1"], face["y1"], face["x2"], face["y2"]
                             size_limit = min_face_size
@@ -5530,6 +6105,9 @@ def _camera_worker_loop(worker):
                                             and str(face.get("recognized_id") or "").strip()
                                             and str(face.get("recognized_status") or "").strip().lower() not in ("", "unknown")):
                                         outside_known_faces.append(face)
+                                    elif (face.get("recognized_band") == "unknown"
+                                          and max(x2 - x1, y2 - y1) >= OUTSIDE_FACE_MIN_PX):
+                                        outside_unknown_faces.append(face)  # clearly not registered
                                     continue
                             face["quality"] = face_quality(frame, face, polygon if area_mode != "Full Frame" else None)
                             filtered.append(face)
@@ -5541,6 +6119,10 @@ def _camera_worker_loop(worker):
                         if people_full and face_in_person is not None:
                             faceless_people = [p for p in people_full
                                                 if not any(face_in_person(f_, p) is not None for f_ in last_detections)]
+                        # FACE FIRST in the tracking area too: tell every body what its own
+                        # face says this cycle, BEFORE features get a say. A body whose face is
+                        # visible is decided by that face - features never name it.
+                        _mark_bodies_with_faces(people_full, outside_known_faces, outside_unknown_faces)
                         update_tracks(last_detections, faceless_people)
                         # TRACKING-AREA FACES: an authorized person who walks straight into the
                         # tracking area (never through the face ROI) used to stay Unknown - faces
@@ -5553,9 +6135,15 @@ def _camera_worker_loop(worker):
                             try:
                                 next_track_id = _name_bodies_from_outside_faces(
                                     outside_known_faces, people_full, tracks, frame, next_track_id,
-                                    camera_id, camera["name"], box_iou)
+                                    camera_id, camera["name"], box_iou, current_settings)
                             except Exception as of_exc:
                                 print(f"[TrackingFaces] Could not apply tracking-area face: {of_exc}")
+                        if outside_unknown_faces and people_full:
+                            try:
+                                _unname_bodies_with_unknown_faces(people_full, tracks, camera_id, box_iou,
+                                                                   current_settings, frame=frame)
+                            except Exception as uf_exc:
+                                print(f"[TrackingFaces] Could not apply unknown tracking-area face: {uf_exc}")
                         # Re-log a person who stays in view. The first event is logged once
                         # (with the confirmation / best frame); after that, an identified
                         # person who keeps standing in front of the camera is logged again
@@ -5600,11 +6188,17 @@ def _camera_worker_loop(worker):
                                 if new_ev:
                                     tr["event_id"] = new_ev
                     # Draw the smoothed, tracked coordinates on every output frame.
-                    smoothed_faces = get_smoothed_boxes(frame.shape[1], frame.shape[0])
+                    smoothed_faces = dedupe_drawn_boxes(get_smoothed_boxes(frame.shape[1], frame.shape[0]))
                     # People without a visible face (back turned, hood, mask) get a thin purple box.
                     if people_full and current_settings.get("person_boxes", "1") == "1":
                         body_tracking_on = current_settings.get("body_tracking", "0") == "1"
+                        tracked_targets = [{k: t.get("target_" + k, t[k]) for k in ("x1", "y1", "x2", "y2")}
+                                           for t in tracks]
                         for person in people_full:
+                            # Already shown by a tracked (smoothed, named) box: drawing this raw,
+                            # lower-rate detection box as well gave 2-3 boxes around one person.
+                            if any(box_iou(person, tb) >= DRAW_PERSON_COVERED_IOU for tb in tracked_targets):
+                                continue
                             # Same rule the appearance code uses: a face box inside this person box.
                             has_face = face_in_person is not None and any(
                                 face_in_person(f_, person) is not None for f_ in smoothed_faces)
@@ -5612,10 +6206,10 @@ def _camera_worker_loop(worker):
                             # worked out this faceless person's body code this cycle - give
                             # them that code's own colour and a numbered label instead of the
                             # plain "Person (no face)" every faceless box used to share.
-                            display = None if has_face else faceless_display.get(id(person))
                             if has_face:
-                                color, label = (200, 120, 150), None
-                            elif display is not None:
+                                continue  # the face's own box already shows this person
+                            display = faceless_display.get(id(person))
+                            if display is not None:
                                 color, label = display
                             elif body_tracking_on:
                                 # A code has not been assigned to this box YET this cycle (just
@@ -7451,6 +8045,27 @@ def toggle_body_reid_session_only():
         "Faceless people can also be named from long-term clothing profiles (more false Authorized labels).")
 
 
+@app.route("/admin/tracking/body-reid-direct-entry/toggle", methods=["POST"])
+@admin_required
+def toggle_body_reid_direct_entry():
+    return _toggle_setting(
+        "body_reid_direct_entry",
+        "A registered person who walks straight into the tracking area with their face covered is "
+        "recognised from their saved clothing profile (strict check, 5 matches).",
+        "Faceless people who were not seen by face this visit stay Unknown.")
+
+
+@app.route("/admin/tracking/body-profile-max-age", methods=["POST"])
+@admin_required
+def set_body_profile_max_age():
+    payload = request.get_json(silent=True) or {}
+    value = str(payload.get("hours", ""))
+    if value not in DIRECT_ENTRY_AGE_CHOICES:
+        return jsonify(ok=False, message="Choose 12, 24, 48 or 168 hours."), 400
+    save_settings({"body_profile_max_age_hours": value})
+    return jsonify(ok=True, message=f"Saved clothing profiles are trusted for {value} hours after they were saved.")
+
+
 @app.route("/admin/tracking/feature-weights", methods=["POST"])
 @admin_required
 def set_feature_weights():
@@ -7461,8 +8076,8 @@ def set_feature_weights():
     if feature_fusion is None:
         return jsonify(ok=False, message="feature_fusion.py not available."), 400
     payload = request.get_json(silent=True) or {}
-    keys = {"appearance": "fusion_weight_appearance", "body_shape": "fusion_weight_body_shape",
-            "pose": "fusion_weight_pose"}
+    keys = {"appearance": "fusion_weight_appearance", "colour": "fusion_weight_colour",
+            "body_shape": "fusion_weight_body_shape", "pose": "fusion_weight_pose"}
     values = {}
     for name, key in keys.items():
         value = str(payload.get(name, ""))
@@ -7479,7 +8094,7 @@ def set_feature_weights():
     total = sum(float(v) for k, v in values.items() if k.startswith("fusion_weight_"))
     share = {n: round(100 * float(values[k]) / total) for n, k in keys.items()}
     return jsonify(ok=True, message=(f"Saved. Effective share: clothing {share['appearance']}%, "
-                                     f"shape {share['body_shape']}%, pose {share['pose']}%; "
+                                     f"colour {share['colour']}%, shape {share['body_shape']}%, pose {share['pose']}%; "
                                      f"a box only moves when it wins by {margin}."))
 
 
@@ -7921,6 +8536,39 @@ def clear_person_appearance(person_pk):
     return redirect(url_for("edit_person", person_pk=person_pk) + "#appearance")
 
 
+@app.route("/admin/people/<int:person_pk>/profile/delete", methods=["POST"])
+@admin_required
+def delete_person_profile(person_pk):
+    """Dashboard "Delete Saved Profile": remove ALL of this person's saved body
+    profiles at once - clothing (front + back view), body shape and pose - plus the
+    in-memory current-visit profile, so nothing old keeps matching. Face photos and
+    the person record are untouched. JSON (called by fetch from the dashboard)."""
+    db = get_db()
+    person = db.execute("SELECT person_id, name FROM people WHERE id=?", (person_pk,)).fetchone()
+    if not person or not person["person_id"]:
+        return jsonify(ok=False, message="Person not found."), 404
+    pid = person["person_id"]
+    job = _VIDEO_ENROLL_JOBS.get(person_pk)
+    if job and job.get("state") in ("recording", "analyzing"):
+        return jsonify(ok=False, message="Recording is running for this person - wait until it finishes."), 409
+    removed = {}
+    for table, label in (("authorized_appearance", "appearance"), ("body_shape_features", "shape"),
+                         ("pose_features", "pose")):
+        removed[label] = db.execute(f"DELETE FROM {table} WHERE person_id=?", (pid,)).rowcount
+    db.commit()
+    invalidate_authorized_appearance_gallery()
+    invalidate_body_shape_gallery()
+    invalidate_pose_gallery()
+    with AUTHORIZED_SESSION_LOCK:
+        _authorized_session_profiles.pop(pid, None)
+    for cache in (_last_alt_persist, _last_authorized_persist, _last_continuous_profile_check):
+        cache.pop(pid, None)
+    print(f"[Profile] {pid}: saved profile deleted {removed}")
+    if not any(removed.values()):
+        return jsonify(ok=True, message=f"{person['name']} has no saved profile - nothing to delete.")
+    return jsonify(ok=True, message=f"Deleted {person['name']}'s saved profile (Appearance, Shape, Pose).")
+
+
 # ---------------------------------------------------------------------------
 # Video Capture Enrollment (Admin Dashboard -> Live View panel).
 # Grabs RAW frames from the selected camera's live worker for VIDEO_ENROLL_SECONDS
@@ -7956,6 +8604,40 @@ def _video_enroll_setting_on(camera_id, key):
 
 def _video_enroll_public(job):
     return {k: job.get(k) for k in ("state", "elapsed", "duration", "frames", "summary", "branches", "message")}
+
+
+ENROLL_VIEW_SPLIT_SIM = 0.85   # two groups of frames less alike than this = two different views
+ENROLL_VIEW_MIN_FRAMES = 3
+
+
+def _split_front_back(embeddings):
+    """Split a recording's clothing vectors into two views (e.g. front and back,
+    when the person turned around) with a small 2-means. Returns
+    (primary, alt_or_None, n_primary, n_alt). One view only when the two groups
+    are similar anyway, or one of them has too few frames. Averaging front and
+    back together - the old behaviour - gave a vector that matched NEITHER side
+    well: a back-turned person scored only ~0.5 against their own profile."""
+    import numpy as np
+    X = np.stack([v / max(float(np.linalg.norm(v)), 1e-6) for v in embeddings]).astype(np.float32)
+
+    def unit(v):
+        n = float(np.linalg.norm(v))
+        return (v / n if n > 1e-6 else v).astype(np.float32)
+
+    mean = unit(X.mean(axis=0))
+    if len(X) < 2 * ENROLL_VIEW_MIN_FRAMES:
+        return mean, None, len(X), 0
+    a = X[int(np.argmin(X @ mean))]          # the frame least like the average
+    b = X[int(np.argmin(X @ a))]             # the frame least like that one
+    for _ in range(8):
+        to_a = (X @ a) >= (X @ b)
+        if to_a.all() or (~to_a).all():
+            return mean, None, len(X), 0
+        a, b = unit(X[to_a].mean(axis=0)), unit(X[~to_a].mean(axis=0))
+    n_a, n_b = int(to_a.sum()), int((~to_a).sum())
+    if float(a @ b) >= ENROLL_VIEW_SPLIT_SIM or min(n_a, n_b) < ENROLL_VIEW_MIN_FRAMES:
+        return mean, None, len(X), 0
+    return (a, b, n_a, n_b) if n_a >= n_b else (b, a, n_b, n_a)
 
 
 def _video_enroll_analyze(frames, camera_id):
@@ -8014,7 +8696,7 @@ def _video_enroll_analyze(frames, camera_id):
                     color_samples.append(sample_clothes_person(frame, box))
                 except Exception:
                     pass
-        if shape_ok:
+        if shape_ok and not _box_is_partial(box, frame):  # cut-off boxes give a wrong shape
             try:
                 vec, q = body_shape_extractor.extract_shape_vector(box)
                 if vec is not None:
@@ -8039,14 +8721,13 @@ def _video_enroll_analyze(frames, camera_id):
 
     if app_ok:
         if embeddings:
-            avg = np.mean(np.stack(embeddings), axis=0)
-            norm = float(np.linalg.norm(avg))
-            avg = (avg / norm if norm > 1e-6 else avg).astype(np.float32)
+            primary, alt, n_primary, n_alt = _split_front_back(embeddings)
             up = low = ""
             if vote_colors is not None and color_samples:
                 up, _ = vote_colors(color_samples, "upper")
                 low, _ = vote_colors(color_samples, "lower")
-            res["appearance"] = {"ok": True, "reason": "", "vector": avg, "samples": len(embeddings),
+            res["appearance"] = {"ok": True, "reason": "", "vector": primary, "alt": alt,
+                                 "samples": len(embeddings), "n_primary": n_primary, "n_alt": n_alt,
                                  "upper": up or "", "lower": low or ""}
         else:
             res["appearance"]["reason"] = "no usable frames"
@@ -8070,16 +8751,19 @@ def _video_enroll_save(person_id, res):
     try:
         a = res["appearance"]
         if a["ok"]:
-            # Whole profile replaced: the old learned alt (back) view is dropped too.
+            # Whole profile replaced. The second view (e.g. their BACK, when they turned
+            # around during the recording) is saved as the alt view; with no second
+            # view, the old learned alt is dropped (it belonged to the old outfit).
+            alt_bytes = a["alt"].tobytes() if a.get("alt") is not None else None
             db.execute(
                 """INSERT INTO authorized_appearance(person_id, appearance_embedding, samples, updated_at,
                                                      upper_color, lower_color, appearance_embedding_alt)
-                   VALUES(?,?,?,CURRENT_TIMESTAMP,?,?,NULL)
+                   VALUES(?,?,?,CURRENT_TIMESTAMP,?,?,?)
                    ON CONFLICT(person_id) DO UPDATE SET
                      appearance_embedding=excluded.appearance_embedding, samples=excluded.samples,
                      updated_at=CURRENT_TIMESTAMP, upper_color=excluded.upper_color,
-                     lower_color=excluded.lower_color, appearance_embedding_alt=NULL""",
-                (person_id, a["vector"].tobytes(), a["samples"], a["upper"], a["lower"]))
+                     lower_color=excluded.lower_color, appearance_embedding_alt=excluded.appearance_embedding_alt""",
+                (person_id, a["vector"].tobytes(), a["samples"], a["upper"], a["lower"], alt_bytes))
             saved.append("appearance")
         s = res["shape"]
         if s["ok"]:
@@ -8148,8 +8832,10 @@ def _video_enroll_run(job, worker, person_id, camera_id):
             b = res[key]
             if b["ok"]:
                 extra = f" ({b['samples']} frames)"
-                if key == "appearance" and (b["upper"] or b["lower"]):
-                    extra = f" ({b['samples']} frames; top {b['upper'] or '?'}, bottom {b['lower'] or '?'})"
+                if key == "appearance":
+                    views = (f"front {b['n_primary']} + back {b['n_alt']} frames" if b.get("alt") is not None
+                             else f"{b['samples']} frames, ONE view only - turn around during the recording to add the back view")
+                    extra = f" ({views}; top {b['upper'] or '?'}, bottom {b['lower'] or '?'})"
                 parts.append(f"{labels[key]} ✓{extra}")
                 branches[key] = {"ok": True, "samples": b["samples"]}
             else:

@@ -155,8 +155,9 @@ html[data-theme="dark"] .lc.out{background:#3a2716!important;color:#fed7aa!impor
       {% for p in people %}{% if p['person_id'] %}<option value="{{ p['id'] }}">{{ p['name'] }} ({{ p['person_id'] }})</option>{% endif %}{% endfor %}
     </select>
     <button class="btn" type="button" id="videoEnrollBtn">Record &amp; Save Profile (10s)</button>
+    <button class="btn danger" type="button" id="profileDeleteBtn">Delete Saved Profile</button>
   </div>
-  <p class="hint" id="videoEnrollMsg">Uses the camera selected above. One person only in view, full body, for 10 seconds. Replaces this person's Appearance, Shape and Pose profiles.</p>
+  <p class="hint" id="videoEnrollMsg">Uses the camera selected above. One person only in view, whole body (head to feet), for 10 seconds: face the camera for ~5 s, then TURN AROUND slowly and show your back for ~5 s - that saves a front AND a back view, so you're recognised even when walking in back-turned. Replaces this person's Appearance, Shape and Pose profiles.</p>
 </div>
 <div class="line-count-box" id="line-counting">
   <div class="line-count-head">
@@ -1178,6 +1179,25 @@ updateCameraPreview();
       timer = setInterval(() => poll(personPk), 2000);
     } catch (e) {
       finish('Could not start: ' + e.message);
+    }
+  });
+
+  const delBtn = document.getElementById('profileDeleteBtn');
+  if (delBtn) delBtn.addEventListener('click', async () => {
+    const personPk = personSel.value;
+    if (!personPk) { out.textContent = 'Select a person first.'; return; }
+    const name = personSel.options[personSel.selectedIndex].text;
+    if (!confirm(`Delete ${name}'s saved profile (Appearance front/back, Shape, Pose)?\nFace photos are kept. This cannot be undone.`)) return;
+    delBtn.disabled = true;
+    try {
+      const r = await fetch(`/admin/people/${encodeURIComponent(personPk)}/profile/delete`,
+                            {method: 'POST', credentials: 'same-origin'});
+      const s = await r.json().catch(() => ({}));
+      out.textContent = (r.ok && s.ok ? '' : 'Could not delete: ') + (s.message || r.status);
+    } catch (e) {
+      out.textContent = 'Could not delete: ' + e.message;
+    } finally {
+      delBtn.disabled = false;
     }
   });
 })();

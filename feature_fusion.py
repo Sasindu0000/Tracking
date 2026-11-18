@@ -26,11 +26,13 @@ try:
 except Exception:
     feature_quality = None
 
-BRANCHES = ("appearance", "body_shape", "pose")
-DEFAULT_WEIGHTS = {"appearance": 0.40, "body_shape": 0.35, "pose": 0.25}
+BRANCHES = ("appearance", "colour", "body_shape", "pose")
+# appearance = OSNet clothing/body texture, colour = top/bottom clothing colour,
+# body_shape = silhouette width ratios, pose = skeleton proportions.
+DEFAULT_WEIGHTS = {"appearance": 0.40, "colour": 0.20, "body_shape": 0.20, "pose": 0.20}
 # Same spirit as cross_cam_reid's WEIGHT_CHOICES - a fixed menu of sane values,
 # so a stored setting can never be parsed into something nonsensical.
-WEIGHT_CHOICES = ("0", "0.15", "0.25", "0.35", "0.40", "0.45", "0.50")
+WEIGHT_CHOICES = ("0", "0.10", "0.15", "0.20", "0.25", "0.30", "0.35", "0.40", "0.45", "0.50", "0.60")
 
 
 def parse_weight(value, default):
@@ -51,6 +53,8 @@ def weights_from_settings(get_setting, defaults=None):
     return {
         "appearance": parse_weight(get_setting("fusion_weight_appearance", str(defaults["appearance"])),
                                     defaults["appearance"]),
+        "colour": parse_weight(get_setting("fusion_weight_colour", str(defaults["colour"])),
+                                defaults["colour"]),
         "body_shape": parse_weight(get_setting("fusion_weight_body_shape", str(defaults["body_shape"])),
                                     defaults["body_shape"]),
         "pose": parse_weight(get_setting("fusion_weight_pose", str(defaults["pose"])),
@@ -58,7 +62,7 @@ def weights_from_settings(get_setting, defaults=None):
     }
 
 
-def compute_fused_score(appearance=None, body_shape=None, pose=None, weights=None):
+def compute_fused_score(appearance=None, body_shape=None, pose=None, weights=None, colour=None):
     """(fused_score, used_weights) from up to three (score, quality) pairs.
 
     Each of `appearance`/`body_shape`/`pose` is either None (that branch did
@@ -74,7 +78,7 @@ def compute_fused_score(appearance=None, body_shape=None, pose=None, weights=Non
         return None, {}
     weights = weights or DEFAULT_WEIGHTS
     scores = {}
-    for name, value in (("appearance", appearance), ("body_shape", body_shape), ("pose", pose)):
+    for name, value in (("appearance", appearance), ("colour", colour), ("body_shape", body_shape), ("pose", pose)):
         if value is not None:
             scores[name] = value
     return feature_quality.fuse(scores, weights)

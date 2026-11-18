@@ -366,6 +366,13 @@ tbody tr:hover td{background:var(--row-hover)}
         <label class="toggle"><input type="checkbox" id="authorizedBodyReidToggle" {% if settings.authorized_body_reid|default('1')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
       <div class="row"><div><b>Body Naming: This Visit Only</b><small id="bodyReidSessionOnlyMessage">ON (recommended): a person with no visible face is only given a registered name if that person's FACE was confirmed during the current visit (last 3 minutes), and only after the same name wins 3 separate times. Stops an unknown visitor in similar clothes from being labelled as a registered person who isn't even here. OFF: older behaviour - also matches against each person's saved long-term clothing profile from earlier days (more false "Authorized" labels).</small></div>
         <label class="toggle"><input type="checkbox" id="bodyReidSessionOnlyToggle" {% if settings.body_reid_session_only|default('1')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
+      <div class="row"><div><b>Recognize Direct Entry (Face Covered)</b><small id="bodyReidDirectEntryMessage">ON (recommended): a registered person who walks straight into the tracking area with their face covered - never seen by face this visit - is still recognised from their SAVED clothing profile, under a stricter check: clothing must clear the threshold by an extra 0.05, beat every other registered person by 0.05, match 5 separate times, and the saved profile must be recent (below). Record a fresh profile with "Record &amp; Save Profile (10s)" on the Dashboard when someone changes clothes.</small></div>
+        <label class="toggle"><input type="checkbox" id="bodyReidDirectEntryToggle" {% if settings.body_reid_direct_entry|default('1')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
+      {% set _bpma = settings.body_profile_max_age_hours|default('24') %}
+      <div class="row"><div><b>Saved Clothing Profile Valid For</b><small id="bodyProfileMaxAgeMessage">How long after it was saved a clothing profile can be used to recognise someone who enters with their face covered. People change clothes, so an old profile would describe the wrong outfit.</small></div>
+        <select class="input" id="bodyProfileMaxAge" style="width:auto;min-width:170px" aria-label="Saved clothing profile valid for">
+          {% for v, label in [('12','12 hours'),('24','24 hours (recommended)'),('48','2 days'),('168','1 week')] %}<option value="{{ v }}" {% if _bpma==v %}selected{% endif %}>{{ label }}</option>{% endfor %}
+        </select></div>
       {% set _abrt = settings.authorized_body_reid_threshold|default('0.65') %}
       <div class="row"><div><b>Authorized Match Sensitivity</b><small id="authorizedBodyReidThresholdMessage">How sure a body/clothing match needs to be before a new, faceless sighting is labelled with a registered person's name. Kept stricter than "Body/Clothing Match Sensitivity" below by default, since mistaking a stranger for an authorized person is a bigger mistake than losing an anonymous box. Lower it only if a registered person isn't being picked back up when their face is briefly out of view; raise it if a different person is ever mistakenly shown with someone else's name.</small></div>
         <select class="input" id="authorizedBodyReidThreshold" style="width:auto;min-width:170px" aria-label="Authorized match sensitivity">
@@ -393,17 +400,21 @@ tbody tr:hover td{background:var(--row-hover)}
       <div class="row"><div><b>Pose Profile Learning</b><small id="poseReidMessage">{{ 'ON: building pose profiles in the background.' if settings.pose_reid|default('0')=='1' else 'OFF.' }}</small></div>
         <label class="toggle"><input type="checkbox" id="poseReidToggle" {% if settings.pose_reid|default('0')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
       {% set _wa = settings.fusion_weight_appearance|default('0.40') %}
-      {% set _wb = settings.fusion_weight_body_shape|default('0.35') %}
-      {% set _wp = settings.fusion_weight_pose|default('0.25') %}
+      {% set _wc = settings.fusion_weight_colour|default('0.20') %}
+      {% set _wb = settings.fusion_weight_body_shape|default('0.20') %}
+      {% set _wp = settings.fusion_weight_pose|default('0.20') %}
       {% set _tlm = settings.track_lock_margin|default('0.08') %}
-      <div class="row" style="align-items:flex-start"><div><b>Feature Weights &amp; Track Lock</b><small id="featureWeightsMessage">How much each feature counts. Weights are relative (they're rescaled to 100%), and a feature that can't be read this frame is skipped, not scored as 0. Clothing is the strongest signal; shape and pose help separate people dressed alike. <b>Track Lock margin</b>: a tracked box only moves to a body when that body wins by at least this much over every other candidate - otherwise it holds still for a moment instead of jumping to someone else. Higher = safer against swaps, but a box may pause more often in a crowd.</small></div>
+      {% set _wchoices = ['0','0.10','0.15','0.20','0.25','0.30','0.35','0.40','0.45','0.50','0.60'] %}
+      <div class="row" style="align-items:flex-start"><div><b>Feature Weights &amp; Track Lock</b><small id="featureWeightsMessage">When a person's FACE is not visible (e.g. in the tracking area), these four features decide who they are, together: <b>Clothing</b> (OSNet texture/silhouette), <b>Colour</b> (top/bottom colour; near shades get partial credit), <b>Body shape</b> and <b>Pose</b>. Weights are relative (rescaled to 100%); a feature that can't be read this frame is skipped, not scored as 0. When the face IS visible, the face decides. Recommended: Clothing 0.40, Colour 0.20, Shape 0.20, Pose 0.20. <b>Track Lock margin</b>: a tracked box only moves to a body when that body wins by at least this much - otherwise it holds still instead of jumping to someone else. Turn on "Re-ID Diagnostics in Console" to see each feature's score in the terminal.</small></div>
         <div style="display:grid;grid-template-columns:auto auto;gap:6px 10px;align-items:center;min-width:260px">
           <label for="fwAppearance">Clothing</label>
-          <select class="input" id="fwAppearance" style="width:auto">{% for v in ['0.15','0.25','0.35','0.40','0.45','0.50'] %}<option value="{{ v }}" {% if _wa==v %}selected{% endif %}>{{ v }}</option>{% endfor %}</select>
+          <select class="input" id="fwAppearance" style="width:auto">{% for v in _wchoices[1:] %}<option value="{{ v }}" {% if _wa==v %}selected{% endif %}>{{ v }}</option>{% endfor %}</select>
+          <label for="fwColour">Colour</label>
+          <select class="input" id="fwColour" style="width:auto">{% for v in _wchoices %}<option value="{{ v }}" {% if _wc==v %}selected{% endif %}>{{ v }}</option>{% endfor %}</select>
           <label for="fwShape">Body shape</label>
-          <select class="input" id="fwShape" style="width:auto">{% for v in ['0','0.15','0.25','0.35','0.40','0.45','0.50'] %}<option value="{{ v }}" {% if _wb==v %}selected{% endif %}>{{ v }}</option>{% endfor %}</select>
+          <select class="input" id="fwShape" style="width:auto">{% for v in _wchoices %}<option value="{{ v }}" {% if _wb==v %}selected{% endif %}>{{ v }}</option>{% endfor %}</select>
           <label for="fwPose">Pose</label>
-          <select class="input" id="fwPose" style="width:auto">{% for v in ['0','0.15','0.25','0.35','0.40','0.45','0.50'] %}<option value="{{ v }}" {% if _wp==v %}selected{% endif %}>{{ v }}</option>{% endfor %}</select>
+          <select class="input" id="fwPose" style="width:auto">{% for v in _wchoices %}<option value="{{ v }}" {% if _wp==v %}selected{% endif %}>{{ v }}</option>{% endfor %}</select>
           <label for="trackLockMargin">Track Lock margin</label>
           <select class="input" id="trackLockMargin" style="width:auto">{% for v, label in [('0.05','0.05 Loose'),('0.08','0.08 Normal'),('0.12','0.12 Strict'),('0.15','0.15 Very strict'),('0.20','0.20 Maximum')] %}<option value="{{ v }}" {% if _tlm==v %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
           <span></span><button class="btn" type="button" id="saveFeatureWeights">Save Weights</button>
@@ -805,6 +816,16 @@ tbody tr:hover td{background:var(--row-hover)}
   })();
   bindEventSwitch('reidDiagnosticsToggle','{{ url_for("toggle_reid_diagnostics") }}','reidDiagnosticsMessage','Printing Re-ID diagnostics to the server console every few seconds per camera (extraction counts, best similarity seen, threshold, bridge result) - look at the console/terminal running app.py. ON.','Printing Re-ID diagnostics to the server console every few seconds per camera (extraction counts, best similarity seen, threshold, bridge result) - look at the console/terminal running app.py. OFF.');
   bindEventSwitch('bodyShapeReidToggle','{{ url_for("toggle_body_shape_reid") }}','bodyShapeReidMessage','ON: building shape profiles in the background.','OFF.');
+  bindEventSwitch('bodyReidDirectEntryToggle','{{ url_for("toggle_body_reid_direct_entry") }}','bodyReidDirectEntryMessage','ON: registered people entering with their face covered are recognised from their saved clothing profile (strict check).','OFF: faceless people not seen by face this visit stay Unknown.');
+  (function(){
+    const sel=$('bodyProfileMaxAge'); if(!sel) return; let previous=sel.value;
+    sel.addEventListener('change',async()=>{
+      const v=sel.value; sel.disabled=true;
+      try{ const d=await postJSON('{{ url_for("set_body_profile_max_age") }}',{hours:v}); previous=v; $('bodyProfileMaxAgeMessage').textContent=d.message; }
+      catch(e){ sel.value=previous; $('bodyProfileMaxAgeMessage').textContent='Could not save: '+e.message; }
+      finally{ sel.disabled=false; }
+    });
+  })();
   bindEventSwitch('bodyReidSessionOnlyToggle','{{ url_for("toggle_body_reid_session_only") }}','bodyReidSessionOnlyMessage','ON: faceless people are only named as someone whose face was confirmed this visit, after 3 consistent matches.','OFF: faceless people can also be named from long-term clothing profiles (more false Authorized labels).');
   bindEventSwitch('poseReidToggle','{{ url_for("toggle_pose_reid") }}','poseReidMessage','ON: building pose profiles in the background.','OFF.');
   (function(){
@@ -813,7 +834,7 @@ tbody tr:hover td{background:var(--row-hover)}
       btn.disabled=true;
       try{
         const d=await postJSON('{{ url_for("set_feature_weights") }}',{
-          appearance:$('fwAppearance').value, body_shape:$('fwShape').value,
+          appearance:$('fwAppearance').value, colour:$('fwColour').value, body_shape:$('fwShape').value,
           pose:$('fwPose').value, margin:$('trackLockMargin').value});
         $('featureWeightsMessage').textContent=d.message;
       }catch(e){ $('featureWeightsMessage').textContent='Could not save: '+e.message; }
