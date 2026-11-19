@@ -61,3 +61,43 @@
   document.addEventListener('click',function(e){ document.querySelectorAll('details.ss-user[open]').forEach(function(d){ if(!d.contains(e.target)) d.removeAttribute('open'); }); });
 })();
 </script>
+{% if _role == 'admin' and user and user['role'] == 'admin' %}
+<div id="ssProfileToasts" aria-live="polite" style="position:fixed;right:16px;bottom:16px;z-index:9999;display:flex;flex-direction:column;gap:10px;max-width:min(360px,calc(100vw - 32px))"></div>
+<script>
+/* Admin notification: an authorized person's clothing profile was saved automatically
+   (new outfit / refreshed / first save). Polls /api/profile-notifications. */
+(function(){
+  var box=document.getElementById('ssProfileToasts'); if(!box) return;
+  var KEY='ssProfileNotifLast', last=null;
+  try{ last=localStorage.getItem(KEY); }catch(_){}
+  function remember(v){ last=String(v); try{ localStorage.setItem(KEY,last); }catch(_){} }
+  function toast(it,page){
+    var el=document.createElement('div');
+    el.setAttribute('role','status');
+    el.style.cssText='background:var(--surface,#fff);color:var(--text,#14213d);border:1px solid var(--line,#dbe3ef);border-left:4px solid var(--green,#16a34a);border-radius:12px;padding:12px 14px;box-shadow:0 8px 24px rgba(15,23,42,.18);font-size:13px;line-height:1.4';
+    var title=document.createElement('b'); title.textContent='👕 '+(it.label||'Profile Saved');
+    var body=document.createElement('div'); body.style.marginTop='3px';
+    body.textContent=(it.name||'')+(it.person_id?' ('+it.person_id+')':'')+(it.camera?' · '+it.camera:'')+(it.time?' · '+String(it.time).slice(11,16):'');
+    var row=document.createElement('div'); row.style.cssText='display:flex;gap:12px;margin-top:8px';
+    var view=document.createElement('a'); view.href=page+(it.person_id?'#p-'+encodeURIComponent(it.person_id):''); view.textContent='View saved profiles'; view.style.cssText='color:var(--blue,#2563eb);font-weight:600';
+    var close=document.createElement('button'); close.type='button'; close.textContent='Dismiss'; close.style.cssText='border:0;background:none;color:var(--muted,#64748b);cursor:pointer;padding:0;font:inherit';
+    close.onclick=function(){ el.remove(); };
+    row.appendChild(view); row.appendChild(close);
+    el.appendChild(title); el.appendChild(body); el.appendChild(row);
+    box.appendChild(el);
+    while(box.children.length>4) box.removeChild(box.firstChild);
+    setTimeout(function(){ el.remove(); },20000);
+  }
+  function poll(){
+    var url='/api/profile-notifications'+(last!==null?'?after='+encodeURIComponent(last):'');
+    fetch(url,{cache:'no-store',credentials:'same-origin'}).then(function(r){ return r.json(); }).then(function(d){
+      if(!d) return;
+      if(last!==null && Number(d.latest_id)<Number(last)) last=null; /* events were cleared */
+      if(last!==null) (d.items||[]).forEach(function(it){ toast(it,d.page||'/admin/saved-profiles'); });
+      remember(d.latest_id||0);
+    }).catch(function(){});
+  }
+  poll(); setInterval(function(){ if(!document.hidden) poll(); },15000);
+})();
+</script>
+{% endif %}

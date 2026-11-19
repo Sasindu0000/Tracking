@@ -10,6 +10,7 @@ import sqlite3
 import uuid
 import time
 import zlib
+import math
 from collections import deque
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -823,6 +824,25 @@ def init_db():
     # as a mismatch, only an actual named colour disagreement is.
     ensure_column(db, "authorized_appearance", "upper_color", "TEXT DEFAULT ''")
     ensure_column(db, "authorized_appearance", "lower_color", "TEXT DEFAULT ''")
+    # Small JPEG of the person at the moment this outfit was saved - shown on the
+    # admin "Saved Profiles" page so the admin can see WHICH outfit each vector is.
+    ensure_column(db, "authorized_appearance", "snapshot", "BLOB")
+    # Multiple outfits per person. authorized_appearance above holds each person's
+    # CURRENT outfit (what every older code path reads/writes); when a clean, face-
+    # confirmed sample shows a genuinely DIFFERENT outfit, the current one is moved
+    # here instead of being thrown away, so matching still recognises the person in
+    # any outfit they wore recently (see maybe_refresh_authorized_profile).
+    db.execute("""CREATE TABLE IF NOT EXISTS authorized_outfits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        person_id TEXT NOT NULL,
+        appearance_embedding BLOB NOT NULL,
+        appearance_embedding_alt BLOB,
+        upper_color TEXT DEFAULT '',
+        lower_color TEXT DEFAULT '',
+        snapshot BLOB,
+        saved_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        last_seen_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_authorized_outfits_person ON authorized_outfits(person_id)")
     # Hybrid Re-ID Branch B (body-shape): one running silhouette-ratio vector per
     # REGISTERED person, same rule as authorized_appearance above - only ever
     # written from a genuine FACE confirmation (see maybe_refresh_authorized_profile),
@@ -1025,13 +1045,24 @@ def current_user():
     return get_db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
 
 
+def _no_cookie_redirect(endpoint):
+    """Back to the login page. Right after a correct login (li=1) a missing session means
+    the browser did not keep the login cookie - say so, instead of silently showing the
+    login page again (looked like "only the login page loads" on a phone)."""
+    if request.args.get("li") == "1":
+        print(f"[Security] Login OK but no session cookie came back from {request.remote_addr} "
+              f"({request.headers.get('User-Agent', '?')[:80]}) - browser is blocking cookies")
+        return redirect(url_for(endpoint, nocookie=1))
+    return redirect(url_for(endpoint))
+
+
 def login_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
         user = current_user()
         if not user:
             session.clear()
-            return redirect(url_for("login"))
+            return _no_cookie_redirect("login")
         g.user = user
         return view(*args, **kwargs)
     return wrapped
@@ -1072,7 +1103,7 @@ def user_required(view):
         user = current_user()
         if not user:
             session.clear()
-            return redirect(url_for("login"))
+            return _no_cookie_redirect("login")
         if user["role"] == "admin":
             return redirect(url_for("admin_dashboard"))
         g.user = user
@@ -1111,7 +1142,7 @@ def admin_required(view):
         user = current_user()
         if not user:
             session.clear()
-            return redirect(url_for("admin_login"))
+            return _no_cookie_redirect("admin_login")
         if user["role"] != "admin":
             flash("Admin account ekak awashyai.", "error")
             return redirect(url_for("dashboard"))
@@ -1147,12 +1178,16 @@ def login():
         if wait:
             flash(f"Too many wrong passwords. Please wait {max(1, round(wait / 60))} minute(s) and try again.", "error")
             return render_template("login.html"), 429
-        user = get_db().execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        # Letter case ignored: a phone keyboard turns "Admin" into "admin" (or the reverse).
+        user = get_db().execute("SELECT * FROM users WHERE username=? COLLATE NOCASE "
+                                "ORDER BY username=? DESC LIMIT 1", (username, username)).fetchone()
         if user and check_password_hash(user["password_hash"], request.form.get("password", "")):
             _login_ok(username)
             session.clear()
             session["user_id"] = user["id"]
-            return redirect(url_for("admin_dashboard" if user["role"] == "admin" else "dashboard"))
+            # li=1: "just logged in" - if the next page arrives WITHOUT the session cookie,
+            # the browser refused it (private mode / cookies blocked); see _no_cookie_redirect.
+            return redirect(url_for("admin_dashboard" if user["role"] == "admin" else "dashboard", li=1))
         _login_failed(username)
         flash("Username or password invalid.", "error")
     return render_template("login.html")
@@ -1166,12 +1201,13 @@ def admin_login():
         if wait:
             flash(f"Too many wrong passwords. Please wait {max(1, round(wait / 60))} minute(s) and try again.", "error")
             return render_template("admin_login.html"), 429
-        user = get_db().execute("SELECT * FROM users WHERE username=? AND role='admin'", (username,)).fetchone()
+        user = get_db().execute("SELECT * FROM users WHERE username=? COLLATE NOCASE AND role='admin' "
+                                "ORDER BY username=? DESC LIMIT 1", (username, username)).fetchone()
         if user and check_password_hash(user["password_hash"], request.form.get("password", "")):
             _login_ok(username)
             session.clear()
             session["user_id"] = user["id"]
-            return redirect(url_for("admin_dashboard"))
+            return redirect(url_for("admin_dashboard", li=1))
         _login_failed(username)
         flash("Admin username or password invalid.", "error")
     return render_template("admin_login.html")
@@ -1343,6 +1379,30 @@ def delete_camera(camera_id):
         pass
     get_db().commit()
     flash("Camera deleted.", "success")
+    return redirect(url_for("admin_settings") + "#cameras")
+
+
+@app.route("/admin/cameras/<int:camera_id>/enabled", methods=["POST"])
+@admin_required
+def set_camera_enabled(camera_id):
+    """Enable / disable a camera without deleting it (ROI, lines and settings are kept).
+    A disabled camera has no worker: it is not opened, not retried (no RTSP timeout
+    warnings for a camera that is unplugged) and is hidden from the dashboards."""
+    db = get_db()
+    camera = db.execute("SELECT id, name FROM cameras WHERE id=?", (camera_id,)).fetchone()
+    if not camera:
+        flash("Camera not found.", "error")
+        return redirect(url_for("admin_settings") + "#cameras")
+    enable = request.form.get("enabled") == "1"
+    db.execute("UPDATE cameras SET enabled=?, status='Disconnected' WHERE id=?", (1 if enable else 0, camera_id))
+    db.commit()
+    if enable:
+        ensure_camera_worker(camera_id)
+        flash(f"Camera {camera['name']} enabled - connecting…", "success")
+    else:
+        stop_camera_worker(camera_id)
+        flash(f"Camera {camera['name']} disabled. It is no longer opened or retried; enable it again any time.", "success")
+    print(f"[CameraWorker] Camera {camera_id} ({camera['name']}) {'enabled' if enable else 'disabled'} by admin")
     return redirect(url_for("admin_settings") + "#cameras")
 
 
@@ -1570,7 +1630,7 @@ POSITION_ONLY_BRIDGE_SECONDS = 4.0
 # standing near their last known spot - without this check, the stranger's own
 # body (even though its own appearance clearly doesn't match) would silently
 # inherit the authorized identity on pure proximity.
-POSITION_BRIDGE_SANITY_SIM = 0.30
+POSITION_BRIDGE_SANITY_SIM = 0.40  # was 0.30 - let an unknown neighbour inherit a departing authorized box
 
 # Search radius for the position-only bridge above, as a multiple of the
 # track's own box size. Deliberately much tighter than the 1.8x radius the
@@ -1604,6 +1664,18 @@ FACE_TURN_MIN_SIM = 0.15  # below this the crop is junk/another thing, not a tur
 # in different clothes is still unnamed).
 FACE_COVER_KEEP_SIM = 0.60
 
+# Exit hand-off guard. An authorized person walking OUT of the frame (or the
+# tracking area) next to an unknown person used to hand their green box to that
+# unknown person: the identity was kept "by position" (orphan inheritance, the
+# weak/position-only bridges, the turn-around hold) and the only body left near
+# the spot was the stranger. Now every position-based hand-off needs the
+# stranger's CLOTHES to match the lost track's own appearance by at least
+# HANDOFF_MIN_SIM, never happens for a track that was lost at the frame edge
+# (they walked out), and never for a body whose own face is clearly unregistered
+# unless the clothes match as strongly as FACE_COVER_KEEP_SIM.
+HANDOFF_MIN_SIM = 0.50
+FRAME_EDGE_MARGIN = 0.03   # share of width/height: a box this close to the border is "at the edge"
+
 # How often (seconds) the explicit duplicate-identity merge sweep runs, inside
 # update_tracks(), per camera. This is a deliberate, independent safety net on
 # top of the per-cycle guards above (position-only nearest-owner check, the
@@ -1622,10 +1694,16 @@ DUPLICATE_MERGE_INTERVAL_SECONDS = 1.0
 # measured velocity - at most BOX_PREDICT_MAX_LEAD seconds ahead and at most
 # BOX_PREDICT_MAX_SHIFT x the box size - and stops extrapolating once no fresh
 # detection has arrived for BOX_PREDICT_STALE_SECONDS (person stopped / lost).
-BOX_PREDICT_MAX_LEAD = 0.40
-BOX_PREDICT_MAX_SHIFT = 0.60
+BOX_PREDICT_MAX_LEAD = 0.25    # was 0.40 - overshot, then got pulled back (a visible hop)
+BOX_PREDICT_MAX_SHIFT = 0.35   # was 0.60
 BOX_PREDICT_STALE_SECONDS = 0.80
 BOX_PREDICT_MIN_SPEED = 0.15   # box sizes per second; slower = jitter, not walking
+# Drawn-box stabilizer (get_smoothed_boxes):
+BOX_SIZE_HISTORY = 5           # target size = median of the last N detections (kills 1-frame spikes)
+BOX_DEADBAND = 0.02            # centre moves < 2 % of box size are ignored (jitter)
+BOX_SIZE_DEADBAND = 0.05       # size changes < 5 % are ignored
+BOX_MAX_SPEED = 4.0            # max drawn speed, box sizes per second (running ~ 2-3)
+BOX_SNAP_DISTANCE = 1.5        # target this many box sizes away = re-acquired -> snap
 
 # Drawing: two tracked boxes overlapping this much are the same person shown twice -
 # only the better one (named over Unknown, then most recently seen) is drawn.
@@ -1830,39 +1908,96 @@ def _roi_contains_point(polygon, cx, cy):
     return cv2.pointPolygonTest(polygon, (int(cx), int(cy)), False) >= 0
 
 
-def maybe_refresh_authorized_profile(person_id, appearance, camera_id, db=None,
-                                      upper_color=None, lower_color=None):
-    """Keep ONE stable clothing/body vector per registered person, refreshed only
-    when it is actually due - instead of continuously blending every sighting into a
-    drifting running average (update_authorized_appearance's old behaviour, which
-    after enough days becomes a blurry average of every outfit the person has ever
-    worn - see the AUTHORIZED_SESSION_* fix history for the full diagnosis). Only
-    ever called with a CLEAN sample (face confirmed, full body in view - see
-    _full_body_visible, checked by the caller).
+# Multiple outfits per person (see authorized_outfits). A person keeps their
+# CURRENT outfit plus up to MAX_SAVED_OUTFITS - 1 earlier ones; an older outfit not
+# seen (face-confirmed) for OUTFIT_KEEP_DAYS is forgotten automatically.
+MAX_SAVED_OUTFITS = 5
+OUTFIT_KEEP_DAYS = 30
 
-      - No profile saved yet for this person -> save this one. The very first clean
-        sample becomes the whole profile, no averaging needed.
-      - A profile already exists, it is still within its refresh window (Settings ->
-        Tracking -> "Clothing Profile Refresh"), AND this sample still looks like
-        the SAME outfit -> do nothing at all. No write, no blend, no drift -
-        unchanged clothes mean an unchanged profile.
-      - Otherwise (the refresh window has passed, or this clean sample looks like a
-        genuinely different outfit) -> REPLACE the stored vector with this one.
-        Never blend two different outfits together - a new vector always wins
-        outright, same principle as the manual enrollment feature.
+
+def _person_snapshot_jpeg(frame, person_box, height=240):
+    """Small JPEG of the person box (for the Saved Profiles page), or None."""
+    if frame is None or person_box is None or cv2 is None:
+        return None
+    try:
+        h, w = frame.shape[:2]
+        x1, y1 = max(0, int(person_box["x1"])), max(0, int(person_box["y1"]))
+        x2, y2 = min(w, int(person_box["x2"])), min(h, int(person_box["y2"]))
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            return None
+        crop = frame[y1:y2, x1:x2]
+        scale = height / float(crop.shape[0])
+        if scale < 1.0:
+            crop = cv2.resize(crop, (max(1, int(crop.shape[1] * scale)), height), interpolation=cv2.INTER_AREA)
+        ok, jpg = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        return jpg.tobytes() if ok else None
+    except Exception:
+        return None
+
+
+def _prune_outfits(db, person_id):
+    db.execute("DELETE FROM authorized_outfits WHERE person_id=? AND last_seen_at < datetime('now', ?)",
+               (person_id, f"-{OUTFIT_KEEP_DAYS} days"))
+    ids = [r[0] for r in db.execute(
+        "SELECT id FROM authorized_outfits WHERE person_id=? ORDER BY last_seen_at DESC, id DESC", (person_id,))]
+    for oid in ids[MAX_SAVED_OUTFITS - 1:]:
+        db.execute("DELETE FROM authorized_outfits WHERE id=?", (oid,))
+
+
+def _archive_current_outfit(db, person_id):
+    """Move person_id's CURRENT outfit into the saved-outfits list (kept for matching)."""
+    db.execute("""INSERT INTO authorized_outfits(person_id, appearance_embedding, appearance_embedding_alt,
+                                                 upper_color, lower_color, snapshot, saved_at, last_seen_at)
+                  SELECT person_id, appearance_embedding, appearance_embedding_alt, upper_color, lower_color,
+                         snapshot, updated_at, updated_at
+                  FROM authorized_appearance WHERE person_id=?""", (person_id,))
+    _prune_outfits(db, person_id)
+
+
+def _write_current_outfit(db, person_id, emb_bytes, alt_bytes, upper_color, lower_color, snapshot, samples=1):
+    """Make this vector person_id's CURRENT outfit. alt (back view) and snapshot are
+    written exactly as given - a new outfit must not keep the old outfit's back view."""
+    db.execute(
+        """INSERT INTO authorized_appearance(person_id, appearance_embedding, samples, updated_at,
+                                              upper_color, lower_color, appearance_embedding_alt, snapshot)
+           VALUES(?,?,?,CURRENT_TIMESTAMP,?,?,?,?)
+           ON CONFLICT(person_id) DO UPDATE SET
+             appearance_embedding=excluded.appearance_embedding, samples=excluded.samples,
+             updated_at=CURRENT_TIMESTAMP, upper_color=excluded.upper_color, lower_color=excluded.lower_color,
+             appearance_embedding_alt=excluded.appearance_embedding_alt, snapshot=excluded.snapshot""",
+        (person_id, emb_bytes, int(samples), str(upper_color or ""), str(lower_color or ""), alt_bytes, snapshot))
+
+
+def maybe_refresh_authorized_profile(person_id, appearance, camera_id, db=None,
+                                      upper_color=None, lower_color=None, snapshot=None):
+    """Keep each registered person's clothing profile up to date - automatically,
+    from CLEAN samples only (face confirmed, full body in view, not crowded - checked
+    by the caller). A person may wear several outfits in a day, so outfits are KEPT,
+    not overwritten. Returns what happened (truthy) or False:
+
+      "first"     - no profile yet: this sample becomes the current outfit.
+      False       - same outfit as the current one and still within the refresh
+                    window (Settings -> "Clothing Profile Refresh"): nothing written.
+      "refreshed" - same outfit, refresh window passed: current vector replaced.
+      "switched"  - a DIFFERENT outfit they wore before (matches a saved one): that
+                    outfit becomes current again, the previous current one is saved.
+      "new_outfit"- a genuinely new outfit: the previous current one is moved to the
+                    saved outfits (still matched), this sample becomes current.
     """
     import numpy as np
     global _authorized_appearance_gallery
     if cross_cam_reid is None or appearance is None or not person_id:
-        return
+        return False
     own_db = db if db is not None else sqlite3.connect(DB_PATH, timeout=2)
     try:
         refresh_days = authorized_profile_refresh_days(
             effective_setting(own_db, camera_id, "authorized_profile_refresh_days", "1"))
         refresh_seconds = refresh_days * 86400.0
+        emb_bytes = np.asarray(appearance, dtype=np.float32).tobytes()
         row = own_db.execute(
-            "SELECT appearance_embedding, updated_at FROM authorized_appearance WHERE person_id=?",
-            (person_id,)).fetchone()
+            "SELECT appearance_embedding, updated_at, appearance_embedding_alt, snapshot "
+            "FROM authorized_appearance WHERE person_id=?", (person_id,)).fetchone()
+        result = "first"
         if row is not None and row[0]:
             stored = _norm_vec(np.frombuffer(row[0], dtype=np.float32))
             age_seconds = None
@@ -1876,27 +2011,54 @@ def maybe_refresh_authorized_profile(person_id, appearance, camera_id, db=None,
             still_fresh = age_seconds is not None and age_seconds < refresh_seconds
             if same_outfit and still_fresh:
                 return False  # nothing changed - leave the saved profile exactly as it is
-        emb_bytes = np.asarray(appearance, dtype=np.float32).tobytes()
-        own_db.execute(
-            """INSERT INTO authorized_appearance(person_id, appearance_embedding, samples, updated_at,
-                                                  upper_color, lower_color)
-               VALUES(?,?,1,CURRENT_TIMESTAMP,?,?)
-               ON CONFLICT(person_id) DO UPDATE SET
-                 appearance_embedding=excluded.appearance_embedding,
-                 samples=1, updated_at=CURRENT_TIMESTAMP,
-                 upper_color=excluded.upper_color, lower_color=excluded.lower_color""",
-            (person_id, emb_bytes, str(upper_color or ""), str(lower_color or "")))
+            if same_outfit:
+                # Same clothes, just due for a refresh: keep its back view and photo.
+                _write_current_outfit(own_db, person_id, emb_bytes, row[2], upper_color, lower_color,
+                                      snapshot or row[3])
+                result = "refreshed"
+            else:
+                # A different outfit. One they already wore (a saved one)?
+                best_id, best_sim = None, 0.0
+                for oid, blob in own_db.execute(
+                        "SELECT id, appearance_embedding FROM authorized_outfits WHERE person_id=?", (person_id,)):
+                    vec = _norm_vec(np.frombuffer(blob, dtype=np.float32)) if blob else None
+                    if vec is None:
+                        continue
+                    sim = cross_cam_reid.cosine(vec, appearance)
+                    if sim > best_sim:
+                        best_id, best_sim = oid, sim
+                if best_id is not None and best_sim >= AUTHORIZED_PROFILE_SAME_OUTFIT_THRESHOLD:
+                    old = own_db.execute(
+                        "SELECT appearance_embedding_alt, upper_color, lower_color, snapshot "
+                        "FROM authorized_outfits WHERE id=?", (best_id,)).fetchone()
+                    own_db.execute("DELETE FROM authorized_outfits WHERE id=?", (best_id,))
+                    _archive_current_outfit(own_db, person_id)
+                    _write_current_outfit(own_db, person_id, emb_bytes, old[0], upper_color or old[1],
+                                          lower_color or old[2], snapshot or old[3])
+                    result = "switched"
+                else:
+                    _archive_current_outfit(own_db, person_id)
+                    _write_current_outfit(own_db, person_id, emb_bytes, None, upper_color, lower_color, snapshot)
+                    result = "new_outfit"
+        else:
+            _write_current_outfit(own_db, person_id, emb_bytes, None, upper_color, lower_color, snapshot)
         if db is None:
             own_db.commit()
         with AUTHORIZED_APPEARANCE_LOCK:
-            _authorized_appearance_gallery = None  # reload on next match - picks up the fresh vector
-        return True  # a real save/replace happened - caller may want to log this (see _log_profile_saved_event)
+            _authorized_appearance_gallery = None  # reload on next match - picks up the change
+        print(f"[AuthorizedReID] {person_id}: clothing profile {result}")
+        return result
     except sqlite3.Error as exc:
         print(f"[AuthorizedReID] Could not refresh appearance profile for {person_id}: {exc}")
         return False
     finally:
         if db is None:
             own_db.close()
+
+
+# Event label for each kind of automatic save (Events page + the admin toast).
+PROFILE_SAVE_LABELS = {"first": "Profile Saved", "refreshed": "Profile Refreshed",
+                       "switched": "Outfit Switched", "new_outfit": "New Outfit Saved"}
 
 
 BODY_SHAPE_PROFILE_LOCK = __import__("threading").Lock()
@@ -2149,9 +2311,11 @@ def _learn_profile_continuously(camera_id, det, person_box, polygon, appearance,
             except Exception:
                 pass
         saved = maybe_refresh_authorized_profile(person_id, appearance, camera_id, db=own_db,
-                                                  upper_color=upper_color, lower_color=lower_color)
+                                                  upper_color=upper_color, lower_color=lower_color,
+                                                  snapshot=_person_snapshot_jpeg(frame, person_box))
         if saved:
-            _log_profile_saved_event(camera_id, camera_name, person_id, det.get("recognized_name", person_name), db=own_db)
+            _log_profile_saved_event(camera_id, camera_name, person_id, det.get("recognized_name", person_name),
+                                      db=own_db, label=PROFILE_SAVE_LABELS.get(saved, "Profile Saved"))
         # Hybrid Re-ID Branch B - entirely optional, off by default (see the
         # "body_shape_reid" setting), and never allowed to affect the existing
         # appearance-profile save above even if it fails.
@@ -2262,8 +2426,60 @@ def _load_authorized_appearance_gallery(db):
             gallery[person_id] = {"appearance": vec, "appearance_alt": alt_vec,
                                    "upper_color": str(upper_color or ""), "lower_color": str(lower_color or ""),
                                    "age_hours": float(age_hours) if age_hours is not None else 1e9,
-                                   "loaded_at": time.monotonic()}
+                                   "loaded_at": time.monotonic(), "outfits": []}
+    # Earlier outfits (see authorized_outfits) - matched exactly like the current one,
+    # each with its own colours and age. Read through _gallery_variants().
+    try:
+        outfit_rows = db.execute(
+            """SELECT o.id, o.person_id, o.appearance_embedding, o.appearance_embedding_alt,
+                      o.upper_color, o.lower_color, (julianday('now') - julianday(o.last_seen_at)) * 24.0
+               FROM authorized_outfits o JOIN people p ON p.person_id = o.person_id
+               ORDER BY o.last_seen_at DESC""").fetchall()
+    except sqlite3.Error:
+        outfit_rows = []
+    for oid, person_id, blob, alt_blob, upper_color, lower_color, age_hours in outfit_rows:
+        vec = _norm_vec(np.frombuffer(blob, dtype=np.float32)) if blob else None
+        if not person_id or vec is None:
+            continue
+        variant = {"appearance": vec,
+                   "appearance_alt": _norm_vec(np.frombuffer(alt_blob, dtype=np.float32)) if alt_blob else None,
+                   "upper_color": str(upper_color or ""), "lower_color": str(lower_color or ""),
+                   "age_hours": float(age_hours) if age_hours is not None else 1e9,
+                   "loaded_at": time.monotonic(), "outfit_id": oid}
+        if person_id in gallery:
+            gallery[person_id]["outfits"].append(variant)
+        else:
+            gallery[person_id] = dict(variant, outfits=[])  # no current outfit: newest saved one stands in
     return gallery
+
+
+def _gallery_variants(entry):
+    """Every saved outfit of one gallery entry: the current one first, then earlier ones."""
+    if not entry or entry.get("appearance") is None:
+        return []
+    return [entry] + list(entry.get("outfits") or [])
+
+
+def _variant_age_hours(variant, now=None):
+    now = time.monotonic() if now is None else now
+    return variant.get("age_hours", 1e9) + (now - variant.get("loaded_at", now)) / 3600.0
+
+
+def _best_outfit_match(entry, appearance, max_age=None):
+    """(similarity, outfit) of the person's saved outfit (front or back view) closest
+    to `appearance`; outfits older than max_age hours are skipped. (-1.0, None) if none."""
+    best_sim, best_v = -1.0, None
+    if cross_cam_reid is None or appearance is None:
+        return best_sim, best_v
+    now = time.monotonic()
+    for v in _gallery_variants(entry):
+        if max_age is not None and _variant_age_hours(v, now) > max_age:
+            continue
+        sims = [cross_cam_reid.cosine(x, appearance) for x in (v.get("appearance"), v.get("appearance_alt"))
+                if x is not None]
+        if sims and max(sims) > best_sim:
+            best_sim, best_v = max(sims), v
+    return best_sim, best_v
 
 
 def invalidate_authorized_appearance_gallery():
@@ -2353,17 +2569,11 @@ def match_authorized_appearance(appearance, threshold):
                 _authorized_appearance_gallery = {}
         best_id, best_sim, best_entry = None, 0.0, None
         for pid, entry in _authorized_appearance_gallery.items():
-            sim = cross_cam_reid.cosine(entry["appearance"], appearance)
-            # A second ("alt") view, e.g. this person's BACK, learned opportunistically
-            # while their identity was already certain from an earlier face confirmation
-            # this visit (see maybe_learn_alt_view) - checked too, so someone who walks
-            # in already back-turned, face never visible at all, can still match on a
-            # day their primary (front) profile alone would have missed them.
-            alt = entry.get("appearance_alt")
-            if alt is not None:
-                sim = max(sim, cross_cam_reid.cosine(alt, appearance))
-            if sim > best_sim:
-                best_id, best_sim, best_entry = pid, sim, entry
+            # Every saved outfit (current + earlier ones), each with its front and its
+            # second ("alt", e.g. BACK) view - see _best_outfit_match.
+            sim, variant = _best_outfit_match(entry, appearance)
+            if variant is not None and sim > best_sim:
+                best_id, best_sim, best_entry = pid, sim, variant
     if best_id is None or best_sim < float(threshold):
         return None
     try:
@@ -2719,11 +2929,10 @@ def match_authorized_direct_entry(appearance, threshold, settings):
                 _authorized_appearance_gallery = {}
         scored = []
         for pid, entry in _authorized_appearance_gallery.items():
-            sim = cross_cam_reid.cosine(entry["appearance"], appearance)
-            if entry.get("appearance_alt") is not None:
-                sim = max(sim, cross_cam_reid.cosine(entry["appearance_alt"], appearance))
-            age = entry.get("age_hours", 1e9) + (time.monotonic() - entry.get("loaded_at", time.monotonic())) / 3600.0
-            scored.append((sim, pid, entry, age))
+            sim, variant = _best_outfit_match(entry, appearance, max_age=max_age)  # recent outfits only
+            if variant is None:
+                continue
+            scored.append((sim, pid, variant, _variant_age_hours(variant)))
     if not scored:
         return None
     scored.sort(key=lambda t: t[0], reverse=True)
@@ -2874,28 +3083,17 @@ def identify_by_features(appearance, threshold, frame, person_box, settings, cam
     for pid in set(gallery) | set(sessions):
         entry = gallery.get(pid, {})
         in_visit = pid in sessions
-        age = entry.get("age_hours", 1e9) + (now - entry.get("loaded_at", now)) / 3600.0
+        # Every saved outfit (current + earlier ones the person wore recently) is a
+        # candidate; outside a visit only outfits recent enough to vouch for today.
+        variants = _gallery_variants(entry)
         if not in_visit:
-            if not entry or not (direct_on or not session_only):
+            if not variants or not (direct_on or not session_only):
                 continue
-            if session_only and age > max_age:
-                continue  # saved outfit too old to vouch for today's clothes
-        sims = []
-        if in_visit:
-            sims.append(cross_cam_reid.cosine(sessions[pid], appearance))
-        for key in ("appearance", "appearance_alt"):
-            if entry.get(key) is not None:
-                sims.append(cross_cam_reid.cosine(entry[key], appearance))
-        if not sims:
-            continue
-        app_sim = max(0.0, max(sims))
-        colour = _colour_similarity(live_upper, live_lower, entry.get("upper_color"), entry.get("lower_color"))
-        top = _colour_part_similarity(live_upper, entry.get("upper_color"))
-        if top is not None and top < TOP_COLOUR_VETO:
-            # The shirt is clearly a different colour (light blue vs navy, white vs
-            # navy). OSNet sees "blue shirt + dark trousers" as nearly the same - a
-            # different man in a light-blue shirt scored 0.76 on clothing alone.
-            continue
+            if session_only:
+                variants = [v for v in variants if _variant_age_hours(v, now) <= max_age]
+                if not variants:
+                    continue  # every saved outfit is too old to vouch for today's clothes
+        session_sim = cross_cam_reid.cosine(sessions[pid], appearance) if in_visit else None
         shape_e = pose_e = None
         if live_shape[0] is not None:
             stored = _load_one_body_shape_vector(pid)
@@ -2905,27 +3103,47 @@ def identify_by_features(appearance, threshold, frame, person_box, settings, cam
             stored = _load_one_pose_vector(pid)
             if stored is not None:
                 pose_e = (pose_feature_extractor.similarity(stored, live_pose[0]), live_pose[1])
-        colour_e = (colour, 1.0) if colour is not None else None
-        fused_all, _ = feature_fusion.compute_fused_score(
-            appearance=(app_sim, 1.0), colour=colour_e, body_shape=shape_e, pose=pose_e, weights=weights)
-        fused_cc, _ = feature_fusion.compute_fused_score(
-            appearance=(app_sim, 1.0), colour=colour_e, weights=weights)
-        if fused_all is None and fused_cc is None:
-            continue
-        # Shape/pose may RAISE the score but never lower a good clothing+colour match:
-        # live they often read 0.00 for the right person (body cut off, close to the
-        # camera, mid-stride), which is a bad reading - not evidence of someone else.
-        fused = max(v for v in (fused_all, fused_cc) if v is not None)
-        # ...but they may still VETO, when both are good-quality readings that clearly
-        # say "different body" and clothing on its own is only borderline.
-        if (shape_e is not None and pose_e is not None
-                and shape_e[1] >= BODY_VETO_MIN_QUALITY and pose_e[1] >= BODY_VETO_MIN_QUALITY
-                and shape_e[0] < BODY_VETO_LEVEL and pose_e[0] < BODY_VETO_LEVEL
-                and app_sim < float(threshold) + BODY_VETO_CLOTHING_OVERRIDE):
-            continue
-        results.append({"pid": pid, "fused": fused, "app": app_sim, "colour": colour,
-                        "shape": shape_e[0] if shape_e else None, "pose": pose_e[0] if pose_e else None,
-                        "in_visit": in_visit})
+        best_r = None
+        for v in (variants or [{}]):
+            sims = [session_sim] if session_sim is not None else []
+            for key in ("appearance", "appearance_alt"):
+                if v.get(key) is not None:
+                    sims.append(cross_cam_reid.cosine(v[key], appearance))
+            if not sims:
+                continue
+            app_sim = max(0.0, max(sims))
+            colour = _colour_similarity(live_upper, live_lower, v.get("upper_color"), v.get("lower_color"))
+            top = _colour_part_similarity(live_upper, v.get("upper_color"))
+            if top is not None and top < TOP_COLOUR_VETO:
+                # The shirt is clearly a different colour from THIS outfit (light blue vs
+                # navy, white vs navy). OSNet sees "blue shirt + dark trousers" as nearly
+                # the same - a different man in a light-blue shirt scored 0.76 on clothing.
+                continue
+            colour_e = (colour, 1.0) if colour is not None else None
+            fused_all, _ = feature_fusion.compute_fused_score(
+                appearance=(app_sim, 1.0), colour=colour_e, body_shape=shape_e, pose=pose_e, weights=weights)
+            fused_cc, _ = feature_fusion.compute_fused_score(
+                appearance=(app_sim, 1.0), colour=colour_e, weights=weights)
+            if fused_all is None and fused_cc is None:
+                continue
+            # Shape/pose may RAISE the score but never lower a good clothing+colour match:
+            # live they often read 0.00 for the right person (body cut off, close to the
+            # camera, mid-stride), which is a bad reading - not evidence of someone else.
+            fused = max(x for x in (fused_all, fused_cc) if x is not None)
+            # ...but they may still VETO, when both are good-quality readings that clearly
+            # say "different body" and clothing on its own is only borderline.
+            if (shape_e is not None and pose_e is not None
+                    and shape_e[1] >= BODY_VETO_MIN_QUALITY and pose_e[1] >= BODY_VETO_MIN_QUALITY
+                    and shape_e[0] < BODY_VETO_LEVEL and pose_e[0] < BODY_VETO_LEVEL
+                    and app_sim < float(threshold) + BODY_VETO_CLOTHING_OVERRIDE):
+                continue
+            r = {"pid": pid, "fused": fused, "app": app_sim, "colour": colour,
+                 "shape": shape_e[0] if shape_e else None, "pose": pose_e[0] if pose_e else None,
+                 "in_visit": in_visit}
+            if best_r is None or r["fused"] > best_r["fused"]:
+                best_r = r  # one result per person: their best-matching outfit
+        if best_r is not None:
+            results.append(best_r)
     if not results:
         return None
     results.sort(key=lambda r: r["fused"], reverse=True)
@@ -3908,18 +4126,16 @@ def _name_bodies_from_outside_faces(faces, bodies, tracks, frame, next_track_id,
         if cross_cam_reid is not None and frame is not None:
             with AUTHORIZED_APPEARANCE_LOCK:
                 entry = (_authorized_appearance_gallery or {}).get(pid)
-            if entry is not None:
-                age = entry.get("age_hours", 1e9) + (now - entry.get("loaded_at", now)) / 3600.0
-                if age <= _direct_entry_max_age(settings):
-                    try:
-                        live = cross_cam_reid.extract_embedding_from_box(frame, body)
-                        if live is not None:
-                            app_sim = max(cross_cam_reid.cosine(v, live) for v in
-                                          (entry["appearance"], entry.get("appearance_alt")) if v is not None)
-                            if app_sim < OUTSIDE_FACE_CLOTHING_FLOOR:
-                                continue
-                    except Exception:
-                        pass
+            max_age = _direct_entry_max_age(settings)
+            if entry is not None and any(_variant_age_hours(v, now) <= max_age for v in _gallery_variants(entry)):
+                try:
+                    live = cross_cam_reid.extract_embedding_from_box(frame, body)
+                    if live is not None:
+                        app_sim, _ = _best_outfit_match(entry, live, max_age=max_age)  # any recent outfit
+                        if app_sim < OUTSIDE_FACE_CLOTHING_FLOOR:
+                            continue
+                except Exception:
+                    pass
         vote_key = (camera_id, int((body["x1"] + body["x2"]) / 80), int((body["y1"] + body["y2"]) / 80), pid)
         hits = _outside_face_votes.get(vote_key, (0, 0.0))[0] + 1
         _outside_face_votes[vote_key] = (hits, now)
@@ -4035,6 +4251,85 @@ def _take_turned_view(tr, person, appearance, frame, camera_id, settings=None):
                 pass
     if first and (settings or {}).get("reid_diagnostics", "0") == "1":
         print(f"[TurnHold] cam {camera_id}: {pid} turned away - back view learned, box kept on them")
+
+
+def _box_at_frame_edge(box, frame):
+    """True when the box touches (or nearly touches) the left/right/top/bottom of the frame."""
+    if box is None or frame is None:
+        return False
+    h, w = frame.shape[:2]
+    mx, my = w * FRAME_EDGE_MARGIN, h * FRAME_EDGE_MARGIN
+    return box["x1"] <= mx or box["y1"] <= my or box["x2"] >= w - mx or box["y2"] >= h - my
+
+
+def _track_target_box(tr):
+    return {k: tr.get("target_" + k, tr[k]) for k in ("x1", "y1", "x2", "y2")}
+
+
+def _handoff_ok(tr, person, sim, frame):
+    """May an already-named track be carried onto this body WITHOUT a genuine match
+    (sim < min_sim)? See HANDOFF_MIN_SIM. `sim` is the body's clothing similarity to
+    the track's own appearance (None = no sample this cycle)."""
+    if _box_at_frame_edge(_track_target_box(tr), frame):
+        return False  # they were walking out - whoever is left near the spot is someone else
+    if sim is None or sim < HANDOFF_MIN_SIM:
+        return False
+    if person.get("face_unknown") and sim < FACE_COVER_KEEP_SIM:
+        return False
+    return True
+
+
+def _plain_iou(a, b):
+    ix = max(0.0, min(a["x2"], b["x2"]) - max(a["x1"], b["x1"]))
+    iy = max(0.0, min(a["y2"], b["y2"]) - max(a["y1"], b["y1"]))
+    inter = ix * iy
+    union = (max(0.0, a["x2"] - a["x1"]) * max(0.0, a["y2"] - a["y1"])
+             + max(0.0, b["x2"] - b["x1"]) * max(0.0, b["y2"] - b["y1"]) - inter)
+    return inter / union if union > 0 else 0.0
+
+
+def _is_track_jump(ti, tr, old, person, tracks):
+    """True when moving track `ti` onto `person` would be a JUMP onto someone else's
+    body rather than following its own: the body does not overlap the track's last
+    box AND either (a) another live track is already sitting on that body, or (b) its
+    size is wildly different a moment later (a close-up person can't become a small
+    far-away one in a third of a second). A close-up authorized person leaving the
+    tracking area had a box so big that the seated unknown person across the room
+    fell inside its search radius - and similar blue shirts cleared the clothing
+    threshold - so the green box jumped onto them."""
+    if _plain_iou(old, person) >= 0.10:
+        return False
+    for tj, other in enumerate(tracks):
+        if tj != ti and other.get("missed", 0) == 0 and _plain_iou(_track_target_box(other), person) >= 0.50:
+            return True
+    oh = max(1.0, old["y2"] - old["y1"])
+    ph = max(1.0, person["y2"] - person["y1"])
+    if time.monotonic() - tr.get("last_hit", 0.0) < 1.0 and not (0.5 <= ph / oh <= 2.0):
+        return True
+    return False
+
+
+def _note_coexisting_identities(tracks):
+    """Each Unknown track remembers which named people were visible AT THE SAME TIME
+    elsewhere in the frame. Two people seen together are two different people, so
+    such a track can never later be named as one of them from clothing alone (the
+    seated unknown person in a similar shirt became the authorized person the moment
+    that person walked away)."""
+    live_known = []
+    for t in tracks:
+        pid = str(t.get("recognized_id") or "").strip()
+        if pid and str(t.get("recognized_status") or "").strip().lower() not in ("", "unknown") \
+                and t.get("missed", 0) == 0:
+            live_known.append((pid, _track_target_box(t)))
+    if not live_known:
+        return
+    for t in tracks:
+        if str(t.get("recognized_id") or "").strip() or t.get("missed", 0) != 0:
+            continue
+        box = _track_target_box(t)
+        for pid, kbox in live_known:
+            if _plain_iou(box, kbox) < 0.20:  # a separate body, not a duplicate box on the same person
+                t.setdefault("coexisted_with", set()).add(pid)
 
 
 def _face_turn_ok(tr, person, sim):
@@ -4328,10 +4623,13 @@ def record_recognition_event(camera_id, camera_name, face, frame=None, frame_his
                                         lower_color = (color_sample.get("lower") or {}).get("name")
                                     except Exception:
                                         pass
-                                saved = maybe_refresh_authorized_profile(person_id, appearance, camera_id, db=db,
-                                                                          upper_color=upper_color, lower_color=lower_color)
+                                saved = maybe_refresh_authorized_profile(
+                                    person_id, appearance, camera_id, db=db,
+                                    upper_color=upper_color, lower_color=lower_color,
+                                    snapshot=_person_snapshot_jpeg(frame, person_box))
                                 if saved:
-                                    _log_profile_saved_event(camera_id, camera_name, person_id, person_name, db=db)
+                                    _log_profile_saved_event(camera_id, camera_name, person_id, person_name, db=db,
+                                                              label=PROFILE_SAVE_LABELS.get(saved, "Profile Saved"))
                 except Exception as ap_exc:
                     print(f"[AuthorizedReID] Could not update appearance profile for {person_id}: {ap_exc}")
             return event_id
@@ -4901,12 +5199,20 @@ def _camera_worker_loop(worker):
                         distance = ((pcx - ocx) ** 2 + (pcy - ocy) ** 2) ** 0.5
                         if distance > max(ow, oh, pw, ph) * 1.8:
                             continue
+                        if _is_track_jump(ti, tr, old, person, tracks):
+                            continue  # not this track's body - see _is_track_jump
                         sim = _track_view_sim(tr, appearance)
                         best_seen_sim = max(best_seen_sim, sim)
                         if sim >= min_sim:
                             fpairs.append((sim, ti, pi))
                             continue
-                        if _face_turn_ok(tr, person, sim):
+                        # A turn happens on the spot: the body must still sit on the track's own
+                        # box (not a neighbour a step away), with no unregistered face of its own,
+                        # and not while the track is walking out at the frame edge.
+                        turned_in_place = (box_iou(old, person) >= 0.45 and 0.7 <= ph / oh <= 1.4
+                                           and not person.get("face_unknown")
+                                           and not _box_at_frame_edge(old, frame))
+                        if turned_in_place and _face_turn_ok(tr, person, sim):
                             # Face confirmed seconds ago, now turned away. Accept only if this is
                             # the ONLY body around the spot and no other tracked person is closer.
                             radius = max(ow, oh) * 1.8
@@ -4980,7 +5286,7 @@ def _camera_worker_loop(worker):
                                     other_d = min((((pcx - ox) ** 2 + (pcy - oy) ** 2) ** 0.5
                                                    for tj, (ox, oy) in enumerate(_fb_centers) if tj != ti),
                                                   default=float("inf"))
-                                    if (recent and sim >= POSITION_BRIDGE_SANITY_SIM and other_d >= distance
+                                    if (recent and _handoff_ok(tr, person, sim, frame) and other_d >= distance
                                             and not person.get("crowded")):
                                         fpairs.append((sim, ti, pi))
                                         weak_fpairs.add((ti, pi))
@@ -4988,7 +5294,8 @@ def _camera_worker_loop(worker):
                             if has_id:
                                 if matched_auth["person_id"] == tr.get("recognized_id"):
                                     fpairs.append((max(sim, matched_auth["similarity"]), ti, pi))
-                            elif matched_auth["person_id"] not in _cycle_claimed_ids:
+                            elif (matched_auth["person_id"] not in _cycle_claimed_ids
+                                  and matched_auth["person_id"] not in tr.get("coexisted_with", ())):
                                 # BODY_REID_RETRY_SECONDS multi-frame consistency check: this
                                 # track was created Unknown/B-code because its FIRST sample
                                 # missed the threshold, but a LATER sample (this cycle) clears
@@ -5055,6 +5362,8 @@ def _camera_worker_loop(worker):
                             camera_id=camera_id, current_settings=current_settings, for_naming=True)
                         if not _vote_authorized(tr, matched_auth):
                             matched_auth = None  # not yet won enough separate times - stays Unknown
+                        if matched_auth is not None and matched_auth["person_id"] in tr.get("coexisted_with", ()):
+                            matched_auth = None  # seen at the SAME time as that person: can't be them
                         if matched_auth is not None and matched_auth["person_id"] not in _cycle_claimed_ids:
                             tr["recognized_name"] = matched_auth["name"]
                             tr["recognized_id"] = matched_auth["person_id"]
@@ -5174,10 +5483,17 @@ def _camera_worker_loop(worker):
                         looks_partial = (pph < 1.5 * ppw) or (
                             fh_frame is not None and (person["y2"] >= fh_frame - 2 or person["y1"] <= 2))
                         cand_appearance = person_appearance.get(pi)
-                        if not looks_partial and cand_appearance is not None and tr.get("appearance") is not None:
-                            cand_sim = _track_view_sim(tr, cand_appearance)
-                            if cand_sim < POSITION_BRIDGE_SANITY_SIM:
-                                continue
+                        cand_sim = (_track_view_sim(tr, cand_appearance)
+                                    if cand_appearance is not None and tr.get("appearance") is not None else None)
+                        # Exit hand-off guard (see HANDOFF_MIN_SIM): a track that was at the frame
+                        # edge (walking out) only continues onto ITS OWN cut-off body - one sitting
+                        # on its last box - never onto whoever else is standing near the spot.
+                        if _box_at_frame_edge(old, frame) and box_iou(old, person) < 0.40:
+                            continue
+                        if person.get("face_unknown") and (cand_sim is None or cand_sim < FACE_COVER_KEEP_SIM):
+                            continue  # its own face says "not registered" and the clothes don't vouch
+                        if not looks_partial and cand_sim is not None and cand_sim < POSITION_BRIDGE_SANITY_SIM:
+                            continue
                         best_pi = pi
                         break
                     if best_pi is None:
@@ -5455,6 +5771,14 @@ def _camera_worker_loop(worker):
                         for orphan in identity_orphans:
                             if orphan["person_id"] in claimed_identity_ids:
                                 continue
+                            if orphan.get("at_edge"):
+                                continue  # they walked out of the frame - this is someone else
+                            if any(_plain_iou(person, ob) >= 0.30 for ob in orphan.get("others", ())):
+                                continue  # this body was already someone else, seen alongside them
+                            # Position alone handed a departing authorized identity to the
+                            # unknown person standing next to them: the clothes must match too.
+                            if orphan.get("appearance") is None or _track_view_sim(orphan, appearance) < HANDOFF_MIN_SIM:
+                                continue
                             odist = ((orphan["cx"] - pcx) ** 2 + (orphan["cy"] - pcy) ** 2) ** 0.5
                             if odist > max(psize, orphan["size"]) * 1.8:
                                 continue
@@ -5578,6 +5902,14 @@ def _camera_worker_loop(worker):
                     status_l = str(tr.get("recognized_status") or "").strip().lower()
                     if rid and status_l not in ("", "unknown"):
                         identity_orphans.append({
+                            # Clothes + "walked out" flag: the replacement box must look like this
+                            # person, and nobody inherits from someone who left the frame.
+                            "appearance": tr.get("appearance"), "appearance_back": tr.get("appearance_back"),
+                            "at_edge": _box_at_frame_edge(_track_target_box(tr), frame),
+                            # Where the OTHER people were when this one was lost: a body sitting
+                            # there later is one of them, never this identity's replacement.
+                            "others": [_track_target_box(t) for t in tracks
+                                       if t is not tr and t.get("missed", 0) <= 1],
                             "person_id": rid, "name": tr.get("recognized_name", "Unknown"),
                             "status": tr.get("recognized_status", "Unknown"),
                             "similarity": float(tr.get("recognized_similarity", 0.0)),
@@ -5610,6 +5942,7 @@ def _camera_worker_loop(worker):
                         continue
                     finalize_pending(tr)
             tracks = [tr for tr in tracks if tr["missed"] <= 2]
+            _note_coexisting_identities(tracks)
 
             # DUPLICATE_MERGE_INTERVAL_SECONDS safety net: see the constant's comment.
             now_dup = time.monotonic()
@@ -5652,69 +5985,131 @@ def _camera_worker_loop(worker):
                     tracks = [tr for tr in tracks if id(tr) not in dropped_ids]
 
         def get_smoothed_boxes(frame_width, frame_height):
+            # Display-only smoothing (tracking/matching still use the raw target box).
+            # Why boxes used to "jump around":
+            #   1. one bad detection (arm stretched out, legs cut off, someone passing
+            #      in front) changed the box size/centre for a frame -> drawn 58-95 %
+            #      of the way straight away;
+            #   2. motion prediction overshot, then the next detection pulled it back;
+            #   3. the per-frame alpha did not depend on frame timing, so a late frame
+            #      made a big step.
+            # Now: the target SIZE is the median of the last BOX_SIZE_HISTORY detections,
+            # tiny changes inside a dead-band are ignored, easing is time-based (same
+            # feel at any FPS), the per-frame step is speed-capped, and only a real
+            # re-acquire far away (> BOX_SNAP_DISTANCE box sizes) snaps instantly.
             result = []
             now_s = time.monotonic()
             for tr in tracks:
-                # Adaptive smoothing: stabilize small detector jitter but quickly follow fast movement.
                 old_cx = (tr["x1"] + tr["x2"]) / 2.0
                 old_cy = (tr["y1"] + tr["y2"]) / 2.0
+                old_w = max(1.0, tr["x2"] - tr["x1"])
+                old_h = max(1.0, tr["y2"] - tr["y1"])
+                raw_w = max(1.0, tr["target_x2"] - tr["target_x1"])
+                raw_h = max(1.0, tr["target_y2"] - tr["target_y1"])
                 target_cx = (tr["target_x1"] + tr["target_x2"]) / 2.0
                 target_cy = (tr["target_y1"] + tr["target_y2"]) / 2.0
-                box_size = max(1.0, tr["target_x2"] - tr["target_x1"],
-                               tr["target_y2"] - tr["target_y1"])
-                # Motion prediction (see BOX_PREDICT_MAX_LEAD): body boxes only get a new
-                # detection a few times a second, but are drawn ~15x a second - without
-                # this the box stood still, then jumped, and trailed a fast walker.
+                frame_dt = now_s - tr.get("_draw_at", now_s - 1.0 / 15.0)
+                frame_dt = max(0.01, min(0.20, frame_dt))
+                tr["_draw_at"] = now_s
+
+                # New detection arrived? -> update velocity + size history.
                 last_tgt = tr.get("_tgt")
-                if last_tgt is None or abs(target_cx - last_tgt[0]) + abs(target_cy - last_tgt[1]) > 0.5:
+                if last_tgt is None or abs(target_cx - last_tgt[0]) + abs(target_cy - last_tgt[1]) > 0.5 \
+                        or abs(raw_w - last_tgt[2]) + abs(raw_h - last_tgt[3]) > 0.5:
+                    hist = tr.setdefault("_size_hist", [])
+                    # Face<->body hand-off (size x1.8+): old sizes are meaningless now.
+                    if hist:
+                        mw = sorted(h[0] for h in hist)[len(hist) // 2]
+                        mh = sorted(h[1] for h in hist)[len(hist) // 2]
+                        if max(raw_w / mw, mw / raw_w, raw_h / mh, mh / raw_h) > 1.8:
+                            hist.clear()
+                    hist.append((raw_w, raw_h))
+                    del hist[:-BOX_SIZE_HISTORY]
                     if last_tgt is not None:
                         dt = now_s - tr.get("_tgt_at", now_s)
+                        size_now = max(raw_w, raw_h)
                         if 0.03 <= dt <= BOX_PREDICT_STALE_SECONDS:
                             vx, vy = (target_cx - last_tgt[0]) / dt, (target_cy - last_tgt[1]) / dt
                             pvx, pvy = tr.get("_vel", (0.0, 0.0))
-                            vx, vy = 0.6 * vx + 0.4 * pvx, 0.6 * vy + 0.4 * pvy
-                            if (vx * vx + vy * vy) ** 0.5 < box_size * BOX_PREDICT_MIN_SPEED:
-                                vx = vy = 0.0  # detector jitter on a standing person: don't drift
+                            if vx * pvx + vy * pvy < 0:
+                                vx = vy = 0.0  # direction flipped = jitter/overshoot, not walking
+                            else:
+                                vx, vy = 0.5 * vx + 0.5 * pvx, 0.5 * vy + 0.5 * pvy
+                            if (vx * vx + vy * vy) ** 0.5 < size_now * BOX_PREDICT_MIN_SPEED:
+                                vx = vy = 0.0  # standing person: don't drift
                             tr["_vel"] = (vx, vy)
                         else:
                             tr["_vel"] = (0.0, 0.0)
-                    tr["_tgt"], tr["_tgt_at"] = (target_cx, target_cy), now_s
+                    if last_tgt is not None and len(hist) >= 3:
+                        mw = sorted(h[0] for h in hist)[len(hist) // 2]
+                        mh = sorted(h[1] for h in hist)[len(hist) // 2]
+                        spike = abs(raw_w - mw) > 0.2 * mw or abs(raw_h - mh) > 0.2 * mh
+                    else:
+                        spike = False
+                    if not spike or tr.get("_edges") is None:
+                        tr["_edges"] = (tr["target_x1"], tr["target_y1"], tr["target_x2"], tr["target_y2"])
+                    tr["_tgt"], tr["_tgt_at"] = (target_cx, target_cy, raw_w, raw_h), now_s
+
+                hist = tr.get("_size_hist") or [(raw_w, raw_h)]
+                target_w = sorted(h[0] for h in hist)[len(hist) // 2]
+                target_h = sorted(h[1] for h in hist)[len(hist) // 2]
+                # One-frame size spike (arm out, legs cut, someone in front): only ONE
+                # edge jumped, so the plain centre would hop by half the spike. Anchor
+                # on the edge that stayed put and use the median size from there.
+                if len(hist) >= 3:
+                    pe = tr.get("_edges")
+                    if pe is not None:
+                        if abs(raw_w - target_w) > 0.2 * target_w:
+                            if abs(tr["target_x1"] - pe[0]) <= abs(tr["target_x2"] - pe[2]):
+                                target_cx += (tr["target_x1"] + target_w / 2.0) - (tr["target_x1"] + tr["target_x2"]) / 2.0
+                            else:
+                                target_cx += (tr["target_x2"] - target_w / 2.0) - (tr["target_x1"] + tr["target_x2"]) / 2.0
+                        if abs(raw_h - target_h) > 0.2 * target_h:
+                            if abs(tr["target_y1"] - pe[1]) <= abs(tr["target_y2"] - pe[3]):
+                                target_cy += (tr["target_y1"] + target_h / 2.0) - (tr["target_y1"] + tr["target_y2"]) / 2.0
+                            else:
+                                target_cy += (tr["target_y2"] - target_h / 2.0) - (tr["target_y1"] + tr["target_y2"]) / 2.0
+                box_size = max(1.0, target_w, target_h, old_w, old_h)
+
                 since = now_s - tr.get("_tgt_at", now_s)
                 if since > BOX_PREDICT_STALE_SECONDS:
-                    tr["_vel"] = (0.0, 0.0)  # no fresh detection for a while: stop extrapolating
+                    tr["_vel"] = (0.0, 0.0)
                 vx, vy = tr.get("_vel", (0.0, 0.0))
                 if vx or vy:
                     lead = min(since, BOX_PREDICT_MAX_LEAD)
                     cap = box_size * BOX_PREDICT_MAX_SHIFT
                     target_cx += max(-cap, min(cap, vx * lead))
                     target_cy += max(-cap, min(cap, vy * lead))
-                movement = ((target_cx - old_cx) ** 2 + (target_cy - old_cy) ** 2) ** 0.5
-                if movement > box_size * 0.65:
-                    pos_alpha = 0.95  # fast movement: follow the face almost immediately
-                elif movement > box_size * 0.12:
-                    pos_alpha = 0.80  # normal movement: snappier than before (was 0.72)
+
+                # ---- centre ----
+                dx, dy = target_cx - old_cx, target_cy - old_cy
+                dist = (dx * dx + dy * dy) ** 0.5
+                rel = dist / box_size
+                if rel > BOX_SNAP_DISTANCE:
+                    new_cx, new_cy = target_cx, target_cy  # re-acquired elsewhere: no slow glide
+                elif rel < BOX_DEADBAND:
+                    new_cx, new_cy = old_cx, old_cy        # detector jitter: hold still
                 else:
-                    pos_alpha = 0.58  # small movement: was 0.42 - that lagged noticeably behind
-                                       # ordinary walking pace; still damps true single-pixel jitter
-                # Position and size are smoothed SEPARATELY. A face-box<->full-person-box
-                # handoff (Authorized Appearance Re-ID / "Track People Without Faces"
-                # bridging a track onto the much bigger YOLO person box, or back) is mainly
-                # a SIZE jump - slowing the WHOLE box down for that (as this used to do, via
-                # one shared alpha for x1/y1/x2/y2) made the box visibly lag behind/mismatch
-                # the person's actual position while they kept moving during the few frames
-                # it took to resize. Now only the SIZE eases in gently; the box's CENTER
-                # still tracks the real target at pos_alpha, so it stays aligned on the
-                # person the whole time, and only its width/height grow or shrink smoothly.
-                old_w = max(1.0, tr["x2"] - tr["x1"])
-                old_h = max(1.0, tr["y2"] - tr["y1"])
-                target_w = max(1.0, tr["target_x2"] - tr["target_x1"])
-                target_h = max(1.0, tr["target_y2"] - tr["target_y1"])
+                    tau = 0.05 if rel > 0.5 else (0.08 if rel > 0.12 else 0.14)
+                    a = 1.0 - math.exp(-frame_dt / tau)
+                    step = a * dist
+                    max_step = box_size * BOX_MAX_SPEED * frame_dt
+                    if step > max_step:
+                        step = max_step
+                    new_cx = old_cx + dx / dist * step
+                    new_cy = old_cy + dy / dist * step
+
+                # ---- size (eases slower than position; big hand-off slower still) ----
                 size_ratio = max(target_w / old_w, target_h / old_h, old_w / target_w, old_h / target_h)
-                size_alpha = 0.25 if size_ratio > 1.6 else pos_alpha
-                new_cx = old_cx + pos_alpha * (target_cx - old_cx)
-                new_cy = old_cy + pos_alpha * (target_cy - old_cy)
-                new_w = old_w + size_alpha * (target_w - old_w)
-                new_h = old_h + size_alpha * (target_h - old_h)
+                if rel > BOX_SNAP_DISTANCE:
+                    new_w, new_h = target_w, target_h
+                elif size_ratio < 1.0 + BOX_SIZE_DEADBAND:
+                    new_w, new_h = old_w, old_h
+                else:
+                    tau_s = 0.30 if size_ratio > 1.6 else 0.18
+                    a_s = 1.0 - math.exp(-frame_dt / tau_s)
+                    new_w = old_w + a_s * (target_w - old_w)
+                    new_h = old_h + a_s * (target_h - old_h)
                 tr["x1"], tr["x2"] = new_cx - new_w / 2.0, new_cx + new_w / 2.0
                 tr["y1"], tr["y2"] = new_cy - new_h / 2.0, new_cy + new_h / 2.0
                 x1 = max(0, min(frame_width - 1, int(round(tr["x1"]))))
@@ -5760,19 +6155,20 @@ def _camera_worker_loop(worker):
             hw_params = _hw_decode_params() if hw_state["use_hw"] else None
             if hw_params:
                 attempts.append(("hardware", hw_params))
-            attempts.append(("software", None))
+            # Timeouts must be passed as open() PARAMETERS - set() on a not-yet-opened
+            # capture is silently ignored, so the software path used to fall back to
+            # FFmpeg's 30 s default ("Stream timeout triggered after 30032 ms"): every
+            # camera hiccup froze the view for 30 s before the reconnect even started.
+            attempts.append(("software", [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
+                                          cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000]))
             for mode, params in attempts:
                 new_cap = cv2.VideoCapture()
                 try:
-                    if params is None:
-                        new_cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000)
-                        new_cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000)
                     new_cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 except Exception:
                     pass
                 try:
-                    opened = (new_cap.open(rtsp_url, cv2.CAP_FFMPEG, params) if params is not None
-                              else new_cap.open(rtsp_url, cv2.CAP_FFMPEG))
+                    opened = new_cap.open(rtsp_url, cv2.CAP_FFMPEG, params)
                     if opened and new_cap.isOpened():
                         accel = 0
                         if mode == "hardware":
@@ -8530,6 +8926,7 @@ def clear_person_appearance(person_pk):
     person = get_db().execute("SELECT person_id FROM people WHERE id=?", (person_pk,)).fetchone()
     if person and person["person_id"]:
         get_db().execute("DELETE FROM authorized_appearance WHERE person_id=?", (person["person_id"],))
+        get_db().execute("DELETE FROM authorized_outfits WHERE person_id=?", (person["person_id"],))
         get_db().commit()
         invalidate_authorized_appearance_gallery()
         flash("Clothing/body profile cleared - ita passe real face confirmation ekakin aluthen hadenawa.", "success")
@@ -8552,6 +8949,7 @@ def delete_person_profile(person_pk):
     if job and job.get("state") in ("recording", "analyzing"):
         return jsonify(ok=False, message="Recording is running for this person - wait until it finishes."), 409
     removed = {}
+    removed["outfits"] = db.execute("DELETE FROM authorized_outfits WHERE person_id=?", (pid,)).rowcount
     for table, label in (("authorized_appearance", "appearance"), ("body_shape_features", "shape"),
                          ("pose_features", "pose")):
         removed[label] = db.execute(f"DELETE FROM {table} WHERE person_id=?", (pid,)).rowcount
@@ -8567,6 +8965,137 @@ def delete_person_profile(person_pk):
     if not any(removed.values()):
         return jsonify(ok=True, message=f"{person['name']} has no saved profile - nothing to delete.")
     return jsonify(ok=True, message=f"Deleted {person['name']}'s saved profile (Appearance, Shape, Pose).")
+
+
+def _utc_text_to_local(text):
+    """'YYYY-MM-DD HH:MM:SS' stored by SQLite CURRENT_TIMESTAMP (UTC) -> local display text."""
+    try:
+        from datetime import timezone
+        dt = datetime.strptime(str(text), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).astimezone()
+        return dt.strftime("%Y-%m-%d %I:%M %p")
+    except (TypeError, ValueError):
+        return str(text or "")
+
+
+@app.route("/admin/saved-profiles")
+@admin_required
+def saved_profiles_page():
+    """Every registered person's automatically saved clothing outfits (current + earlier
+    ones), with the photo taken when each was saved - the admin can delete any of them."""
+    db = get_db()
+    people = db.execute("SELECT id, person_id, name, status FROM people "
+                        "WHERE person_id IS NOT NULL AND person_id<>'' ORDER BY name COLLATE NOCASE").fetchall()
+    current = {r["person_id"]: r for r in db.execute(
+        "SELECT person_id, upper_color, lower_color, updated_at, samples, "
+        "appearance_embedding_alt IS NOT NULL AS has_back, snapshot IS NOT NULL AS has_photo "
+        "FROM authorized_appearance")}
+    older = {}
+    for r in db.execute("SELECT id, person_id, upper_color, lower_color, saved_at, last_seen_at, "
+                        "appearance_embedding_alt IS NOT NULL AS has_back, snapshot IS NOT NULL AS has_photo "
+                        "FROM authorized_outfits ORDER BY last_seen_at DESC, id DESC"):
+        older.setdefault(r["person_id"], []).append(r)
+    shape_at = {r[0]: r[1] for r in db.execute("SELECT person_id, updated_at FROM body_shape_features")}
+    pose_at = {r[0]: r[1] for r in db.execute("SELECT person_id, updated_at FROM pose_features")}
+    with_profiles, without = [], []
+    for p in people:
+        pid = p["person_id"]
+        outfits = []
+        cur = current.get(pid)
+        if cur is not None:
+            outfits.append({"kind": "current", "key": pid, "upper": cur["upper_color"], "lower": cur["lower_color"],
+                            "has_back": bool(cur["has_back"]), "has_photo": bool(cur["has_photo"]),
+                            "saved": _utc_text_to_local(cur["updated_at"]), "seen": None})
+        for o in older.get(pid, []):
+            outfits.append({"kind": "outfit", "key": str(o["id"]), "upper": o["upper_color"], "lower": o["lower_color"],
+                            "has_back": bool(o["has_back"]), "has_photo": bool(o["has_photo"]),
+                            "saved": _utc_text_to_local(o["saved_at"]), "seen": _utc_text_to_local(o["last_seen_at"])})
+        item = {"person": p, "outfits": outfits,
+                "shape_at": _utc_text_to_local(shape_at[pid]) if pid in shape_at else None,
+                "pose_at": _utc_text_to_local(pose_at[pid]) if pid in pose_at else None}
+        (with_profiles if outfits or item["shape_at"] or item["pose_at"] else without).append(item)
+    return render_template("saved_profiles.html", user=g.user, rows=with_profiles, without=without,
+                           max_outfits=MAX_SAVED_OUTFITS, keep_days=OUTFIT_KEEP_DAYS)
+
+
+@app.route("/admin/saved-profiles/photo/<kind>/<key>")
+@admin_required
+def saved_profile_photo(kind, key):
+    db = get_db()
+    if kind == "current":
+        row = db.execute("SELECT snapshot FROM authorized_appearance WHERE person_id=?", (key,)).fetchone()
+    elif kind == "outfit" and key.isdigit():
+        row = db.execute("SELECT snapshot FROM authorized_outfits WHERE id=?", (int(key),)).fetchone()
+    else:
+        row = None
+    if not row or not row[0]:
+        abort(404)
+    return Response(bytes(row[0]), mimetype="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
+
+
+@app.route("/admin/saved-profiles/delete", methods=["POST"])
+@admin_required
+def saved_profile_delete():
+    """Delete one saved outfit (kind=outfit), the current outfit (kind=current - the
+    most recent earlier outfit then becomes current), or all of a person's saved
+    profiles (kind=all - clothing outfits, body shape and pose)."""
+    kind, key = request.form.get("kind", ""), request.form.get("key", "").strip()
+    db = get_db()
+    pid = None
+    if kind == "outfit" and key.isdigit():
+        row = db.execute("SELECT person_id FROM authorized_outfits WHERE id=?", (int(key),)).fetchone()
+        if row:
+            pid = row[0]
+            db.execute("DELETE FROM authorized_outfits WHERE id=?", (int(key),))
+            msg = "Saved outfit deleted."
+    elif kind == "current" and key:
+        pid = key
+        db.execute("DELETE FROM authorized_appearance WHERE person_id=?", (pid,))
+        newest = db.execute(
+            "SELECT id, appearance_embedding, appearance_embedding_alt, upper_color, lower_color, snapshot, last_seen_at "
+            "FROM authorized_outfits WHERE person_id=? ORDER BY last_seen_at DESC, id DESC LIMIT 1", (pid,)).fetchone()
+        if newest is not None:
+            _write_current_outfit(db, pid, newest[1], newest[2], newest[3], newest[4], newest[5])
+            # Keep its real age: a promoted old outfit must not look freshly confirmed.
+            db.execute("UPDATE authorized_appearance SET updated_at=? WHERE person_id=?", (newest[6], pid))
+            db.execute("DELETE FROM authorized_outfits WHERE id=?", (newest[0],))
+            msg = "Current outfit deleted - the most recent earlier outfit is now the current one."
+        else:
+            msg = "Current outfit deleted."
+    elif kind == "all" and key:
+        pid = key
+        for table in ("authorized_appearance", "authorized_outfits", "body_shape_features", "pose_features"):
+            db.execute(f"DELETE FROM {table} WHERE person_id=?", (pid,))
+        msg = "All saved profiles deleted for this person."
+    if pid is None:
+        flash("Nothing to delete.", "error")
+        return redirect(url_for("saved_profiles_page"))
+    db.commit()
+    invalidate_authorized_appearance_gallery()
+    if kind == "all":
+        invalidate_body_shape_gallery()
+        invalidate_pose_gallery()
+    with AUTHORIZED_SESSION_LOCK:
+        _authorized_session_profiles.pop(pid, None)  # this visit's clothing may be the deleted outfit
+    print(f"[Profile] {pid}: {msg}")
+    flash(msg, "success")
+    return redirect(url_for("saved_profiles_page") + f"#p-{pid}")
+
+
+@app.route("/api/profile-notifications")
+@admin_required
+def api_profile_notifications():
+    """Automatic profile saves since `after` (an events id), for the admin toast.
+    Without `after` only the newest id is returned (so old saves aren't re-announced)."""
+    db = get_db()
+    latest = db.execute("SELECT COALESCE(MAX(id), 0) FROM events WHERE match_source='profile_saved'").fetchone()[0]
+    after = request.args.get("after", type=int)
+    items = []
+    if after is not None:
+        for r in db.execute("SELECT id, person_name, person_id, status, event_time, camera_name FROM events "
+                            "WHERE match_source='profile_saved' AND id>? ORDER BY id LIMIT 10", (after,)):
+            items.append({"id": r["id"], "name": r["person_name"], "person_id": r["person_id"],
+                          "label": r["status"], "time": r["event_time"], "camera": r["camera_name"]})
+    return jsonify(latest_id=latest, items=items, page=url_for("saved_profiles_page"))
 
 
 # ---------------------------------------------------------------------------
@@ -8673,6 +9202,7 @@ def _video_enroll_analyze(frames, camera_id):
         pose_ok = True
 
     embeddings, color_samples, shapes, poses = [], [], [], []
+    snapshot = None
     frames_with_person = 0
     for frame in frames:
         try:
@@ -8689,6 +9219,8 @@ def _video_enroll_analyze(frames, camera_id):
                 emb = cross_cam_reid.extract_embedding_from_box(frame, box)
                 if emb is not None:
                     embeddings.append(np.asarray(emb, dtype=np.float32))
+                    if snapshot is None and not _box_is_partial(box, frame):
+                        snapshot = _person_snapshot_jpeg(frame, box)  # photo for Saved Profiles
             except Exception as exc:
                 print(f"[VideoEnroll] Appearance embedding failed on a frame: {exc}")
             if sample_clothes_person is not None:
@@ -8728,7 +9260,7 @@ def _video_enroll_analyze(frames, camera_id):
                 low, _ = vote_colors(color_samples, "lower")
             res["appearance"] = {"ok": True, "reason": "", "vector": primary, "alt": alt,
                                  "samples": len(embeddings), "n_primary": n_primary, "n_alt": n_alt,
-                                 "upper": up or "", "lower": low or ""}
+                                 "upper": up or "", "lower": low or "", "snapshot": snapshot}
         else:
             res["appearance"]["reason"] = "no usable frames"
 
@@ -8751,19 +9283,21 @@ def _video_enroll_save(person_id, res):
     try:
         a = res["appearance"]
         if a["ok"]:
-            # Whole profile replaced. The second view (e.g. their BACK, when they turned
-            # around during the recording) is saved as the alt view; with no second
-            # view, the old learned alt is dropped (it belonged to the old outfit).
+            # This recording becomes the CURRENT outfit. If the person's current saved
+            # outfit is a different one, it is kept in the saved outfits (still matched)
+            # instead of being thrown away - people wear several outfits a day. The
+            # second view (their BACK, when they turned around) is saved as the alt
+            # view; with no second view, no alt (the old one belonged to another outfit).
+            import numpy as np
+            cur = db.execute("SELECT appearance_embedding FROM authorized_appearance WHERE person_id=?",
+                             (person_id,)).fetchone()
+            if cur is not None and cur[0] and cross_cam_reid is not None:
+                cur_vec = _norm_vec(np.frombuffer(cur[0], dtype=np.float32))
+                if cur_vec is not None and cross_cam_reid.cosine(cur_vec, a["vector"]) < AUTHORIZED_PROFILE_SAME_OUTFIT_THRESHOLD:
+                    _archive_current_outfit(db, person_id)
             alt_bytes = a["alt"].tobytes() if a.get("alt") is not None else None
-            db.execute(
-                """INSERT INTO authorized_appearance(person_id, appearance_embedding, samples, updated_at,
-                                                     upper_color, lower_color, appearance_embedding_alt)
-                   VALUES(?,?,?,CURRENT_TIMESTAMP,?,?,?)
-                   ON CONFLICT(person_id) DO UPDATE SET
-                     appearance_embedding=excluded.appearance_embedding, samples=excluded.samples,
-                     updated_at=CURRENT_TIMESTAMP, upper_color=excluded.upper_color,
-                     lower_color=excluded.lower_color, appearance_embedding_alt=excluded.appearance_embedding_alt""",
-                (person_id, a["vector"].tobytes(), a["samples"], a["upper"], a["lower"], alt_bytes))
+            _write_current_outfit(db, person_id, a["vector"].tobytes(), alt_bytes, a["upper"], a["lower"],
+                                  a.get("snapshot"), samples=a["samples"])
             saved.append("appearance")
         s = res["shape"]
         if s["ok"]:
@@ -9107,6 +9641,8 @@ def edit_person(person_pk):
                 # plus the Hybrid Re-ID shape/pose branches - same reasoning).
                 get_db().execute("UPDATE authorized_appearance SET person_id=? WHERE person_id=?",
                                   (person_id, old_person_id))
+                get_db().execute("UPDATE authorized_outfits SET person_id=? WHERE person_id=?",
+                                  (person_id, old_person_id))
                 get_db().execute("UPDATE body_shape_features SET person_id=? WHERE person_id=?",
                                   (person_id, old_person_id))
                 get_db().execute("UPDATE pose_features SET person_id=? WHERE person_id=?",
@@ -9142,6 +9678,7 @@ def delete_person(person_pk):
     get_db().execute("DELETE FROM people WHERE id=?", (person_pk,))
     if row and row["person_id"]:
         get_db().execute("DELETE FROM authorized_appearance WHERE person_id=?", (row["person_id"],))
+        get_db().execute("DELETE FROM authorized_outfits WHERE person_id=?", (row["person_id"],))
     get_db().commit()
     if invalidate_gallery:
         invalidate_gallery()
@@ -9476,8 +10013,30 @@ if __name__ == "__main__":
     # Cameras are processed in the background from startup, even with no dashboard open.
     start_all_camera_workers()
     start_retention_thread()
-    host, port = os.environ.get("HOST", "127.0.0.1"), int(os.environ.get("PORT", "5000"))
+    # 0.0.0.0 = reachable from other devices on the same network (laptop, phone) as
+    # http://<this PC's IP>:<port>. Set HOST=127.0.0.1 to allow this PC only.
+    host, port = os.environ.get("HOST", "0.0.0.0"), int(os.environ.get("PORT", "5000"))
     debug = os.environ.get("FLASK_DEBUG", "0") == "1"
+    if host == "0.0.0.0":
+        lan_ips = set()
+        try:
+            import socket as _socket
+            lan_ips.update(ai[4][0] for ai in _socket.getaddrinfo(_socket.gethostname(), None, _socket.AF_INET))
+        except OSError:
+            pass
+        if os.name == "nt":  # gethostname() often lists only one adapter: read every IPv4 from ipconfig
+            try:
+                import subprocess as _sp
+                out = _sp.run(["ipconfig"], capture_output=True, text=True, timeout=5).stdout
+                lan_ips.update(re.findall(r"IPv4[^:]*:\s*([\d.]+)", out))
+            except Exception:
+                pass
+        lan_ips = sorted(ip for ip in lan_ips if not ip.startswith(("127.", "169.254.")))
+        print(f"[Server] This PC: http://127.0.0.1:{port}")
+        for lan_ip in lan_ips:  # one per network this PC is on (Wi-Fi, Ethernet, hotspot)
+            print(f"[Server] Other devices on the same network: http://{lan_ip}:{port}")
+        print("[Server] Not opening on another device? Allow Python / port "
+              f"{port} through Windows Firewall (Private network).")
     try:
         try:
             from waitress import serve as waitress_serve
