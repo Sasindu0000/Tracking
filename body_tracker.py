@@ -49,6 +49,20 @@ class TrackerConfig:
     smooth_tau: float = 0.06         # display smoothing time constant (s); 0 = off
     deadband: float = 0.01           # display: centre moves < this x box height are ignored
     min_box_h: float = 20.0          # ignore detections shorter than this (px)
+    # Fast movers: a detection that does not overlap its track's predicted box (the person
+    # moved further than the prediction) is still matched when its centre is within this
+    # many box heights - instead of starting a second box around the same person.
+    fast_match_dist: float = 1.0
+    fast_match_min_sim: float = 0.45  # ...and its clothes don't clearly differ (when known)
+    ghost_iou: float = 0.45          # a lost (predicted) box this overlapped with a live one = a ghost
+    dup_det_iou: float = 0.60        # an unmatched detection this overlapped with a matched track = duplicate
+    # Re-entry: a person who leaves and comes back within reentry_seconds gets their OLD
+    # track ID back when their clothing embedding matches at least reentry_sim.
+    reentry_seconds: float = 60.0
+    reentry_sim: float = 0.70
+    reentry_margin: float = 0.08     # ...and beat every other remembered person by this much
+    edge_margin: float = 0.02        # a box this close (x frame size) to the border = walking out
+    embed_interval: float = 1.0      # refresh each track's clothing embedding this often (s)
 
     @classmethod
     def from_settings(cls, get):
@@ -162,7 +176,8 @@ TENTATIVE, CONFIRMED, LOST, REMOVED = "tentative", "confirmed", "lost", "removed
 
 class BodyTrack:
     __slots__ = ("track_id", "state", "mean", "cov", "t", "last_update", "start", "hits",
-                 "score", "det", "mask", "embedding", "matched_now", "disp", "disp_t", "data")
+                 "score", "det", "mask", "embedding", "matched_now", "disp", "disp_t", "data",
+                 "src", "emb_t", "reacq_t")
 
     def __init__(self, track_id, det, t, kf):
         self.track_id = track_id
@@ -174,6 +189,9 @@ class BodyTrack:
         self.det = det["box"]
         self.mask = det.get("mask")
         self.embedding = _unit(det.get("embedding"))
+        self.src = det.get("src")
+        self.emb_t = -1e9
+        self.reacq_t = -1e9   # last time this ID was handed to a body after a break (see boxes_at)
         self.matched_now = True
         self.disp = None
         self.disp_t = t
@@ -212,16 +230,22 @@ class BodyTracker:
         self.kf = KalmanXYAH()
         self.tracks = []
         self._next_id = 1
-        self.stats = {"updates": 0, "created": 0, "removed": 0, "recovered_low": 0}
+        # Recently gone people: [{"track_id", "embedding", "gone_at"}] - kept reentry_seconds.
+        self.memory = []
+        self.stats = {"updates": 0, "created": 0, "removed": 0, "recovered_low": 0,
+                      "fast_matched": 0, "reentered": 0, "ghosts_removed": 0, "dup_dets": 0}
 
     def set_config(self, config):
         self.cfg = config
 
     # ---- one detector run -------------------------------------------------
-    def update(self, detections, t):
+    def update(self, detections, t, embed_fn=None, frame_wh=None):
         """detections: [{"x1","y1","x2","y2","score", "mask"?, "embedding"?}] at time t (s).
+        embed_fn(detection_dict) -> clothing embedding or None; optional, called lazily
+        (fast-move checks, re-entry, and once per embed_interval per track).
         Returns the confirmed tracks (BodyTrack objects) after the update."""
         cfg = self.cfg
+        self.frame_wh = frame_wh
         self.stats["updates"] += 1
         dets = []
         for d in detections or []:
@@ -241,9 +265,38 @@ class BodyTracker:
 
         # Stage 1: confirmed + lost tracks vs high-score detections (IoU [+ appearance]).
         cost = self._cost(active, high, use_appearance=True)
+        # A track that has been lost for a while is only picked up again by a body whose
+        # clothes don't clearly differ: someone else stepping into the spot where a person
+        # left (doorway, frame edge) gets a NEW ID, not theirs.
+        if embed_fn is not None:
+            for i, tr in enumerate(active):
+                if tr.state != LOST or t - tr.last_update <= 0.7 or tr.embedding is None:
+                    continue
+                for j, d in enumerate(high):
+                    if cost[i, j] > 1.0 - cfg.match_iou:
+                        continue
+                    e = self._det_embedding(d, embed_fn)
+                    if e is not None and float(np.dot(tr.embedding, e)) < cfg.fast_match_min_sim:
+                        cost[i, j] = 1.0
         m1, um_tracks, um_high = _assign(cost, 1.0 - cfg.match_iou)
         for ti, di in m1:
             self._apply(active[ti], high[di], t)
+
+        # Stage 1b: fast movers - no overlap with the prediction, but close by.
+        rem_t = [active[i] for i in um_tracks if not (active[i].state == LOST and self._at_edge(active[i].det))]
+        rem_d = [high[i] for i in um_high]
+        cost = self._motion_cost(rem_t, rem_d, embed_fn)
+        m1b, um_t_idx, um_d_idx = _assign(cost, cfg.fast_match_dist)
+        for ti, di in m1b:
+            was_lost = rem_t[ti].state == LOST
+            self._apply(rem_t[ti], rem_d[di], t)
+            if was_lost:
+                rem_t[ti].reacq_t = t   # matched by position after a break - identity must be re-proved
+            self.stats["fast_matched"] += 1
+        matched_ids = {id(rem_t[ti]) for ti, _ in m1b}
+        um_tracks = [i for i in um_tracks if id(active[i]) not in matched_ids]
+        taken = {id(rem_d[di]) for _, di in m1b}
+        um_high = [i for i in um_high if id(high[i]) not in taken]
 
         # Stage 2: still-unmatched CONFIRMED tracks vs low-score detections (IoU only).
         remain = [active[i] for i in um_tracks if active[i].state == CONFIRMED]
@@ -262,17 +315,27 @@ class BodyTracker:
         for i in um_tent:
             tentative[i].state = REMOVED   # a one-off detection: never shown
 
-        # Unmatched confirmed -> lost; lost too long -> removed.
+        # Unmatched confirmed -> lost; lost too long -> removed (remembered for re-entry).
         for tr in self.tracks:
             if tr.state == CONFIRMED and not tr.matched_now:
                 tr.state = LOST
             if tr.state == LOST and t - tr.last_update > cfg.max_lost_seconds:
                 tr.state = REMOVED
+                self._remember(tr, t)
+        self.memory = [m for m in self.memory if t - m["gone_at"] <= cfg.reentry_seconds]
 
         # New tracks from confident detections that matched nothing.
+        matched_boxes = [tr.det for tr in self.tracks if tr.matched_now and tr.state == CONFIRMED]
         for i in um_left:
             d = left_high[i]
             if d["score"] < cfg.new_track_thresh:
+                continue
+            if matched_boxes and iou_matrix(d["box"][None, :], np.array(matched_boxes)).max() >= cfg.dup_det_iou:
+                self.stats["dup_dets"] += 1   # a second detection of someone already tracked
+                continue
+            # Someone we saw a moment ago (lost) or within reentry_seconds (gone): same ID.
+            back = self._reentry(d, t, embed_fn)
+            if back is not None:
                 continue
             tr = BodyTrack(self._next_id, d, t, self.kf)
             self._next_id += 1
@@ -282,18 +345,22 @@ class BodyTracker:
             self.tracks.append(tr)
             self.stats["created"] += 1
 
-        self._remove_duplicates()
+        self._remove_duplicates(t)
+        self._refresh_embeddings(t, embed_fn, dets)
         before = len(self.tracks)
         self.tracks = [tr for tr in self.tracks if tr.state != REMOVED]
         self.stats["removed"] += before - len(self.tracks)
         return [tr for tr in self.tracks if tr.state == CONFIRMED]
 
     def _apply(self, tr, d, t):
+        if tr.state == LOST and t - tr.last_update > 0.7:
+            tr.reacq_t = t   # picked up again after a real break: identity must be re-proved
         tr.mean, tr.cov = self.kf.update(tr.mean, tr.cov, box_to_xyah(d["box"]), d["score"])
         tr.last_update = t
         tr.hits += 1
         tr.score = d["score"]
         tr.det = d["box"]
+        tr.src = d.get("src")
         tr.mask = d.get("mask")   # this detection's own mask (None when it has none)
         tr.matched_now = True
         if d.get("embedding") is not None:
@@ -327,24 +394,151 @@ class BodyTracker:
                 cost = np.minimum(cost, emb)
         return cost
 
-    def _remove_duplicates(self):
+    def _remove_duplicates(self, t):
         live = [tr for tr in self.tracks if tr.state in (CONFIRMED, LOST)]
         if len(live) < 2:
             return
         iou = iou_matrix(np.array([tr.box() for tr in live]), np.array([tr.box() for tr in live]))
         for i in range(len(live)):
             for j in range(i + 1, len(live)):
-                if iou[i, j] < self.cfg.duplicate_iou:
-                    continue
                 a, b = live[i], live[j]
                 if a.state == REMOVED or b.state == REMOVED:
                     continue
                 if a.matched_now and b.matched_now:
                     continue  # two real detections (people crossing): both are real people
+                # One of them is only a prediction: a ghost box left behind by a fast mover
+                # when it overlaps the live one this much (lower bar than two predictions).
+                gate = self.cfg.ghost_iou if (a.matched_now or b.matched_now) else self.cfg.duplicate_iou
+                if iou[i, j] < gate:
+                    continue
                 # Keep the one seen by the detector most recently; on a tie, the older track.
                 key = lambda tr: (tr.matched_now, -tr.start)
-                loser = a if key(a) < key(b) else b
+                loser, winner = (a, b) if key(a) < key(b) else (b, a)
                 loser.state = REMOVED
+                self.stats["ghosts_removed"] += 1
+                # A real person hidden behind another is remembered (re-entry); a ghost of
+                # the winner itself (same clothes) is not, or it would steal their ID later.
+                same = (loser.embedding is not None and winner.embedding is not None
+                        and float(np.dot(loser.embedding, winner.embedding)) >= self.cfg.reentry_sim)
+                if not same:
+                    self._remember(loser, t)
+
+    # ---- fast movers / re-entry ---------------------------------------------
+    def _motion_cost(self, tracks, dets, embed_fn):
+        """Centre distance in box heights (inf when sizes or clothes clearly differ)."""
+        cost = np.full((len(tracks), len(dets)), np.inf)
+        if not tracks or not dets:
+            return cost
+        cfg = self.cfg
+        for i, tr in enumerate(tracks):
+            pb = tr.box()
+            ph = max(1.0, pb[3] - pb[1])
+            pc = ((pb[0] + pb[2]) / 2.0, (pb[1] + pb[3]) / 2.0)
+            for j, d in enumerate(dets):
+                b = d["box"]
+                h = max(1.0, b[3] - b[1])
+                if not (0.5 <= h / ph <= 2.0):
+                    continue
+                dist = math.hypot((b[0] + b[2]) / 2.0 - pc[0], (b[1] + b[3]) / 2.0 - pc[1]) / max(ph, h)
+                if dist > cfg.fast_match_dist:
+                    continue
+                if tr.embedding is not None and embed_fn is not None:
+                    e = self._det_embedding(d, embed_fn)
+                    if e is not None and float(np.dot(tr.embedding, e)) < cfg.fast_match_min_sim:
+                        continue   # different clothes: someone else who happens to be near
+                cost[i, j] = dist
+        return cost
+
+    def _at_edge(self, box):
+        if not self.__dict__.get("frame_wh"):
+            return False
+        w, h = self.frame_wh
+        mx, my = self.cfg.edge_margin * w, self.cfg.edge_margin * h
+        return box[0] <= mx or box[1] <= my or box[2] >= w - mx or box[3] >= h - my
+
+    def _det_embedding(self, d, embed_fn):
+        if "emb_cache" not in d:
+            e = None
+            if embed_fn is not None:
+                try:
+                    e = _unit(embed_fn(d["src"]))
+                except Exception:
+                    e = None
+            d["emb_cache"] = e
+            if e is not None and d.get("embedding") is None:
+                d["embedding"] = e
+        return d["emb_cache"]
+
+    def _remember(self, tr, t):
+        if tr.embedding is None or tr.hits < 3:
+            return
+        self.memory = [m for m in self.memory if m["track_id"] != tr.track_id]
+        self.memory.append({"track_id": tr.track_id, "embedding": tr.embedding, "gone_at": t})
+
+    def _reentry(self, d, t, embed_fn):
+        """Give detection d the ID of a lost track or recently gone person whose clothes
+        match it. Returns the (revived / recreated) track, or None."""
+        cfg = self.cfg
+        lost = [tr for tr in self.tracks if tr.state == LOST and not tr.matched_now and tr.embedding is not None]
+        if not lost and not self.memory:
+            return None
+        e = self._det_embedding(d, embed_fn)
+        if e is None:
+            return None
+        live_ids = {tr.track_id for tr in self.tracks if tr.state != REMOVED}
+        scored = [(float(np.dot(tr.embedding, e)), ("lost", tr)) for tr in lost]
+        scored += [(float(np.dot(m["embedding"], e)), ("memory", m)) for m in self.memory
+                   if m["track_id"] not in live_ids]
+        if not scored:
+            return None
+        scored.sort(key=lambda x: x[0], reverse=True)
+        best_sim, best = scored[0]
+        if best_sim < cfg.reentry_sim:
+            return None
+        if len(scored) > 1 and best_sim - scored[1][0] < cfg.reentry_margin:
+            return None   # could be either of two people - start a new ID instead of guessing
+        kind, obj = best
+        if kind == "lost":
+            tr = obj
+            tr.mean, tr.cov = self.kf.initiate(box_to_xyah(d["box"]))   # jumped: restart the motion model
+            tr.t = t
+            tr.disp = None
+            self._apply(tr, d, t)
+        else:
+            self.memory.remove(obj)
+            tr = BodyTrack(obj["track_id"], d, t, self.kf)
+            tr.embedding = _unit(0.7 * obj["embedding"] + 0.3 * e)
+            tr.emb_t = t
+            tr.hits = self.cfg.min_hits
+            tr.state = CONFIRMED          # a known person returning - show them at once
+            d["src"]["track_id"] = tr.track_id
+            self.tracks.append(tr)
+        tr.reacq_t = t   # the ID came back by clothes alone - the caller re-proves the identity
+        self.stats["reentered"] += 1
+        return tr
+
+    def _refresh_embeddings(self, t, embed_fn, dets):
+        """Keep each confirmed track's clothing embedding current (for fast-move checks
+        and re-entry). Skipped while the box overlaps another detection (mixed people)."""
+        if embed_fn is None:
+            return
+        boxes = np.array([d["box"] for d in dets]) if dets else np.zeros((0, 4))
+        for tr in self.tracks:
+            if tr.state != CONFIRMED or not tr.matched_now or tr.src is None:
+                continue
+            if t - tr.emb_t < self.cfg.embed_interval:
+                continue
+            tr.emb_t = t
+            if len(boxes) > 1:
+                ov = iou_matrix(tr.det[None, :], boxes)[0]
+                if (ov >= 0.15).sum() > 1:
+                    continue
+            try:
+                e = _unit(embed_fn(tr.src))
+            except Exception:
+                e = None
+            if e is not None:
+                tr.embedding = e if tr.embedding is None else _unit(0.8 * tr.embedding + 0.2 * e)
 
     # ---- every drawn frame -------------------------------------------------
     def boxes_at(self, t):
@@ -352,12 +546,18 @@ class BodyTracker:
         age, since_update, mask}] for every track that should be visible at time t."""
         cfg = self.cfg
         out = []
+        live_boxes = [tr.box() for tr in self.tracks if tr.state == CONFIRMED and tr.matched_now]
         for tr in self.tracks:
             if tr.state not in (CONFIRMED, LOST):
                 continue
             since = t - tr.last_update
             if tr.state == LOST and since > cfg.max_predict_seconds:
                 continue
+            if tr.state == LOST and live_boxes:
+                # A predicted box sitting on someone being tracked right now is a ghost
+                # (the person moved on faster than the prediction) - don't draw it.
+                if iou_matrix(tr.box()[None, :], np.array(live_boxes)).max() >= cfg.ghost_iou:
+                    continue
             tr.predict_to(t, self.kf)
             target = tr.box()
             box = self._display(tr, target, t)
@@ -366,7 +566,7 @@ class BodyTracker:
                         "x1": float(box[0]), "y1": float(box[1]), "x2": float(box[2]), "y2": float(box[3]),
                         "det_box": [float(v) for v in tr.det],
                         "predicted": bool(predicted), "state": tr.state, "score": tr.score,
-                        "age": t - tr.start, "since_update": since,
+                        "age": t - tr.start, "since_update": since, "reacquired_t": tr.reacq_t,
                         "mask": tr.mask if not predicted else None})
         return out
 

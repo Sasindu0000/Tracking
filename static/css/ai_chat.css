@@ -99,7 +99,27 @@ html[data-theme="dark"] .ssai-bubble{background:#1a2740;color:#ff6fae;box-shadow
 .ssai-panel .ssai-msg{max-width:88%;font-size:13.5px}
 .ssai-panel .ssai-media{grid-template-columns:repeat(2,minmax(0,1fr))}
 @media(max-width:560px){
-  .ssai-panel{right:0;bottom:0;width:100vw;height:calc(100vh - 60px);border-radius:18px 18px 0 0}
-  .ssai-fab{right:14px;bottom:14px}
+  /* Phone: a compact card above the button, not a full-screen sheet. dvh follows the
+     real visible height when the browser bars / keyboard show (vh is the fallback). */
+  .ssai-panel{left:10px;right:10px;bottom:76px;width:auto;border-radius:16px;
+    height:min(500px,calc(100vh - 150px));height:min(500px,calc(100dvh - 150px))}
+  .ssai-fab{right:12px;bottom:12px;width:52px;height:52px}
+  .ssai-fab svg{width:24px;height:24px}
+  .ssai-head{gap:8px;padding:9px 10px}
+  .ssai-head .ssai-avatar{width:32px;height:32px;border-radius:10px}
+  .ssai-head .ssai-avatar svg{width:18px;height:18px}
+  .ssai-head-text b{font-size:14px}
+  .ssai-head-text small{font-size:11px}
+  .ssai-icon-btn{width:30px;height:30px}
+  .ssai-panel .ssai-msg{font-size:13px;max-width:92%}
+  .ssai-welcome{padding:6px 4px}
+  .ssai-welcome .ssai-avatar{width:42px;height:42px;font-size:20px;margin-bottom:6px}
+  .ssai-welcome h3{font-size:15px}
+  .ssai-chips{gap:5px;margin-top:8px}
+  .ssai-composer textarea{min-height:40px;padding:9px 13px;font-size:16px}  /* 16px: iPhone does not zoom the page in */
+  .ssai-send{width:40px;height:40px}
+}
+@media(max-width:560px) and (max-height:520px){
+  .ssai-panel{bottom:70px;height:calc(100vh - 84px);height:calc(100dvh - 84px)}   /* landscape / keyboard open */
 }
 @media (prefers-reduced-motion: reduce){.ssai-fab{animation:none}.ssai-panel{transition:none}}

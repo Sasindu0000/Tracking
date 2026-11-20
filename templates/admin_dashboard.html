@@ -136,6 +136,16 @@ html[data-theme="dark"] .lc.out{background:#3a2716!important;color:#fed7aa!impor
 /* Keep an exact 16:9 box so ROI points match the video; limit width instead of height on short screens */
 .camera-wrap{height:auto !important;aspect-ratio:16/9;width:100%;max-width:calc(74vh * 16 / 9);margin-left:auto;margin-right:auto}
 @media(max-width:750px){.camera-wrap{height:auto !important}}
+/* Walk-through enrollment row: person selector + 3 long buttons must wrap, not push the page wider */
+.video-enroll-box .button-row{flex-wrap:wrap}
+.video-enroll-box .button-row select{flex:1 1 220px !important}
+.video-enroll-box .button-row .btn{flex:1 1 auto;min-width:0}
+.ss-main{min-width:0;max-width:100%}
+@media(max-width:750px){
+  html,body{overflow-x:clip}   /* one wide element can't drag the whole page sideways */
+  .video-enroll-box .button-row select{flex-basis:100% !important}
+  .video-enroll-box .button-row .btn,.button-row .btn{white-space:normal;height:auto;min-height:40px;padding:8px 12px;line-height:1.2;text-align:center}
+}
 </style><link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
 </head><body class="ss-compat">
 {% set active = 'dashboard' %}
@@ -148,16 +158,19 @@ html[data-theme="dark"] .lc.out{background:#3a2716!important;color:#fed7aa!impor
 <section class="stats"><div class="stat s-blue"><span class="s-icon"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="8" r="3.2"/><circle cx="17" cy="9" r="2.5"/><path d="M3 20c0-3.3 2.7-5.6 6-5.6s6 2.3 6 5.6M15.5 14.6c3 0 5.5 2 5.5 5.4"/></svg></span><div><small>Total People</small><h2 class="blue">{{ user_count }}</h2></div></div><div class="stat s-green"><span class="s-icon"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span><div><small>Authorized</small><h2 class="green">{{ authorized_count }}</h2></div></div><div class="stat s-red"><span class="s-icon"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3l7 3v6c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6z"/><path d="M9.5 9.5l5 5M14.5 9.5l-5 5"/></svg></span><div><small>Blocked</small><h2 class="red">{{ blocked_count }}</h2></div></div><div class="stat s-purple"><span class="s-icon"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="6.5" width="13" height="11" rx="2"/><path d="M16 11l5-3v8l-5-3z"/></svg></span><div><small>Active Cameras</small><h2 class="purple">{{ active_camera_count }} / {{ cameras|length }}</h2></div></div></section>
 <section class="grid"><div class="panel" id="live-view"><h3>Live View &amp; ROI Configuration</h3><label class="field-label" for="previewCamera">Select Camera</label><select class="camera-select" id="previewCamera">{% for c in cameras if c['enabled'] %}<option value="{{ c['id'] }}" data-name="{{ c['name'] }}" data-status="{{ c['status'] }}" {% if loop.first %}selected{% endif %}>{{ c['name'] }}</option>{% endfor %}</select><div class="camera-wrap" id="cameraWrap"><img id="cameraStream" alt="Live camera preview" style="display:none;position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#14243f"><div class="placeholder" id="previewPlaceholder"><div style="font-size:42px">📹</div><strong>Camera Preview</strong><div id="previewMessage">Select a camera to start live preview.</div></div><canvas id="roiCanvas"></canvas><span class="cam-badge" id="camBadge">● Select a camera</span><span class="live">LIVE</span></div><div class="button-row" id="roi"><button class="btn" type="button" id="drawRoi">▧ Draw ROI</button><button class="btn secondary" type="button" id="clearRoi">Clear ROI</button><button class="btn" type="button" id="saveRoi">Save ROI</button></div><p class="hint" id="roiMessage">ROI points 3k ho ita wada draw karala save karanna. ROI selected camera ID ekata link wenawa.</p>
 <div class="video-enroll-box" id="video-enroll">
-  <label class="field-label" for="videoEnrollPerson">Video Capture Enrollment</label>
+  <label class="field-label" for="videoEnrollPerson">Walk-through Enrollment (distance profile)</label>
   <div class="button-row">
     <select class="camera-select" id="videoEnrollPerson" style="flex:1;min-width:0;margin:0">
       <option value="">Select person…</option>
       {% for p in people %}{% if p['person_id'] %}<option value="{{ p['id'] }}">{{ p['name'] }} ({{ p['person_id'] }})</option>{% endif %}{% endfor %}
     </select>
-    <button class="btn" type="button" id="videoEnrollBtn">Record &amp; Save Profile (10s)</button>
+    <button class="btn" type="button" id="videoEnrollBtn">Record &amp; Save Profile (20s walk)</button>
+    <button class="btn" type="button" id="captureFrontBtn" data-view="front">Capture Front View</button>
+    <button class="btn" type="button" id="captureBackBtn" data-view="back">Capture Back View</button>
+    <button class="btn secondary" type="button" id="videoEnrollCancel" hidden>Cancel</button>
     <button class="btn danger" type="button" id="profileDeleteBtn">Delete Saved Profile</button>
   </div>
-  <p class="hint" id="videoEnrollMsg">Uses the camera selected above. One person only in view, whole body (head to feet), for 10 seconds: face the camera for ~5 s, then TURN AROUND slowly and show your back for ~5 s - that saves a front AND a back view, so you're recognised even when walking in back-turned. Replaces this person's Appearance, Shape and Pose profiles.</p>
+  <p class="hint" id="videoEnrollMsg">Uses the camera selected above. 1) Walk into the detection area and look at the camera until your name shows on your body box - the system locks onto you. 2) For the next 20 s walk on through the tracking area (face not needed), turn, and walk back towards the camera. Only the locked person is recorded; front and back samples from a distance build a crop dataset and the profile, so you're recognised far away even with your back turned. Replaces this person's Appearance, Shape and Pose profiles and their previous dataset.<br><b>Capture Front View</b> / <b>Capture Back View</b>: save one view at a time, taken inside the detection area (ROI) only. Show your face in the detection area until your name shows, then for Front keep facing the camera; for Back turn round and stand with your back to the camera (both shoulders visible). Front first - it sets the current outfit.</p>
 </div>
 <div class="line-count-box" id="line-counting">
   <div class="line-count-head">
@@ -1128,14 +1141,21 @@ updateCameraPreview();
   const btn = document.getElementById('videoEnrollBtn');
   const out = document.getElementById('videoEnrollMsg');
   const cam = document.getElementById('previewCamera');
+  const cancelBtn = document.getElementById('videoEnrollCancel');
+  let activePk = null;
   if (!personSel || !btn || !out) return;
-  const idleLabel = btn.textContent;
+  const capBtns = [document.getElementById('captureFrontBtn'), document.getElementById('captureBackBtn')].filter(Boolean);
+  const allBtns = [btn, ...capBtns];
+  const idleLabels = new Map(allBtns.map(b => [b, b.textContent]));
+  let activeBtn = btn;
   let timer = null;
 
   function finish(text) {
     if (timer) { clearInterval(timer); timer = null; }
-    btn.disabled = false; personSel.disabled = false;
-    btn.textContent = idleLabel;
+    allBtns.forEach(b => { b.disabled = false; b.textContent = idleLabels.get(b); });
+    personSel.disabled = false;
+    if (cancelBtn) cancelBtn.hidden = true;
+    activePk = null;
     out.textContent = text;
   }
 
@@ -1144,11 +1164,38 @@ updateCameraPreview();
       const r = await fetch(`/admin/people/${encodeURIComponent(personPk)}/video-enroll/status`,
                             {cache: 'no-store', credentials: 'same-origin'});
       const s = await r.json();
-      if (s.state === 'recording') {
-        btn.textContent = `Recording... ${Math.max(1, s.elapsed)}s / ${s.duration}s`;
+      const btn = activeBtn;
+      if (s.mode === 'front' || s.mode === 'back') {
+        if (s.state === 'waiting_face') {
+          btn.textContent = `Waiting for face... ${s.wait_left}s`;
+          out.textContent = 'Step 1: stand in the detection area and look at the camera until your name shows on your body box.';
+          return;
+        }
+        if (s.state === 'recording') {
+          const n = s.frames || 0;
+          const outside = (s.skipped && s.skipped.outside_area) || 0;
+          btn.textContent = `${s.mode === 'front' ? 'Front' : 'Back'}: ${n} / 8`;
+          out.textContent = s.mode === 'front'
+            ? `Locked on body #${s.track_id}. Keep facing the camera... ${n} front samples.`
+            : `Locked on body #${s.track_id}. Now TURN ROUND - back to the camera, both shoulders visible... ${n} back samples.`;
+          if (outside) out.textContent += ' Stay inside the detection area (ROI).';
+          return;
+        }
+        if (s.state === 'analyzing') { btn.textContent = 'Saving...'; if (cancelBtn) cancelBtn.hidden = true; return; }
+      }
+      if (s.state === 'waiting_face') {
+        btn.textContent = `Waiting for face... ${s.wait_left}s`;
+        out.textContent = 'Step 1: walk into the detection area and look at the camera until your name shows on your body box.';
+      } else if (s.state === 'recording') {
+        btn.textContent = `Walking... ${Math.max(1, s.elapsed)}s / ${s.duration}s`;
+        const sk = s.skipped || {};
+        const skipped = (sk.lost || 0) + (sk.crowded || 0) + (sk.small || 0);
+        out.textContent = `Step 2: face locked on body #${s.track_id}. Keep walking through the tracking area, turn and come back. `
+          + `${s.frames} samples (${(s.views && s.views.front) || 0} with face)` + (skipped ? `, ${skipped} skipped (lost / other people near / too far)` : '') + '.';
       } else if (s.state === 'analyzing') {
         btn.textContent = 'Analyzing...';
-        out.textContent = `${s.frames} frames captured - extracting Appearance, Shape and Pose...`;
+        if (cancelBtn) cancelBtn.hidden = true;
+        out.textContent = `${s.frames} samples captured - building front/back dataset, Appearance, Shape and Pose...`;
       } else if (s.state === 'done') {
         finish('Saved: ' + s.summary);
       } else {
@@ -1163,8 +1210,9 @@ updateCameraPreview();
     if (!personPk) { out.textContent = 'Select a person first.'; return; }
     if (!cameraId) { out.textContent = 'Select a camera above first.'; return; }
     const name = personSel.options[personSel.selectedIndex].text;
-    if (!confirm(`Record 10s from the selected camera and REPLACE ${name}'s Appearance, Shape and Pose profiles?`)) return;
-    btn.disabled = true; personSel.disabled = true;
+    activeBtn = btn;
+    if (!confirm(`Walk-through enrollment for ${name} on the selected camera:\n1) show your face in the detection area,\n2) walk through the tracking area for 20 s, turn and come back.\n\nThis REPLACES ${name}'s Appearance, Shape and Pose profiles and body dataset.`)) return;
+    allBtns.forEach(b => { b.disabled = true; }); personSel.disabled = true;
     btn.textContent = 'Starting...';
     try {
       const r = await fetch(`/admin/people/${encodeURIComponent(personPk)}/video-enroll/start`, {
@@ -1174,12 +1222,59 @@ updateCameraPreview();
       });
       const s = await r.json().catch(() => ({}));
       if (!r.ok || !s.ok) { finish('Could not start: ' + (s.message || r.status)); return; }
-      out.textContent = `Recording ${name} — stay in view, full body, single person.`;
-      btn.textContent = `Recording... 1s / ${s.duration}s`;
-      timer = setInterval(() => poll(personPk), 2000);
+      activePk = personPk;
+      if (cancelBtn) cancelBtn.hidden = false;
+      out.textContent = `Waiting for ${name}'s face - walk into the detection area and look at the camera.`;
+      btn.textContent = `Waiting for face... ${s.wait_left}s`;
+      timer = setInterval(() => poll(personPk), 1000);
     } catch (e) {
       finish('Could not start: ' + e.message);
     }
+  });
+
+  capBtns.forEach(cb => cb.addEventListener('click', async () => {
+    const view = cb.dataset.view;
+    const personPk = personSel.value;
+    const cameraId = cam && cam.value;
+    if (!personPk) { out.textContent = 'Select a person first.'; return; }
+    if (!cameraId) { out.textContent = 'Select a camera above first.'; return; }
+    const name = personSel.options[personSel.selectedIndex].text;
+    const how = view === 'front'
+      ? 'show your face in the detection area and keep facing the camera'
+      : 'show your face in the detection area until your name shows, then turn round and stand with your back to the camera';
+    if (!confirm(`Capture ${view.toUpperCase()} view for ${name}:
+${how}.
+
+This replaces ${name}'s saved ${view} view.`)) return;
+    activeBtn = cb;
+    allBtns.forEach(b => { b.disabled = true; }); personSel.disabled = true;
+    cb.textContent = 'Starting...';
+    try {
+      const r = await fetch(`/admin/people/${encodeURIComponent(personPk)}/view-capture/start`, {
+        method: 'POST', credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({camera_id: cameraId, view})
+      });
+      const s = await r.json().catch(() => ({}));
+      if (!r.ok || !s.ok) { finish('Could not start: ' + (s.message || r.status)); return; }
+      activePk = personPk;
+      if (cancelBtn) cancelBtn.hidden = false;
+      out.textContent = `Waiting for ${name}'s face - look at the camera in the detection area.`;
+      cb.textContent = `Waiting for face... ${s.wait_left}s`;
+      timer = setInterval(() => poll(personPk), 1000);
+    } catch (e) {
+      finish('Could not start: ' + e.message);
+    }
+  }));
+
+  if (cancelBtn) cancelBtn.addEventListener('click', async () => {
+    if (!activePk) return;
+    cancelBtn.disabled = true;
+    try {
+      await fetch(`/admin/people/${encodeURIComponent(activePk)}/video-enroll/cancel`,
+                  {method: 'POST', credentials: 'same-origin'});
+    } catch (e) { /* the next poll reports the outcome */ }
+    cancelBtn.disabled = false;
   });
 
   const delBtn = document.getElementById('profileDeleteBtn');
@@ -1187,7 +1282,7 @@ updateCameraPreview();
     const personPk = personSel.value;
     if (!personPk) { out.textContent = 'Select a person first.'; return; }
     const name = personSel.options[personSel.selectedIndex].text;
-    if (!confirm(`Delete ${name}'s saved profile (Appearance front/back, Shape, Pose)?\nFace photos are kept. This cannot be undone.`)) return;
+    if (!confirm(`Delete ${name}'s saved profile (Appearance front/back, Shape, Pose) and walk-through dataset?\nFace photos are kept. This cannot be undone.`)) return;
     delBtn.disabled = true;
     try {
       const r = await fetch(`/admin/people/${encodeURIComponent(personPk)}/profile/delete`,

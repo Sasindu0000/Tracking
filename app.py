@@ -864,6 +864,23 @@ def init_db():
         saved_at TEXT DEFAULT CURRENT_TIMESTAMP,
         last_seen_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_authorized_outfits_person ON authorized_outfits(person_id)")
+    # Distance-band profiles of the CURRENT outfit, from the walk-through enrollment: the
+    # same clothes look different close to the camera and far away in the tracking area,
+    # so a live body is compared with the NEAR or FAR front/back vectors that match its
+    # own distance (box height / frame height vs `split`). Cleared when the outfit changes.
+    db.execute("""CREATE TABLE IF NOT EXISTS authorized_band_profiles (
+        person_id TEXT PRIMARY KEY,
+        split REAL NOT NULL,
+        near_front BLOB, near_back BLOB, far_front BLOB, far_back BLOB,
+        near_samples INTEGER NOT NULL DEFAULT 0, far_samples INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    # Every colour name the camera gave the shirt / trousers during the walk (JSON list):
+    # one pale shirt reads light blue, navy, blue or pink by light and angle.
+    for col_ in ("upper_set", "lower_set"):
+        try:
+            db.execute(f"ALTER TABLE authorized_band_profiles ADD COLUMN {col_} TEXT")
+        except sqlite3.OperationalError:
+            pass
     # Hybrid Re-ID Branch B (body-shape): one running silhouette-ratio vector per
     # REGISTERED person, same rule as authorized_appearance above - only ever
     # written from a genuine FACE confirmation (see maybe_refresh_authorized_profile),
@@ -1684,6 +1701,24 @@ FACE_TURN_MIN_SIM = 0.15  # below this the crop is junk/another thing, not a tur
 # much (stricter than ordinary continuity, so a box that drifted onto a stranger
 # in different clothes is still unnamed).
 FACE_COVER_KEEP_SIM = 0.60
+# Covered face from a distance. Right after a real face match (the person shown their
+# face in the detection area) the track keeps its Authorized box when the face later
+# reads Unknown - covered, turned, tiny and blurred at distance - as long as the same
+# body is still there. A small far-away body never reaches FACE_COVER_KEEP_SIM against
+# its close-up profile, so inside this window a lower clothing score is accepted.
+COVERED_FACE_HOLD_SECONDS = 300.0
+COVERED_BODY_KEEP_SIM = 0.50
+UNKNOWN_BODY_LABEL_AFTER = 2.0   # s a body is tracked unidentified before it is labelled Unknown   # clothes of the carried body vs the face-confirmed person
+# A body track that got its ID back after a break (re-entry, or matched by position after
+# being lost) shows the remembered name only once its clothes PROVE it at this level -
+# otherwise a stranger walking in where the person walked out inherited their name.
+COVERED_BODY_REACQ_SIM = 0.62
+# A person who leaves the camera and comes back within this long gets the same body ID
+# (and box colour / name) back; after it, their live tracking data is forgotten. Unknown
+# people's saved IDs (U-codes, B-codes) are deleted once unseen this long too.
+BODY_MEMORY_SECONDS = 60.0
+UNKNOWN_DATA_TTL_SECONDS = 60.0
+FACE_COVER_KEEP_SIM_RECENT = 0.40
 
 # Exit hand-off guard. An authorized person walking OUT of the frame (or the
 # tracking area) next to an unknown person used to hand their green box to that
@@ -1822,7 +1857,7 @@ UNKNOWN_GALLERY_DAYS = 30              # unknown visitor IDs are remembered for 
 # without restarting. The same setting also controls BODY_TRACK_THRESHOLD below -
 # one dial for "how sure does an appearance match need to be," used everywhere
 # appearance (not a face) is the only evidence for who someone is.
-BODY_MATCH_THRESHOLD_CHOICES = ("0.45", "0.55", "0.65")
+BODY_MATCH_THRESHOLD_CHOICES = ("0.45", "0.55", "0.65", "0.80", "0.90")
 FACELESS_BRIDGE_THRESHOLD = 0.55
 
 
@@ -1843,7 +1878,7 @@ def body_match_threshold(value, default=FACELESS_BRIDGE_THRESHOLD):
 # a looser threshold there is low-risk. This one can hand a REGISTERED person's name to
 # a track that had no evidence at all a moment ago, so a false match is a bigger
 # mistake than losing an anonymous box - hence a stricter default (0.65 vs 0.55).
-AUTHORIZED_BODY_REID_THRESHOLD_CHOICES = ("0.55", "0.65", "0.75")
+AUTHORIZED_BODY_REID_THRESHOLD_CHOICES = ("0.55", "0.65", "0.75", "0.80", "0.90")
 AUTHORIZED_APPEARANCE_DEFAULT_THRESHOLD = 0.65
 # A face confirmation only ever teaches the appearance profile when it is comfortably
 # above the ordinary recognition threshold (not just barely over it) - this margin is
@@ -1973,6 +2008,8 @@ def _archive_current_outfit(db, person_id):
                          snapshot, updated_at, updated_at
                   FROM authorized_appearance WHERE person_id=?""", (person_id,))
     _prune_outfits(db, person_id)
+    # The near/far vectors belong to the outfit that was current - not to the next one.
+    db.execute("DELETE FROM authorized_band_profiles WHERE person_id=?", (person_id,))
 
 
 def _write_current_outfit(db, person_id, emb_bytes, alt_bytes, upper_color, lower_color, snapshot, samples=1):
@@ -2471,7 +2508,52 @@ def _load_authorized_appearance_gallery(db):
             gallery[person_id]["outfits"].append(variant)
         else:
             gallery[person_id] = dict(variant, outfits=[])  # no current outfit: newest saved one stands in
+    try:
+        band_rows = db.execute("SELECT person_id, split, near_front, near_back, far_front, far_back, "
+                               "upper_set, lower_set FROM authorized_band_profiles").fetchall()
+    except sqlite3.Error:
+        band_rows = []
+    for person_id, split, nf, nb, ff, fb, uset, lset in band_rows:
+        entry = gallery.get(person_id)
+        if entry is None or "outfit_id" in entry:
+            continue   # bands belong to the CURRENT outfit only
+        vec = lambda b: _norm_vec(np.frombuffer(b, dtype=np.float32)) if b else None
+        entry["bands"] = {"split": float(split),
+                          "near": [v for v in (vec(nf), vec(nb)) if v is not None],
+                          "far": [v for v in (vec(ff), vec(fb)) if v is not None]}
+        for key_, raw_ in (("upper_set", uset), ("lower_set", lset)):
+            try:
+                entry[key_] = [str(x) for x in json.loads(raw_ or "[]")]
+            except (ValueError, TypeError):
+                entry[key_] = []
     return gallery
+
+
+def _body_distance_ratio(person_box, frame):
+    """How close a body is to the camera: box height / frame height (cut off at the
+    top or bottom of the frame = very close -> 1.0). None when unknown."""
+    if person_box is None or frame is None:
+        return None
+    try:
+        fh = float(frame.shape[0])
+        if _box_is_partial(person_box, frame):
+            return 1.0
+        return max(0.0, float(person_box["y2"]) - float(person_box["y1"])) / max(1.0, fh)
+    except Exception:
+        return None
+
+
+def _band_vectors(variant, box_ratio):
+    """Near/far enrollment vectors of this outfit for a body at box_ratio: the band it
+    is in (the other band only if that one is empty); every band vector when the
+    distance is unknown."""
+    bands = (variant or {}).get("bands")
+    if not bands:
+        return []
+    if box_ratio is None:
+        return list(bands["near"]) + list(bands["far"])
+    first, other = ("near", "far") if box_ratio >= bands["split"] else ("far", "near")
+    return list(bands[first]) or list(bands[other])
 
 
 def _gallery_variants(entry):
@@ -2486,9 +2568,11 @@ def _variant_age_hours(variant, now=None):
     return variant.get("age_hours", 1e9) + (now - variant.get("loaded_at", now)) / 3600.0
 
 
-def _best_outfit_match(entry, appearance, max_age=None):
+def _best_outfit_match(entry, appearance, max_age=None, box_ratio=None):
     """(similarity, outfit) of the person's saved outfit (front or back view) closest
-    to `appearance`; outfits older than max_age hours are skipped. (-1.0, None) if none."""
+    to `appearance`; outfits older than max_age hours are skipped. (-1.0, None) if none.
+    box_ratio (see _body_distance_ratio) also compares the near or far enrollment
+    vectors of that distance."""
     best_sim, best_v = -1.0, None
     if cross_cam_reid is None or appearance is None:
         return best_sim, best_v
@@ -2496,7 +2580,8 @@ def _best_outfit_match(entry, appearance, max_age=None):
     for v in _gallery_variants(entry):
         if max_age is not None and _variant_age_hours(v, now) > max_age:
             continue
-        sims = [cross_cam_reid.cosine(x, appearance) for x in (v.get("appearance"), v.get("appearance_alt"))
+        sims = [cross_cam_reid.cosine(x, appearance)
+                for x in [v.get("appearance"), v.get("appearance_alt")] + _band_vectors(v, box_ratio)
                 if x is not None]
         if sims and max(sims) > best_sim:
             best_sim, best_v = max(sims), v
@@ -2568,7 +2653,7 @@ def update_authorized_appearance(person_id, appearance, db=None):
         print(f"[AuthorizedReID] Could not persist appearance profile for {person_id}: {exc}")
 
 
-def match_authorized_appearance(appearance, threshold):
+def match_authorized_appearance(appearance, threshold, box_ratio=None):
     """Best registered-person match for a faceless person's OSNet vector, or None.
 
     Only ever returns an identity that a real face confirmation already put into the
@@ -2592,7 +2677,7 @@ def match_authorized_appearance(appearance, threshold):
         for pid, entry in _authorized_appearance_gallery.items():
             # Every saved outfit (current + earlier ones), each with its front and its
             # second ("alt", e.g. BACK) view - see _best_outfit_match.
-            sim, variant = _best_outfit_match(entry, appearance)
+            sim, variant = _best_outfit_match(entry, appearance, box_ratio=box_ratio)
             if variant is not None and sim > best_sim:
                 best_id, best_sim, best_entry = pid, sim, variant
     if best_id is None or best_sim < float(threshold):
@@ -2630,6 +2715,7 @@ AUTHORIZED_SESSION_GAP_SECONDS = 180.0  # no sighting for this long = treat the 
 AUTHORIZED_SESSION_BLEND_ALPHA = 0.3     # faster than the cross-day blend (0.2) - only ever the SAME outfit
 AUTHORIZED_SESSION_LOCK = __import__("threading").Lock()
 _authorized_session_profiles = {}        # {person_id: {"appearance": vec, "samples": int, "last_seen": monotonic}}
+
 
 
 def update_authorized_session_appearance(person_id, appearance):
@@ -2694,13 +2780,13 @@ def match_authorized_session_appearance(appearance, threshold):
     return {"person_id": best_id, "name": row[0], "status": row[1], "similarity": best_sim}
 
 
-def match_authorized_appearance_best(appearance, threshold):
+def match_authorized_appearance_best(appearance, threshold, box_ratio=None):
     """The right entry point for matching a faceless sighting to a registered identity:
     tries today's/this-visit's own signature first (match_authorized_session_appearance -
     same outfit, most accurate), then falls back to the long-term cross-day gallery
     (match_authorized_appearance) only when there is no recent session yet."""
     return (match_authorized_session_appearance(appearance, threshold)
-            or match_authorized_appearance(appearance, threshold))
+            or match_authorized_appearance(appearance, threshold, box_ratio=box_ratio))
 
 
 def _query_person_colors(person_id, db=None):
@@ -2731,9 +2817,12 @@ def _colors_conflict(current_upper, current_lower, stored_upper, stored_lower):
     night/IR frame, that part not in view this cycle, or no colour saved yet - is never
     treated as a conflict; only an actual named-colour disagreement (e.g. saved 'blue',
     current 'red') is."""
+    # Only a CLEAR difference counts. Exact-name comparison used to call "blue" vs
+    # "light blue" or "black" vs "dark grey" - the same garment in other light - a
+    # conflict and rejected the right person.
     def differ(a, b):
-        a, b = str(a or "").strip().lower(), str(b or "").strip().lower()
-        return bool(a) and bool(b) and a != "unknown" and b != "unknown" and a != b
+        sim = _colour_part_similarity(a, b)
+        return sim is not None and sim < TOP_COLOUR_VETO
     return differ(current_upper, stored_upper) or differ(current_lower, stored_lower)
 
 
@@ -2996,6 +3085,26 @@ _COLOUR_FAMILIES = {
     "red": "red", "maroon": "red", "pink": "red", "purple": "red",
     "orange": "warm", "yellow": "warm", "brown": "warm", "beige": "warm",
 }
+# Colours a CCTV camera routinely mixes up for the SAME garment (light, shade, white
+# balance, distance): partial credit instead of "different colour". Without these a
+# light-blue shirt read as "white" in sunlight - or brown trousers as "maroon" - scored
+# 0 and the shirt veto rejected the right person.
+_COLOUR_NEAR = {
+    frozenset(("light blue", "white")): 0.5, frozenset(("light blue", "light grey")): 0.5,
+    frozenset(("light blue", "grey")): 0.3, frozenset(("blue", "grey")): 0.3,
+    frozenset(("navy", "black")): 0.6, frozenset(("navy", "dark grey")): 0.5,
+    frozenset(("blue", "teal")): 0.5, frozenset(("green", "teal")): 0.5,
+    frozenset(("light blue", "teal")): 0.5,   # light-blue shirt in shade reads teal
+    frozenset(("navy", "purple")): 0.4, frozenset(("blue", "purple")): 0.4,
+    frozenset(("beige", "white")): 0.4, frozenset(("beige", "light grey")): 0.4,
+    frozenset(("beige", "brown")): 0.5, frozenset(("beige", "yellow")): 0.4, frozenset(("beige", "olive")): 0.3,
+    frozenset(("brown", "maroon")): 0.5, frozenset(("brown", "olive")): 0.4, frozenset(("brown", "orange")): 0.5,
+    frozenset(("brown", "dark grey")): 0.3, frozenset(("brown", "black")): 0.3,
+    frozenset(("orange", "red")): 0.5, frozenset(("orange", "yellow")): 0.5,
+    frozenset(("maroon", "purple")): 0.5, frozenset(("pink", "purple")): 0.4, frozenset(("pink", "beige")): 0.3,
+    frozenset(("olive", "dark grey")): 0.3, frozenset(("dark green", "black")): 0.4,
+    frozenset(("white", "light grey")): 0.6,
+}
 FEATURE_CLOTHING_FLOOR = 0.10   # clothing must reach (threshold - this) - shape/pose alone never name anyone
 
 
@@ -3008,6 +3117,7 @@ def _box_is_partial(box, frame):
         return False
     h = frame.shape[0]
     return float(box.get("y1", 0)) <= 3 or float(box.get("y2", h)) >= h - 3
+NO_COLOUR_EXTRA_THRESHOLD = 0.05  # colours unreadable this frame: OSNet must be this much surer
 FEATURE_MARGIN = 0.05           # winner must beat the next registered person's score by this
 TOP_COLOUR_VETO = 0.3           # top colour similarity below this = a different shirt: never named
 
@@ -3029,12 +3139,39 @@ def _colour_part_similarity(a, b):
             if steps == 1:
                 return 0.6
             return 0.3 if (steps == 2 and group is _COLOUR_GROUPS[0]) else 0.0
+    near = _COLOUR_NEAR.get(frozenset((a, b)))
+    if near is not None:
+        return near
     # Very dark colours read as black/navy/dark grey interchangeably in shadow.
     dark = {"black", "dark grey", "navy", "dark green", "maroon"}
     if a in dark and b in dark:
         return 0.5
     fa, fb = _COLOUR_FAMILIES.get(a), _COLOUR_FAMILIES.get(b)
     return 0.25 if fa and fa == fb else 0.0
+
+
+COLOUR_SET_MIN_SHARE = 0.10   # a colour name read on at least this share of enrollment frames
+COLOUR_SET_MAX = 4
+
+
+def _colour_set(samples, part):
+    """Colour names given to one garment across many samples, most frequent first."""
+    counts = {}
+    for s_ in samples or ():
+        name = ((s_ or {}).get(part) or {}).get("name")
+        if name and name != "unknown":
+            counts[name] = counts.get(name, 0) + 1
+    total = sum(counts.values())
+    if not total:
+        return []
+    names = sorted(counts, key=counts.get, reverse=True)
+    return [n for n in names if counts[n] / total >= COLOUR_SET_MIN_SHARE][:COLOUR_SET_MAX]
+
+
+def _part_sim_any(live, stored_names):
+    """Best similarity of a live colour to ANY of the names stored for that garment."""
+    sims = [x for x in (_colour_part_similarity(live, n) for n in stored_names if n) if x is not None]
+    return max(sims) if sims else None
 
 
 def _colour_similarity(live_upper, live_lower, stored_upper, stored_lower):
@@ -3077,6 +3214,7 @@ def identify_by_features(appearance, threshold, frame, person_box, settings, cam
         fresh = {pid for pid, e in _authorized_session_profiles.items()
                  if now - e["last_seen"] <= FRESH_VISIT_SECONDS}
     # Live features of this body - read ONCE, compared with every candidate.
+    box_ratio = _body_distance_ratio(person_box, frame)   # near / far: picks the enrollment band
     live_upper = live_lower = None
     if weights.get("colour", 0) > 0 and sample_clothes_person is not None and frame is not None and person_box is not None:
         try:
@@ -3132,12 +3270,17 @@ def identify_by_features(appearance, threshold, frame, person_box, settings, cam
             for key in ("appearance", "appearance_alt"):
                 if v.get(key) is not None:
                     sims.append(cross_cam_reid.cosine(v[key], appearance))
+            for bv in _band_vectors(v, box_ratio):
+                sims.append(cross_cam_reid.cosine(bv, appearance))
             if not sims:
                 continue
             app_sim = max(0.0, max(sims))
-            colour = _colour_similarity(live_upper, live_lower, v.get("upper_color"), v.get("lower_color"))
-            top = _colour_part_similarity(live_upper, v.get("upper_color"))
-            if top is not None and top < TOP_COLOUR_VETO:
+            # The saved colour plus every name the camera gave that garment during the walk.
+            top = _part_sim_any(live_upper, [v.get("upper_color")] + list(v.get("upper_set") or ()))
+            bottom = _part_sim_any(live_lower, [v.get("lower_color")] + list(v.get("lower_set") or ()))
+            parts_ = [x for x in (top, bottom) if x is not None]
+            colour = sum(parts_) / len(parts_) if parts_ else None
+            if (top is not None and top < TOP_COLOUR_VETO) or (bottom is not None and bottom < TOP_COLOUR_VETO):
                 # The shirt is clearly a different colour from THIS outfit (light blue vs
                 # navy, white vs navy). OSNet sees "blue shirt + dark trousers" as nearly
                 # the same - a different man in a light-blue shirt scored 0.76 on clothing.
@@ -3172,6 +3315,8 @@ def identify_by_features(appearance, threshold, frame, person_box, settings, cam
     results.sort(key=lambda r: r["fused"], reverse=True)
     best = results[0]
     need = float(threshold) + (0.0 if best["in_visit"] else DIRECT_ENTRY_EXTRA_THRESHOLD)
+    if best["colour"] is None and live_upper is None and live_lower is None:
+        need += NO_COLOUR_EXTRA_THRESHOLD   # clothing shape alone: two men in dark clothes look alike
     reason = ""
     if best["app"] < float(threshold) - FEATURE_CLOTHING_FLOOR:
         reason = "clothing too different"
@@ -3262,7 +3407,8 @@ def match_authorized_appearance_verified(appearance, threshold, frame=None, pers
         # Face not visible: the FEATURES decide (clothing + colour + shape + pose,
         # admin weights) - colour is a weighted feature here, not a hard veto.
         return identify_by_features(appearance, threshold, frame, person_box, current_settings, camera_id)
-    matched = match_authorized_appearance_best(appearance, threshold)
+    matched = match_authorized_appearance_best(appearance, threshold,
+                                               box_ratio=_body_distance_ratio(person_box, frame))
     if matched is not None and sample_clothes_person is not None and frame is not None and person_box is not None:
         try:
             sample = sample_clothes_person(frame, person_box, face=face)
@@ -3300,7 +3446,7 @@ REID_DIAG_INTERVAL = 5.0  # seconds between Re-ID diagnostic prints per camera (
 # on a different camera" stays one identity, start to finish, as asked for. A brand
 # new B-code is only minted for a body that has never been matched to any face at all.
 BODY_TRACK_THRESHOLD = 0.55  # fallback only; assign_body_code()'s threshold= argument wins when given
-BODY_TRACK_MAX_AGE_SECONDS = 45.0
+BODY_TRACK_MAX_AGE_SECONDS = 60.0   # = UNKNOWN_DATA_TTL_SECONDS: unknown body data kept 1 minute
 BODY_TRACK_GALLERY_LOCK = __import__("threading").Lock()
 BODY_TRACK_GALLERY = []                # [{"code", "appearance", "last_seen", "camera_id"}]
 _next_body_track_code = 1
@@ -4259,7 +4405,27 @@ def _covered_face_keeps_name(track, body, frame):
         sess_app = sess["appearance"] if sess is not None else None
     if sess_app is not None:
         sim = max(sim, cross_cam_reid.cosine(sess_app, live))
-    return sim >= FACE_COVER_KEEP_SIM
+    recent = time.monotonic() - float(track.get("face_seen_at") or -1e9) <= COVERED_FACE_HOLD_SECONDS
+    return sim >= (FACE_COVER_KEEP_SIM_RECENT if recent else FACE_COVER_KEEP_SIM)
+
+
+def _covered_face_holds_track(det, tr, frame, person_box):
+    """True when a face detection that reads Unknown must NOT overwrite the name of a
+    track whose authorized person's face was matched recently: their face is covered
+    or unreadable at a distance. Needs the same body still under the track (clothes
+    still similar, not crowded); a face that clearly matches a DIFFERENT registered
+    person is never held."""
+    if str(tr.get("recognized_status") or "").strip().lower() != "authorized":
+        return False
+    if not str(tr.get("recognized_id") or "").strip():
+        return False
+    if time.monotonic() - float(tr.get("face_seen_at") or -1e9) > COVERED_FACE_HOLD_SECONDS:
+        return False
+    if str(det.get("recognized_status") or "Unknown").strip().lower() not in ("unknown", "not found", ""):
+        return False   # a real (different) identity is being read - not a covered face
+    if person_box is None or person_box.get("crowded") or frame is None:
+        return False
+    return _covered_face_keeps_name(tr, person_box, frame)
 
 
 def _unname_bodies_with_unknown_faces(bodies, tracks, camera_id, box_iou, settings=None, frame=None):
@@ -4361,7 +4527,8 @@ def _name_bodies_from_outside_faces(faces, bodies, tracks, frame, next_track_id,
                 try:
                     live = cross_cam_reid.extract_embedding_from_box(frame, body)
                     if live is not None:
-                        app_sim, _ = _best_outfit_match(entry, live, max_age=max_age)  # any recent outfit
+                        app_sim, _ = _best_outfit_match(entry, live, max_age=max_age,
+                                                        box_ratio=_body_distance_ratio(body, frame))  # any recent outfit
                         if app_sim < OUTSIDE_FACE_CLOTHING_FLOOR:
                             continue
                 except Exception:
@@ -4955,6 +5122,44 @@ def _link_identity_to_bodies(identity_boxes, body_view):
     return links
 
 
+def _body_clothes_emb(raw_frame, b):
+    """OSNet clothing embedding of a tracked body box (full-res raw frame), or None."""
+    if cross_cam_reid is None or raw_frame is None:
+        return None
+    try:
+        h, w = raw_frame.shape[:2]
+        box = {"x1": max(0, int(b["x1"])), "y1": max(0, int(b["y1"])),
+               "x2": min(w - 1, int(b["x2"])), "y2": min(h - 1, int(b["y2"]))}
+        if box["x2"] - box["x1"] < 16 or box["y2"] - box["y1"] < 32:
+            return None
+        return cross_cam_reid.extract_embedding_from_box(raw_frame, box)
+    except Exception:
+        return None
+
+
+def _body_colours(raw_frame, b):
+    """(upper, lower) colour names of a tracked body box, None where unreadable."""
+    if sample_clothes_person is None or raw_frame is None:
+        return None, None
+    try:
+        s_ = sample_clothes_person(raw_frame, {k: b[k] for k in ("x1", "y1", "x2", "y2")})
+        if s_.get("night"):
+            return None, None   # IR / greyscale: colours mean nothing
+        return (s_.get("upper") or {}).get("name"), (s_.get("lower") or {}).get("name")
+    except Exception:
+        return None, None
+
+
+def _colours_clash(live, stored):
+    """True when the shirt OR the trousers are clearly unlike EVERY colour name that
+    garment was given while the face proved who it is (stored = ([upper names], [lower names]))."""
+    for a, names in zip(live or (None, None), stored or ((), ())):
+        sim = _part_sim_any(a, list(names or ()))
+        if sim is not None and sim < TOP_COLOUR_VETO:
+            return True
+    return False
+
+
 def _draw_dashed_rect(frame, p1, p2, color, dash=8):
     (x1, y1), (x2, y2) = p1, p2
     for x in range(x1, x2, dash * 2):
@@ -5060,6 +5265,7 @@ def _camera_worker_loop(worker):
         people_all = []   # every person box, before the Tracking Area filter (face->body linking)
         last_people_at = 0.0
         body_trk = None   # body_tracker.BodyTracker for this camera (tracker_engine = kalman)
+        body_identity = {}   # body track id -> {"name","id","t"}: last face-confirmed AUTHORIZED person on that body
         polygon = None    # ROI polygon of the latest detection cycle (also read when drawing)
         # {id(person_dict): (bgr_color, label)} for the faceless people_full boxes this
         # cycle, filled in by update_tracks() when "Track People Without Faces" is ON -
@@ -5329,6 +5535,10 @@ def _camera_worker_loop(worker):
                 # Weak evidence (an "uncertain" frame, or an enlarged head-crop face that came out
                 # Unknown) cannot overwrite a name this track has already earned.
                 hold_identity = distant_faces is not None and distant_faces.holds_identity(det, tr)
+                if (not hold_identity and "recognized_name" in det
+                        and str(tr.get("recognized_status") or "").strip().lower() == "authorized"
+                        and str(det.get("recognized_status") or "Unknown").strip().lower() in ("unknown", "not found", "")):
+                    hold_identity = _covered_face_holds_track(det, tr, frame, _cached_person_box_for_det())
                 if "recognized_name" in det and not hold_identity:
                     previous_status = str(tr.get("recognized_status", "Unknown")).strip().lower()
                     previous_name = str(tr.get("recognized_name", "Unknown")).strip().lower()
@@ -5359,7 +5569,9 @@ def _camera_worker_loop(worker):
                 tr["source"] = det.get("source", "main")
                 tr["last_hit"] = time.monotonic()
                 tr["last_verified_hit"] = tr["last_hit"]  # genuine evidence (a face match) this cycle
-                tr["face_seen_at"] = tr["last_hit"]       # opens the turn-around hold (FACE_TURN_HOLD_SECONDS)
+                if not (hold_identity and str(det.get("recognized_status") or "Unknown").strip().lower()
+                        in ("unknown", "not found", "")):
+                    tr["face_seen_at"] = tr["last_hit"]   # opens the turn-around hold (FACE_TURN_HOLD_SECONDS)
                 if det.get("embedding") is not None:
                     tr["embedding"] = det.get("embedding")  # latest face vector (Access History unknown IDs)
                     # Only spend the OSNet inference when something that actually needs it
@@ -6424,7 +6636,8 @@ def _camera_worker_loop(worker):
                                "recognized_id": tr.get("recognized_id", ""),
                                "recognized_status": tr.get("recognized_status", "Unknown"),
                                "recognized_similarity": tr.get("recognized_similarity", 0.0),
-                               "last_hit": tr.get("last_hit", 0.0)})
+                               "last_hit": tr.get("last_hit", 0.0),
+                               "face_seen_at": tr.get("face_seen_at", -1e9)})
             return result
 
         def dedupe_drawn_boxes(boxes):
@@ -6653,7 +6866,16 @@ def _camera_worker_loop(worker):
                                     # their track); everything else still sees only the normal ones.
                                     raw = detect_people(infer_frame, score_threshold=min(trk_cfg.low_thresh, PERSON_SCORE_THRESHOLD))
                                     all_scaled = [_scale_person_box(p, inv) for p in raw]
-                                    body_trk.update(all_scaled, now)   # writes p["track_id"] on matched boxes
+                                    # Clothing embeddings (lazy, ~1 per person per second) let the
+                                    # tracker keep a fast mover's ID and give a returning person
+                                    # (within 60 s) their old ID back - see body_tracker.py.
+                                    trk_embed = None
+                                    if cross_cam_reid is not None and cross_cam_reid.osnet_available():
+                                        _emb_frame = captured_frame
+                                        def trk_embed(p_, _f=_emb_frame):
+                                            return cross_cam_reid.extract_embedding_from_box(_f, p_)
+                                    body_trk.update(all_scaled, now, embed_fn=trk_embed,
+                                                    frame_wh=(captured_frame.shape[1], captured_frame.shape[0]))   # writes p["track_id"] on matched boxes
                                     people_all = [p for p in all_scaled if p.get("score", 0.0) >= PERSON_SCORE_THRESHOLD]
                                     people = [p for p in raw if p.get("score", 0.0) >= PERSON_SCORE_THRESHOLD]
                                 else:
@@ -6679,14 +6901,14 @@ def _camera_worker_loop(worker):
                         # profile learning, in the same crop framing used later), otherwise the
                         # person arrives in the tracking area looking like a stranger and loses
                         # the green box. Only NEW faceless tracking is limited to the area below.
+                        # Back-turned bodies in the DETECTION AREA are identified too: the face can't
+                        # decide for someone standing with their back to the camera, and their saved
+                        # back view (Capture Back View) must name them there as well, not only in the
+                        # tracking area. A body whose face IS visible in the ROI is left out of the
+                        # faceless list below (its face decides), so "Outside ROI" still keeps
+                        # clothing matching from overruling faces at the door.
                         tracking_area_mode = current_settings.get("tracking_area", "Full Area")
                         people_full = people_all
-                        if tracking_area_mode == "Outside ROI" and polygon is not None:
-                            people_full = [
-                                p for p in people_all
-                                if cv2.pointPolygonTest(
-                                    polygon, (int((p["x1"] + p["x2"]) / 2), int((p["y1"] + p["y2"]) / 2)), False) < 0
-                            ]
 
                         # Appearance colour samples on the small frame (cheap).
                         # Person detection ON: colours come from the person mask (sampled every person run).
@@ -6902,6 +7124,13 @@ def _camera_worker_loop(worker):
                                 tr["last_logged_at"] = now_relog
                                 if new_ev:
                                     tr["event_id"] = new_ev
+                    # Unknown people still in view keep their U-/B-code (the 1-minute purge
+                    # only removes codes nobody is carrying - see purge_unknown_data()).
+                    _live_now = time.monotonic()
+                    for tr_ in tracks:
+                        for ck_ in ("unknown_code", "body_code"):
+                            if tr_.get(ck_):
+                                _LIVE_UNKNOWN_CODES[str(tr_[ck_])] = _live_now
                     # Draw the smoothed, tracked coordinates on every output frame.
                     smoothed_faces = dedupe_drawn_boxes(get_smoothed_boxes(frame.shape[1], frame.shape[0]))
                     # Kalman body tracker: ONE persistent box per person (camera-local track
@@ -6912,6 +7141,7 @@ def _camera_worker_loop(worker):
                     if body_trk is not None and current_settings.get("person_boxes", "1") == "1":
                         body_view = body_trk.boxes_at(time.monotonic())
                         rec_on = current_settings.get("face_recognition", "1") == "1"
+                        settings_diag_on = current_settings.get("reid_diagnostics", "0") == "1"
                         links = _link_identity_to_bodies(smoothed_faces, body_view)
                         linked_body = {j: i for i, j in links.items()}
                         fh_, fw_ = frame.shape[:2]
@@ -6921,11 +7151,120 @@ def _camera_worker_loop(worker):
                             if p2[0] <= p1[0] or p2[1] <= p1[1]:
                                 continue
                             i = linked_body.get(j)
-                            if i is not None:
+                            ident = smoothed_faces[i] if i is not None else None
+                            # Authorized person's body box stays Authorized while their face is
+                            # covered / looking down / too small to read (no face box at all, or
+                            # one that reads Unknown): the Kalman body track keeps its ID, so it
+                            # carries the last face-confirmed identity for COVERED_FACE_HOLD_SECONDS.
+                            now_id = time.monotonic()
+                            tid = b["track_id"]
+                            ident_label = _identity_color_label(ident, rec_on)[1] if ident is not None else None
+                            ident_auth = (ident is not None and rec_on
+                                          and str(ident.get("recognized_status") or "").strip().lower() == "authorized"
+                                          and bool(str(ident.get("recognized_id") or "").strip()))
+                            face_fresh = ident is not None and now_id - float(ident.get("face_seen_at", -1e9)) <= 2.0
+                            ent = body_identity.get(tid) if rec_on else None
+                            if ent is not None and ent.get("trk") is not body_trk:
+                                # Track IDs restart at 1 when the body tracker is recreated: an entry from the
+                                # old tracker must never name a new person's track.
+                                body_identity.pop(tid, None)
+                                ent = None
+                            # Remember what a FACE just said about this body: an Authorized person, or an Unknown
+                            # one. An Unknown face never replaces an Authorized memory (that is a covered face).
+                            crowded_now = any(k != j and _plain_iou(b, o) >= 0.30 for k, o in enumerate(body_view))
+                            kind_now = "authorized" if (ident_auth and face_fresh) else (
+                                "unknown" if (rec_on and ident_label == "Unknown" and face_fresh) else None)
+                            if kind_now is not None and not (kind_now == "unknown" and ent is not None and ent["kind"] == "authorized"):
+                                pid_now = str(ident.get("recognized_id") or "") if kind_now == "authorized" else ""
+                                if ent is None or ent["kind"] != kind_now or ent["id"] != pid_now:
+                                    ent = {"trk": body_trk, "kind": kind_now, "embs": [], "chk_t": 0.0, "bad": 0}
+                                ent.update(name=ident.get("recognized_name", "") if kind_now == "authorized" else "Unknown",
+                                           id=pid_now, t=now_id, verified_t=now_id)   # a real face just proved it
+                                if now_id - ent["chk_t"] >= 1.0 and not b["predicted"]:
+                                    ent["chk_t"] = now_id
+                                    e_ = _body_clothes_emb(captured_frame, b)   # what this person's clothes look like now
+                                    if e_ is not None:
+                                        ent["embs"] = (ent["embs"] + [e_])[-4:]
+                                    if not crowded_now:
+                                        cu_, cl_ = _body_colours(captured_frame, b)
+                                        old_u, old_l = ent.get("cols") or ([], [])
+                                        ent["cols"] = ((old_u + [cu_])[-8:] if cu_ else old_u,
+                                                       (old_l + [cl_])[-8:] if cl_ else old_l)
+                                body_identity[tid] = ent
+                            if ent is not None:
+                                ent["seen"] = now_id
+                            kept = ent if rec_on else None
+                            if kept is not None and (ident is None or ident_label in ("", "Unknown")):
+                                # The face is gone (turned, covered, too small) but the body track - and its ID - goes on:
+                                # keep the box coloured as before. Clothes only VETO (two clear mismatches in a row = a
+                                # different person walked into this track); they are not required, so losing the face
+                                # alone never drops the colour.
+                                crowded_ = crowded_now
+                                if crowded_:
+                                    kept["crowd_t"] = now_id   # people overlapping: the tracker may swap IDs here
+                                reacq_ok = True
+                                if max(float(b.get("reacquired_t", -1e9)), float(kept.get("crowd_t", -1e9))) > float(kept.get("verified_t", -1e9)) and not crowded_:
+                                    # This ID came back after a break. Show the name only when the
+                                    # clothes prove it is the same person; a clear mismatch forgets it.
+                                    reacq_ok = False
+                                    e_ = _body_clothes_emb(captured_frame, b) if (kept["embs"] and not b["predicted"]) else None
+                                    if e_ is not None and cross_cam_reid is not None:
+                                        sim_ = max(cross_cam_reid.cosine(x_, e_) for x_ in kept["embs"])
+                                        if _colours_clash(_body_colours(captured_frame, b), kept.get("cols")):
+                                            sim_ = min(sim_, 0.0)   # other shirt / trousers colour: not them
+                                        if sim_ >= COVERED_BODY_REACQ_SIM:
+                                            kept["verified_t"], kept["bad"], reacq_ok = now_id, 0, True
+                                        elif sim_ < COVERED_BODY_KEEP_SIM:
+                                            kept["bad"] = 2   # someone else: dropped below
+                                    if settings_diag_on and not reacq_ok:
+                                        print(f"[BodyID] cam {camera_id}: body #{tid} came back / crossed someone - "
+                                              f"{kept['name']} not shown until clothes prove it")
+                                if kept["embs"] and cross_cam_reid is not None and now_id - kept["chk_t"] >= 1.0 and not b["predicted"]:
+                                    kept["chk_t"] = now_id
+                                    e_ = _body_clothes_emb(captured_frame, b)
+                                    if e_ is not None:
+                                        sim_ = max(cross_cam_reid.cosine(x_, e_) for x_ in kept["embs"])
+                                        # Colour names are coarse (a light-blue shirt in shade and a green one both read
+                                        # "teal"), so they only count when the clothing match itself is not strong.
+                                        clash_ = sim_ < 0.70 and _colours_clash(_body_colours(captured_frame, b), kept.get("cols"))
+                                        if clash_ and settings_diag_on:
+                                            print(f"[BodyID] cam {camera_id}: body #{tid} clothes colour differs from {kept['name']}")
+                                        # very different clothes: one reading is enough
+                                        if clash_:
+                                            kept["bad"] += 1     # shirt / trousers another colour: 2 reads in a row = drop
+                                        else:
+                                            kept["bad"] = (2 if sim_ < 0.30 else kept["bad"] + 1) if sim_ < COVERED_BODY_KEEP_SIM else 0
+                                        if sim_ >= 0.65 and not clash_ and not crowded_:
+                                            kept["embs"] = (kept["embs"] + [e_])[-4:]   # learns the back view
+                                if (now_id - kept["t"] <= COVERED_FACE_HOLD_SECONDS and not crowded_ and kept["bad"] < 2 and reacq_ok
+                                        and not (kept["kind"] == "unknown" and ident is not None)):
+                                    held = ({"recognized_name": kept["name"], "recognized_id": kept["id"], "recognized_status": "Authorized"}
+                                            if kept["kind"] == "authorized" else
+                                            {"recognized_name": "Unknown", "recognized_id": "", "recognized_status": "Unknown"})
+                                    if i is not None:
+                                        smoothed_faces[i].update(held)   # the face box takes the same colour (per-frame copy)
+                                    held_label = _identity_color_label(held, rec_on)
+                                else:
+                                    if kept["bad"] >= 2:
+                                        body_identity.pop(tid, None)   # a different person - forget the old identity
+                                    kept = None
+                            else:
+                                kept = None
+                            if kept is not None and i is None:
+                                color, label = held_label
+                            elif i is not None:
                                 ident = smoothed_faces[i]
                                 color, label = _identity_color_label(ident, rec_on)
                                 ident["_linked_body"] = True
                                 ident["_body_sized"] = (ident["y2"] - ident["y1"]) >= 0.5 * (b["y2"] - b["y1"])
+                            elif (rec_on and float(b.get("age", 0.0)) >= UNKNOWN_BODY_LABEL_AFTER
+                                  and _roi_contains_point(polygon, (b["x1"] + b["x2"]) / 2.0, b["y2"] - 2) is not True):
+                                # Tracking area only - in the detection area the FACE decides, so someone
+                                # walking in is not called Unknown before their face has been read.
+                                # Nobody has identified this body (no face box on it, no kept name):
+                                # it is an Unknown person - say so at once and keep saying it while
+                                # they stand still, instead of a neutral "Person" box.
+                                color, label = _identity_color_label({"recognized_status": "Unknown"}, rec_on)
                             else:
                                 # Drawn everywhere (ROI too): the same #id box follows the person
                                 # from the door into the tracking area. Display only - Re-ID and
@@ -6935,19 +7274,32 @@ def _camera_worker_loop(worker):
                             if b["predicted"] and b["since_update"] > 0.5:
                                 _draw_dashed_rect(frame, p1, p2, color)   # detector hasn't seen them for a while
                             else:
-                                cv2.rectangle(frame, p1, p2, color, 2 if i is not None else 1, cv2.LINE_AA)
+                                cv2.rectangle(frame, p1, p2, color, 2 if (i is not None or kept is not None) else 1, cv2.LINE_AA)
                             (tw, th), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
                             cv2.rectangle(frame, p1, (p1[0] + tw + 8, p1[1] + th + base + 6), color, -1)
                             cv2.putText(frame, label, (p1[0] + 4, p1[1] + th + 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                                         (255, 255, 255), 1, cv2.LINE_AA)
+                        live_ids = {b_["track_id"] for b_ in body_view}
+                        # Gone for over a minute (left the camera and not back): forget them -
+                        # Unknown people's data is not kept longer than BODY_MEMORY_SECONDS.
+                        for k_ in [k_ for k_ in body_identity if k_ not in live_ids and
+                                   time.monotonic() - body_identity[k_].get("seen", body_identity[k_]["t"]) > BODY_MEMORY_SECONDS]:
+                            body_identity.pop(k_, None)
                         # Snapshot for /api/cameras/<id>/tracks (read-only JSON; no images, no masks).
+                        # "raw" is the un-annotated frame these boxes belong to (never sent
+                        # to the browser) - walk-through enrollment crops the person from it.
+                        snap_mono = time.monotonic()
                         worker.track_snapshot = {
-                            "t": time.time(), "engine": "kalman",
+                            "t": time.time(), "engine": "kalman", "raw": captured_frame,
                             "tracks": [{"camera_id": int(camera_id), "track_id": b["track_id"],
                                         "box": [round(b["x1"]), round(b["y1"]), round(b["x2"]), round(b["y2"])],
                                         "predicted": b["predicted"], "state": b["state"],
                                         "since_update": round(b["since_update"], 2),
                                         "identity": (_identity_color_label(smoothed_faces[linked_body[j]], rec_on)[1]
+                                                     if j in linked_body else None),
+                                        "person_id": (str(smoothed_faces[linked_body[j]].get("recognized_id") or "")
+                                                      if j in linked_body and rec_on else ""),
+                                        "face_age": (round(snap_mono - float(smoothed_faces[linked_body[j]].get("face_seen_at", -1e9)), 2)
                                                      if j in linked_body else None)}
                                        for j, b in enumerate(body_view)]}
                         # Body-sized identity boxes are now drawn as the body box; face boxes stay.
@@ -8598,6 +8950,50 @@ def run_retention_cleanup():
     return summary
 
 
+_LIVE_UNKNOWN_CODES = {}   # U-/B-code -> monotonic time a live track last carried it
+
+
+def purge_unknown_data():
+    """Delete Unknown people's identity data once they have not been seen for
+    UNKNOWN_DATA_TTL_SECONDS: U-codes (unknown_faces: face + clothing vectors), B-codes
+    (body_persons: clothing vector) and the in-memory body gallery. A code on a track
+    that is still in view is never removed. Event logs, Access History rows and their
+    photos are records, not identity data - they are left alone (Retention settings).
+    Returns the number of codes deleted."""
+    global _unknown_gallery
+    now = time.monotonic()
+    for c in [c for c, t in _LIVE_UNKNOWN_CODES.items() if now - t > UNKNOWN_DATA_TTL_SECONDS]:
+        _LIVE_UNKNOWN_CODES.pop(c, None)
+    live = set(_LIVE_UNKNOWN_CODES)
+    secs = f"-{int(UNKNOWN_DATA_TTL_SECONDS)} seconds"
+    removed = 0
+    try:
+        with sqlite3.connect(DB_PATH, timeout=5) as db:
+            old_u = [r[0] for r in db.execute(
+                "SELECT code FROM unknown_faces WHERE last_seen < datetime('now','localtime',?)", (secs,)) if r[0]]
+            old_b = [r[0] for r in db.execute(
+                "SELECT code FROM body_persons WHERE last_seen < datetime('now',?)", (secs,)) if r[0]]
+            old_u = [c for c in old_u if c not in live]
+            old_b = [c for c in old_b if c not in live]
+            for table, codes in (("unknown_faces", old_u), ("body_persons", old_b)):
+                for i in range(0, len(codes), 200):
+                    chunk = codes[i:i + 200]
+                    db.execute(f"DELETE FROM {table} WHERE code IN ({','.join('?' * len(chunk))})", chunk)
+            removed = len(old_u) + len(old_b)
+            db.commit()
+    except sqlite3.Error as exc:
+        print(f"[UnknownPurge] Could not purge: {exc}")
+        return 0
+    with BODY_TRACK_GALLERY_LOCK:
+        BODY_TRACK_GALLERY[:] = [g for g in BODY_TRACK_GALLERY
+                                 if g["code"] in live or now - g["last_seen"] <= UNKNOWN_DATA_TTL_SECONDS]
+    if removed:
+        with ACCESS_HISTORY_LOCK:
+            _unknown_gallery = None   # reload without the deleted codes
+        print(f"[UnknownPurge] Deleted {removed} unknown ID(s) not seen for {int(UNKNOWN_DATA_TTL_SECONDS)}s")
+    return removed
+
+
 def start_retention_thread():
     """Run the clean-up 1 minute after start, then every hour."""
     global _retention_thread
@@ -8612,6 +9008,15 @@ def start_retention_thread():
             stop.wait(3600)
     _retention_thread = __import__("threading").Thread(target=loop, name="RetentionCleanup", daemon=True)
     _retention_thread.start()
+
+    def unknown_loop():
+        stop = __import__("threading").Event()
+        while not stop.wait(10):
+            try:
+                purge_unknown_data()
+            except Exception as exc:
+                print(f"[UnknownPurge] {exc}")
+    __import__("threading").Thread(target=unknown_loop, name="UnknownPurge", daemon=True).start()
 
 
 @app.route("/admin/retention", methods=["POST"])
@@ -8809,7 +9214,7 @@ def set_body_match_threshold():
     payload = request.get_json(silent=True) or {}
     value = str(payload.get("threshold", ""))
     if value not in BODY_MATCH_THRESHOLD_CHOICES:
-        return jsonify(ok=False, message="Choose 0.45, 0.55 or 0.65."), 400
+        return jsonify(ok=False, message="Choose 0.45, 0.55, 0.65, 0.80 or 0.90."), 400
     save_settings({"body_match_threshold": value})
     return jsonify(ok=True, threshold=value, message=f"Body/Clothing Match Sensitivity set to {value}.")
 
@@ -8903,7 +9308,7 @@ def set_authorized_body_reid_threshold():
     payload = request.get_json(silent=True) or {}
     value = str(payload.get("threshold", ""))
     if value not in AUTHORIZED_BODY_REID_THRESHOLD_CHOICES:
-        return jsonify(ok=False, message="Choose 0.55, 0.65 or 0.75."), 400
+        return jsonify(ok=False, message="Choose 0.55, 0.65, 0.75, 0.80 or 0.90."), 400
     save_settings({"authorized_body_reid_threshold": value})
     return jsonify(ok=True, threshold=value, message=f"Authorized Match Sensitivity set to {value}.")
 
@@ -9328,10 +9733,12 @@ def delete_person_profile(person_pk):
         return jsonify(ok=False, message="Person not found."), 404
     pid = person["person_id"]
     job = _VIDEO_ENROLL_JOBS.get(person_pk)
-    if job and job.get("state") in ("recording", "analyzing"):
+    if job and job.get("state") in _VIDEO_ENROLL_ACTIVE:
         return jsonify(ok=False, message="Recording is running for this person - wait until it finishes."), 409
     removed = {}
+    removed["dataset"] = _clear_walk_dataset(pid)
     removed["outfits"] = db.execute("DELETE FROM authorized_outfits WHERE person_id=?", (pid,)).rowcount
+    db.execute("DELETE FROM authorized_band_profiles WHERE person_id=?", (pid,))
     for table, label in (("authorized_appearance", "appearance"), ("body_shape_features", "shape"),
                          ("pose_features", "pose")):
         removed[label] = db.execute(f"DELETE FROM {table} WHERE person_id=?", (pid,)).rowcount
@@ -9432,6 +9839,7 @@ def saved_profile_delete():
     elif kind == "current" and key:
         pid = key
         db.execute("DELETE FROM authorized_appearance WHERE person_id=?", (pid,))
+        db.execute("DELETE FROM authorized_band_profiles WHERE person_id=?", (pid,))
         newest = db.execute(
             "SELECT id, appearance_embedding, appearance_embedding_alt, upper_color, lower_color, snapshot, last_seen_at "
             "FROM authorized_outfits WHERE person_id=? ORDER BY last_seen_at DESC, id DESC LIMIT 1", (pid,)).fetchone()
@@ -9445,8 +9853,10 @@ def saved_profile_delete():
             msg = "Current outfit deleted."
     elif kind == "all" and key:
         pid = key
-        for table in ("authorized_appearance", "authorized_outfits", "body_shape_features", "pose_features"):
+        for table in ("authorized_appearance", "authorized_outfits", "body_shape_features", "pose_features",
+                      "authorized_band_profiles"):
             db.execute(f"DELETE FROM {table} WHERE person_id=?", (pid,))
+        _clear_walk_dataset(pid)
         msg = "All saved profiles deleted for this person."
     if pid is None:
         flash("Nothing to delete.", "error")
@@ -9495,18 +9905,40 @@ def api_profile_notifications():
 
 
 # ---------------------------------------------------------------------------
-# Video Capture Enrollment (Admin Dashboard -> Live View panel).
-# Grabs RAW frames from the selected camera's live worker for VIDEO_ENROLL_SECONDS
-# (held in memory only - no video file is written), then builds all three Re-ID
-# profiles from them with the same per-branch code the manual photo uploads use,
-# and REPLACES each table row. Single person in frame is assumed: the largest
-# detected person box per frame is used. A frame that fails one branch is just
-# skipped for that branch; a branch with zero usable frames is not saved and the
-# summary says why.
+# Walk-through Enrollment (Admin Dashboard -> Live View panel, "Record & Save
+# Profile"). Replaces the old "stand in front of the camera for 10 s" recording,
+# which produced close-up photos that look nothing like the same person seen
+# far away in the tracking area.
+#
+#   1. FACE LOCK  - the person walks into the detection area and shows their
+#      face. As soon as the live pipeline recognises THEIR face on a body track
+#      (Kalman tracker), that body track ID is locked.
+#   2. WALK (20 s) - they walk on through the tracking area (face not needed),
+#      turn and come back towards the camera. Only the LOCKED track is sampled,
+#      so other people in view never get mixed in. Each sample is labelled
+#      FRONT (face matched just now, or pose shows the chest), BACK (pose shows
+#      the back) or SIDE, and saved as a crop in the person's body dataset
+#      (static/uploads/body_dataset/<person_id>/).
+#   3. SAVE - front and back samples become the Appearance profile's front and
+#      back views (so they are still recognised from a distance with their back
+#      turned), plus Shape and Pose. Each table row is REPLACED, and the old
+#      dataset folder is replaced with the new one.
+#
+# Frames are held in memory only during the job - no video file is written.
+# Needs Tracker Engine = Kalman and Person Boxes ON for the camera (that is
+# what provides the body track IDs); the job says so if they are missing.
 # ---------------------------------------------------------------------------
-VIDEO_ENROLL_SECONDS = 10
-VIDEO_ENROLL_FPS = 3             # frames sampled per second (~30 frames total)
+VIDEO_ENROLL_SECONDS = 20        # walking time after the face lock
+VIDEO_ENROLL_FACE_WAIT = 30      # how long to wait for the face in the detection area
+VIDEO_ENROLL_FPS = 4             # samples per second from the locked track (~60 total)
 VIDEO_ENROLL_TOP_N = 10          # best-quality shape/pose samples averaged
+VIDEO_ENROLL_FRONT_FACE_AGE = 0.8   # face matched this recently = a FRONT sample
+VIDEO_ENROLL_CROWD_IOU = 0.20    # another track overlapping this much = sample skipped (mixed people)
+VIDEO_ENROLL_MIN_BOX_H = 60      # px; smaller boxes are too far away to be useful
+VIDEO_ENROLL_MAX_DATASET = 40    # crop images kept per view in the dataset folder
+VIDEO_ENROLL_SNAPSHOT_STALE = 3.0   # s; older track snapshot = the body tracker isn't running
+WALK_DATASET_DIR = BASE_DIR / "static" / "uploads" / "body_dataset"
+_VIDEO_ENROLL_ACTIVE = ("waiting_face", "recording", "analyzing")
 _VIDEO_ENROLL_JOBS = {}          # person_pk -> job dict (see _video_enroll_public)
 _VIDEO_ENROLL_LOCK = _threading.Lock()
 
@@ -9528,7 +9960,35 @@ def _video_enroll_setting_on(camera_id, key):
 
 
 def _video_enroll_public(job):
-    return {k: job.get(k) for k in ("state", "elapsed", "duration", "frames", "summary", "branches", "message")}
+    return {k: job.get(k) for k in ("state", "elapsed", "duration", "frames", "summary", "branches", "message",
+                                     "wait_left", "track_id", "views", "skipped", "mode")}
+
+
+def _enroll_box_iou(a, b):
+    """IoU of two {"x1","y1","x2","y2"} boxes (module-level twin of the camera loop's box_iou)."""
+    ix = max(0.0, min(float(a["x2"]), float(b["x2"])) - max(float(a["x1"]), float(b["x1"])))
+    iy = max(0.0, min(float(a["y2"]), float(b["y2"])) - max(float(a["y1"]), float(b["y1"])))
+    inter = ix * iy
+    area = lambda r: max(0.0, float(r["x2"]) - float(r["x1"])) * max(0.0, float(r["y2"]) - float(r["y1"]))
+    union = area(a) + area(b) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _walk_dataset_path(person_id):
+    """Dataset folder of one person. The ID is reduced to safe filename characters."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(person_id)).strip("._") or "person"
+    return WALK_DATASET_DIR / safe
+
+
+def _clear_walk_dataset(person_id):
+    """Delete a person's walk-through crop dataset. Returns the number of files removed."""
+    import shutil
+    folder = _walk_dataset_path(person_id)
+    if not folder.is_dir():
+        return 0
+    count = sum(1 for p in folder.rglob("*") if p.is_file())
+    shutil.rmtree(folder, ignore_errors=True)
+    return count
 
 
 ENROLL_VIEW_SPLIT_SIM = 0.85   # two groups of frames less alike than this = two different views
@@ -9565,24 +10025,77 @@ def _split_front_back(embeddings):
     return (a, b, n_a, n_b) if n_a >= n_b else (b, a, n_b, n_a)
 
 
-def _video_enroll_analyze(frames, camera_id):
-    """Run the three branches over the captured frames. Returns
-    {branch: {"ok": bool, "reason": str, ...data}}. Never raises."""
+def _front_back_from_labels(labelled):
+    """labelled: [(view, embedding)] with view "front" / "back" / "side".
+    Front and back views come from the labels themselves when both have enough
+    samples; side samples join whichever of the two they are closer to. Falls
+    back to the unlabelled 2-means split otherwise. Same return shape as
+    _split_front_back."""
+    import numpy as np
+
+    def unit(v):
+        n = float(np.linalg.norm(v))
+        return (v / n if n > 1e-6 else v).astype(np.float32)
+
+    front = [unit(e) for v, e in labelled if v == "front"]
+    back = [unit(e) for v, e in labelled if v == "back"]
+    if len(front) < ENROLL_VIEW_MIN_FRAMES or len(back) < ENROLL_VIEW_MIN_FRAMES:
+        return _split_front_back([e for _, e in labelled])
+    f_mean, b_mean = unit(np.mean(front, axis=0)), unit(np.mean(back, axis=0))
+    for v, e in labelled:
+        if v == "side":
+            e = unit(e)
+            (front if float(e @ f_mean) >= float(e @ b_mean) else back).append(e)
+    f_mean, b_mean = unit(np.mean(front, axis=0)), unit(np.mean(back, axis=0))
+    if float(f_mean @ b_mean) >= 0.97:   # same clothes all round: one view is enough
+        return unit(np.mean(front + back, axis=0)), None, len(front) + len(back), 0
+    return f_mean, b_mean, len(front), len(back)
+
+
+def _view_from_pose(keypoints, box_w):
+    """'front' / 'back' / 'side' from 17 COCO keypoints. Seen from the front, the
+    person's LEFT shoulder (5) is on the image's right of their RIGHT shoulder (6);
+    seen from the back it is the other way round. A clear nose + both eyes also
+    means front."""
+    try:
+        kp = keypoints
+        conf = 0.30
+        ls, rs = kp[5], kp[6]
+        if ls[2] >= conf and rs[2] >= conf and abs(float(ls[0]) - float(rs[0])) >= 0.12 * max(1.0, box_w):
+            return "front" if float(ls[0]) > float(rs[0]) else "back"
+        if kp[0][2] >= 0.5 and kp[1][2] >= 0.5 and kp[2][2] >= 0.5:
+            return "front"
+    except Exception:
+        pass
+    return "side"
+
+
+def _best_detection_for(people, box):
+    """The detector box (with its mask) that matches a tracked box best, or None."""
+    best, best_iou = None, 0.35
+    for p in people or []:
+        iou = _enroll_box_iou(p, box)
+        if iou > best_iou:
+            best, best_iou = p, iou
+    return best
+
+
+def _video_enroll_analyze(samples, camera_id):
+    """samples: [{"frame", "box", "front_hint"}] of the LOCKED track only.
+    Runs the three branches, labels each sample front/back/side and keeps a crop
+    of each for the dataset. Returns {branch: {"ok", "reason", ...}} plus
+    res["dataset"] = [(view, jpeg_bytes)]. Never raises."""
     import numpy as np
     res = {"appearance": {"ok": False, "reason": ""},
            "shape": {"ok": False, "reason": ""},
-           "pose": {"ok": False, "reason": ""}}
+           "pose": {"ok": False, "reason": ""},
+           "dataset": [], "views": {"front": 0, "back": 0, "side": 0}}
 
-    # Which branches can run at all (and why not).
-    if detect_people is None or person_model_path is None or not person_model_path():
-        reason = "person detection model not installed"
-        for b in res.values():
-            b["reason"] = reason
-        return res
     app_ok = cross_cam_reid is not None and cross_cam_reid.osnet_available()
     if not app_ok:
         res["appearance"]["reason"] = "OSNet model not installed"
-    shape_ok = body_shape_extractor is not None and _video_enroll_setting_on(camera_id, "person_detection")
+    det_ok = detect_people is not None and person_model_path is not None and bool(person_model_path())
+    shape_ok = det_ok and body_shape_extractor is not None and _video_enroll_setting_on(camera_id, "person_detection")
     if body_shape_extractor is None:
         res["shape"]["reason"] = "body_shape_extractor.py not available"
     elif not shape_ok:
@@ -9597,40 +10110,23 @@ def _video_enroll_analyze(frames, camera_id):
     else:
         pose_ok = True
 
-    embeddings, color_samples, shapes, poses = [], [], [], []
+    labelled, color_samples, shapes, poses = [], [], [], []
+    ratios = []   # distance (box height / frame height) of each labelled sample
     snapshot = None
-    frames_with_person = 0
-    for frame in frames:
-        try:
-            people = detect_people(frame)
-        except Exception as exc:
-            print(f"[VideoEnroll] Person detection failed on a frame: {exc}")
-            people = []
-        if not people:
-            continue
-        frames_with_person += 1
-        box = max(people, key=lambda p: (p["x2"] - p["x1"]) * (p["y2"] - p["y1"]))
-        if app_ok:
+    for s in samples:
+        frame, box = s["frame"], dict(s["box"])
+        # Use the detector's own box (tighter, and it carries the body mask Shape
+        # needs) when one lines up with the tracked box; else the tracked box.
+        if det_ok:
             try:
-                emb = cross_cam_reid.extract_embedding_from_box(frame, box)
-                if emb is not None:
-                    embeddings.append(np.asarray(emb, dtype=np.float32))
-                    if snapshot is None and not _box_is_partial(box, frame):
-                        snapshot = _person_snapshot_jpeg(frame, box)  # photo for Saved Profiles
+                det = _best_detection_for(detect_people(frame), box)
+                if det is not None:
+                    box = det
             except Exception as exc:
-                print(f"[VideoEnroll] Appearance embedding failed on a frame: {exc}")
-            if sample_clothes_person is not None:
-                try:
-                    color_samples.append(sample_clothes_person(frame, box))
-                except Exception:
-                    pass
-        if shape_ok and not _box_is_partial(box, frame):  # cut-off boxes give a wrong shape
-            try:
-                vec, q = body_shape_extractor.extract_shape_vector(box)
-                if vec is not None:
-                    shapes.append((float(q), np.asarray(vec, dtype=np.float32)))
-            except Exception as exc:
-                print(f"[VideoEnroll] Shape extraction failed on a frame: {exc}")
+                print(f"[WalkEnroll] Person detection failed on a frame: {exc}")
+        partial = _box_is_partial(box, frame)
+
+        pose = None
         if pose_ok:
             try:
                 pose = pose_estimator.estimate_pose_from_box(frame, box)
@@ -9639,24 +10135,65 @@ def _video_enroll_analyze(frames, camera_id):
                     if vec is not None:
                         poses.append((float(q), np.asarray(vec, dtype=np.float32)))
             except Exception as exc:
-                print(f"[VideoEnroll] Pose extraction failed on a frame: {exc}")
+                print(f"[WalkEnroll] Pose extraction failed on a frame: {exc}")
+                pose = None
 
-    if frames_with_person == 0:
-        for name, b in res.items():
-            if not b["reason"]:
-                b["reason"] = "no person detected in any frame"
+        if s.get("front_hint"):
+            view = "front"
+        elif pose is not None:
+            view = _view_from_pose(pose["keypoints"], pose.get("box_w", box["x2"] - box["x1"]))
+        else:
+            view = "side"
+        res["views"][view] += 1
+
+        crop = _person_snapshot_jpeg(frame, box, height=256)
+        if crop is not None:
+            res["dataset"].append((view, crop))
+
+        if app_ok:
+            try:
+                emb = cross_cam_reid.extract_embedding_from_box(frame, box)
+                if emb is not None:
+                    labelled.append((view, np.asarray(emb, dtype=np.float32)))
+                    ratios.append(_body_distance_ratio(box, frame))
+                    if (snapshot is None or view == "front") and not partial and crop is not None:
+                        if snapshot is None or not snapshot[0]:
+                            snapshot = (view == "front", _person_snapshot_jpeg(frame, box))
+            except Exception as exc:
+                print(f"[WalkEnroll] Appearance embedding failed on a frame: {exc}")
+            if sample_clothes_person is not None:
+                try:
+                    color_samples.append(sample_clothes_person(frame, box))
+                except Exception:
+                    pass
+        if shape_ok and not partial:  # cut-off boxes give a wrong shape
+            try:
+                vec, q = body_shape_extractor.extract_shape_vector(box)
+                if vec is not None:
+                    shapes.append((float(q), np.asarray(vec, dtype=np.float32)))
+            except Exception as exc:
+                print(f"[WalkEnroll] Shape extraction failed on a frame: {exc}")
+
+    if not samples:
+        for name in ("appearance", "shape", "pose"):
+            if not res[name]["reason"]:
+                res[name]["reason"] = "the tracked person was never in view"
         return res
 
     if app_ok:
-        if embeddings:
-            primary, alt, n_primary, n_alt = _split_front_back(embeddings)
+        if labelled:
+            primary, alt, n_primary, n_alt = _front_back_from_labels(labelled)
             up = low = ""
             if vote_colors is not None and color_samples:
                 up, _ = vote_colors(color_samples, "upper")
                 low, _ = vote_colors(color_samples, "lower")
             res["appearance"] = {"ok": True, "reason": "", "vector": primary, "alt": alt,
-                                 "samples": len(embeddings), "n_primary": n_primary, "n_alt": n_alt,
-                                 "upper": up or "", "lower": low or "", "snapshot": snapshot}
+                                 "samples": len(labelled), "n_primary": n_primary, "n_alt": n_alt,
+                                 "upper": up or "", "lower": low or "",
+                                 "upper_set": _colour_set(color_samples, "upper"),
+                                 "lower_set": _colour_set(color_samples, "lower"),
+                                 "snapshot": snapshot[1] if snapshot else None,
+                                 "bands": _near_far_bands(labelled, ratios)}
         else:
             res["appearance"]["reason"] = "no usable frames"
 
@@ -9672,6 +10209,59 @@ def _video_enroll_analyze(frames, camera_id):
     return res
 
 
+ENROLL_BAND_MIN_SAMPLES = 4     # per band (near / far)
+ENROLL_BAND_MIN_SPREAD = 1.3    # nearest box at least this many times taller than the farthest
+
+
+def _near_far_bands(labelled, ratios):
+    """Split the walk's samples at the median distance into NEAR and FAR, each with
+    its own front/back vectors - the camera saw the person close up and far away
+    separately, and those look different. None when the walk did not cover clearly
+    different distances or a band has too few samples."""
+    import numpy as np
+    pairs = [(lv, r) for lv, r in zip(labelled, ratios) if r is not None]
+    if len(pairs) < 2 * ENROLL_BAND_MIN_SAMPLES:
+        return None
+    rs = np.array([r for _, r in pairs], dtype=np.float32)
+    if float(rs.max()) < ENROLL_BAND_MIN_SPREAD * max(float(rs.min()), 1e-3):
+        return None   # stood at about one distance the whole time
+    split = float(np.median(rs))
+    near = [lv for lv, r in pairs if r >= split]
+    far = [lv for lv, r in pairs if r < split]
+    if len(near) < ENROLL_BAND_MIN_SAMPLES or len(far) < ENROLL_BAND_MIN_SAMPLES:
+        return None
+    nf, nb, _, _ = _front_back_from_labels(near)
+    ff, fb, _, _ = _front_back_from_labels(far)
+    return {"split": split, "near": (nf, nb, len(near)), "far": (ff, fb, len(far))}
+
+
+def _save_walk_dataset(person_id, dataset, meta):
+    """REPLACE the person's crop dataset folder: front/, back/, side/ JPEGs plus
+    dataset.json. Evenly thins each view to VIDEO_ENROLL_MAX_DATASET images.
+    Returns {view: count}."""
+    counts = {}
+    if not dataset:
+        return counts
+    _clear_walk_dataset(person_id)
+    folder = _walk_dataset_path(person_id)
+    by_view = {}
+    for view, jpg in dataset:
+        by_view.setdefault(view, []).append(jpg)
+    for view, items in by_view.items():
+        if len(items) > VIDEO_ENROLL_MAX_DATASET:
+            step = len(items) / float(VIDEO_ENROLL_MAX_DATASET)
+            items = [items[int(i * step)] for i in range(VIDEO_ENROLL_MAX_DATASET)]
+        (folder / view).mkdir(parents=True, exist_ok=True)
+        for i, jpg in enumerate(items, 1):
+            (folder / view / f"{view}_{i:03d}.jpg").write_bytes(jpg)
+        counts[view] = len(items)
+    try:
+        (folder / "dataset.json").write_text(json.dumps(dict(meta, images=counts), indent=2), encoding="utf-8")
+    except Exception:
+        pass
+    return counts
+
+
 def _video_enroll_save(person_id, res):
     """REPLACE each successful branch's row for person_id. Returns list of saved branch names."""
     saved = []
@@ -9682,8 +10272,8 @@ def _video_enroll_save(person_id, res):
             # This recording becomes the CURRENT outfit. If the person's current saved
             # outfit is a different one, it is kept in the saved outfits (still matched)
             # instead of being thrown away - people wear several outfits a day. The
-            # second view (their BACK, when they turned around) is saved as the alt
-            # view; with no second view, no alt (the old one belonged to another outfit).
+            # BACK view is saved as the alt view; with no back view, no alt (the old
+            # one belonged to another outfit).
             import numpy as np
             cur = db.execute("SELECT appearance_embedding FROM authorized_appearance WHERE person_id=?",
                              (person_id,)).fetchone()
@@ -9694,6 +10284,25 @@ def _video_enroll_save(person_id, res):
             alt_bytes = a["alt"].tobytes() if a.get("alt") is not None else None
             _write_current_outfit(db, person_id, a["vector"].tobytes(), alt_bytes, a["upper"], a["lower"],
                                   a.get("snapshot"), samples=a["samples"])
+            bands = a.get("bands")
+            if bands:
+                blob = lambda v: v.astype(np.float32).tobytes() if v is not None else None
+                db.execute(
+                    """INSERT INTO authorized_band_profiles(person_id, split, near_front, near_back, far_front,
+                                                            far_back, near_samples, far_samples, upper_set, lower_set,
+                                                            updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+                       ON CONFLICT(person_id) DO UPDATE SET split=excluded.split,
+                         upper_set=excluded.upper_set, lower_set=excluded.lower_set,
+                         near_front=excluded.near_front, near_back=excluded.near_back,
+                         far_front=excluded.far_front, far_back=excluded.far_back,
+                         near_samples=excluded.near_samples, far_samples=excluded.far_samples,
+                         updated_at=CURRENT_TIMESTAMP""",
+                    (person_id, bands["split"], blob(bands["near"][0]), blob(bands["near"][1]),
+                     blob(bands["far"][0]), blob(bands["far"][1]), bands["near"][2], bands["far"][2],
+                     json.dumps(a.get("upper_set") or []), json.dumps(a.get("lower_set") or [])))
+            else:
+                db.execute("DELETE FROM authorized_band_profiles WHERE person_id=?", (person_id,))
             saved.append("appearance")
         s = res["shape"]
         if s["ok"]:
@@ -9727,50 +10336,171 @@ def _video_enroll_save(person_id, res):
     return saved
 
 
+def _fresh_track_snapshot(worker):
+    snap = getattr(worker, "track_snapshot", None)
+    if not snap or time.time() - snap.get("t", 0) > VIDEO_ENROLL_SNAPSHOT_STALE:
+        return None
+    return snap
+
+
+def _face_locked_track(snap, person_id):
+    """Track ID whose body carries person_id's face matched right now, or None."""
+    best = None
+    for t in snap.get("tracks", []):
+        if str(t.get("person_id") or "") != str(person_id):
+            continue
+        age = t.get("face_age")
+        if age is None or age > VIDEO_ENROLL_FRONT_FACE_AGE or t.get("predicted") and t.get("since_update", 0) > 0.3:
+            continue
+        if best is None or age < best["face_age"]:
+            best = t
+    return best["track_id"] if best else None
+
+
+def _wait_face_lock(job, worker, person_id):
+    """Wait (VIDEO_ENROLL_FACE_WAIT s) until person_id's face is recognised on a body
+    track of this camera; returns that body track id. Raises RuntimeError on failure."""
+    started = time.monotonic()
+    track_id = None
+    no_tracker_since = None
+    while track_id is None:
+        if worker.stop_event.is_set():
+            raise RuntimeError("camera worker stopped")
+        if job.get("cancel"):
+            raise RuntimeError("cancelled")
+        left = VIDEO_ENROLL_FACE_WAIT - (time.monotonic() - started)
+        job["wait_left"] = max(0, int(math.ceil(left)))
+        if left <= 0:
+            raise RuntimeError(f"face not recognised within {VIDEO_ENROLL_FACE_WAIT}s - walk into the detection "
+                               "area and look at the camera until your name shows on the body box")
+        snap = _fresh_track_snapshot(worker)
+        if snap is None:
+            no_tracker_since = no_tracker_since or time.monotonic()
+            if time.monotonic() - no_tracker_since > 6:
+                raise RuntimeError("no body tracks from this camera - set Tracker Engine to Kalman and turn "
+                                   "Person Boxes ON (Settings), and keep the Live View open")
+        else:
+            no_tracker_since = None
+            track_id = _face_locked_track(snap, person_id)
+        if track_id is None:
+            time.sleep(0.1)
+    return track_id
+
+
 def _video_enroll_run(job, worker, person_id, camera_id):
-    frames = []
+    samples = []
     try:
-        started = time.monotonic()
+        # ---- 1. wait for the face in the detection area --------------------------
+        track_id = _wait_face_lock(job, worker, person_id)
+
+        # ---- 2. follow the locked body track for VIDEO_ENROLL_SECONDS -----------
+        job.update(state="recording", track_id=track_id, wait_left=0, elapsed=0)
+        print(f"[WalkEnroll] {person_id} camera {camera_id}: face locked on body track #{track_id}")
+        walk_start = time.monotonic()
         interval = 1.0 / VIDEO_ENROLL_FPS
-        last_seq, next_grab = 0, started
+        next_grab = walk_start
+        last_snap_t = None
+        last_seen = walk_start
+        skipped = {"crowded": 0, "lost": 0, "small": 0}
+        views = {"front": 0, "back": 0, "side": 0}
         while True:
             now = time.monotonic()
-            elapsed = now - started
+            elapsed = now - walk_start
             job["elapsed"] = min(VIDEO_ENROLL_SECONDS, int(elapsed))
             if elapsed >= VIDEO_ENROLL_SECONDS:
                 break
             if worker.stop_event.is_set():
                 raise RuntimeError("camera worker stopped during recording")
-            if now >= next_grab:
-                seq, frame = worker.latest_raw_frame()
-                if frame is not None and seq != last_seq:
-                    frames.append(frame.copy())
-                    last_seq = seq
-                    job["frames"] = len(frames)
-                next_grab = now + interval
-            time.sleep(0.05)
+            if job.get("cancel"):
+                raise RuntimeError("cancelled")
+            if now < next_grab:
+                time.sleep(0.03)
+                continue
+            next_grab = now + interval
+            snap = _fresh_track_snapshot(worker)
+            if snap is None or snap.get("t") == last_snap_t or snap.get("raw") is None:
+                continue
+            last_snap_t = snap.get("t")
+            tracks = snap.get("tracks", [])
+            mine = next((t for t in tracks if t["track_id"] == track_id), None)
+            if mine is None:
+                # Track ended (out of view too long). Pick the person up again only
+                # by their face - never guess from position alone.
+                relock = _face_locked_track(snap, person_id)
+                if relock is not None:
+                    print(f"[WalkEnroll] {person_id}: track #{track_id} lost, re-locked on #{relock} by face")
+                    track_id = relock
+                    job["track_id"] = track_id
+                    mine = next((t for t in tracks if t["track_id"] == track_id), None)
+            if mine is None or (mine.get("predicted") and mine.get("since_update", 0) > 0.3):
+                skipped["lost"] += 1
+                job["skipped"] = dict(skipped)
+                continue
+            last_seen = now
+            box = {"x1": mine["box"][0], "y1": mine["box"][1], "x2": mine["box"][2], "y2": mine["box"][3]}
+            if box["y2"] - box["y1"] < VIDEO_ENROLL_MIN_BOX_H:
+                skipped["small"] += 1
+                job["skipped"] = dict(skipped)
+                continue
+            if any(t["track_id"] != track_id and _enroll_box_iou(box, {"x1": t["box"][0], "y1": t["box"][1],
+                                                                "x2": t["box"][2], "y2": t["box"][3]})
+                   >= VIDEO_ENROLL_CROWD_IOU for t in tracks):
+                skipped["crowded"] += 1
+                job["skipped"] = dict(skipped)
+                continue
+            face_age = mine.get("face_age")
+            front_hint = (face_age is not None and face_age <= VIDEO_ENROLL_FRONT_FACE_AGE
+                          and str(mine.get("person_id") or "") == str(person_id))
+            # The snapshot frame is the camera's raw frame and is never drawn on,
+            # but the reader thread may hand out a new one - keep our own copy.
+            samples.append({"frame": snap["raw"].copy(), "box": box, "front_hint": front_hint})
+            if front_hint:
+                views["front"] += 1
+            job["frames"] = len(samples)
+            job["views"] = dict(views)
         job["elapsed"] = VIDEO_ENROLL_SECONDS
-        if not frames:
-            raise RuntimeError("no frames received from the camera in 10s")
+        if not samples:
+            raise RuntimeError("lost the tracked person for the whole 20s - stay inside the camera view "
+                               "and away from other people while walking")
+
+        # ---- 3. build the profiles + dataset ------------------------------------
         job["state"] = "analyzing"
-        res = _video_enroll_analyze(frames, camera_id)
-        frames.clear()  # release memory before the DB work
+        res = _video_enroll_analyze(samples, camera_id)
+        samples.clear()  # release memory before the DB work
+        job["views"] = res["views"]
         saved = _video_enroll_save(person_id, res)
+        dataset_counts = {}
+        if saved:
+            try:
+                dataset_counts = _save_walk_dataset(person_id, res["dataset"], {
+                    "person_id": person_id, "camera_id": camera_id,
+                    "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "walk_seconds": VIDEO_ENROLL_SECONDS, "skipped": skipped})
+            except Exception as exc:
+                print(f"[WalkEnroll] Could not write dataset for {person_id}: {exc}")
         labels = {"appearance": "Appearance", "shape": "Shape", "pose": "Pose"}
         parts, branches = [], {}
+        v = res["views"]
+        parts.append(f"Walk: {v['front']} front / {v['back']} back / {v['side']} side samples")
         for key in ("appearance", "shape", "pose"):
             b = res[key]
             if b["ok"]:
                 extra = f" ({b['samples']} frames)"
                 if key == "appearance":
-                    views = (f"front {b['n_primary']} + back {b['n_alt']} frames" if b.get("alt") is not None
-                             else f"{b['samples']} frames, ONE view only - turn around during the recording to add the back view")
-                    extra = f" ({views}; top {b['upper'] or '?'}, bottom {b['lower'] or '?'})"
+                    views_txt = (f"front {b['n_primary']} + back {b['n_alt']}" if b.get("alt") is not None
+                                 else f"{b['samples']} frames, ONE view only - turn and walk back towards "
+                                      "the camera next time to add the back view")
+                    bd = b.get("bands")
+                    band_txt = (f"; near {bd['near'][2]} / far {bd['far'][2]} samples" if bd
+                                else "; no near/far split - walk further away and back next time")
+                    extra = f" ({views_txt}{band_txt}; top {b['upper'] or '?'}, bottom {b['lower'] or '?'})"
                 parts.append(f"{labels[key]} ✓{extra}")
                 branches[key] = {"ok": True, "samples": b["samples"]}
             else:
                 parts.append(f"{labels[key]}: skipped — {b['reason']}")
                 branches[key] = {"ok": False, "reason": b["reason"]}
+        if dataset_counts:
+            parts.append("Dataset: " + ", ".join(f"{n} {k}" for k, n in sorted(dataset_counts.items())) + " images")
         job["branches"] = branches
         job["summary"] = ", ".join(parts)
         if saved:
@@ -9779,22 +10509,254 @@ def _video_enroll_run(job, worker, person_id, camera_id):
             job["state"] = "error"
             job["message"] = "Nothing saved - every branch was skipped."
         try:  # logging must never turn a successful save into "Failed"
-            print(f"[VideoEnroll] {person_id} camera {camera_id}: {job['summary']}")
+            print(f"[WalkEnroll] {person_id} camera {camera_id}: {job['summary']}")
         except Exception:
             pass
     except Exception as exc:
-        print(f"[VideoEnroll] Failed for {person_id}: {exc}")
+        print(f"[WalkEnroll] Failed for {person_id}: {exc}")
         job["state"] = "error"
         job["message"] = str(exc)
     finally:
-        frames.clear()
+        samples.clear()
         job["finished_at"] = time.time()
+
+
+# ---- Capture Front View / Capture Back View (buttons next to Record & Save Profile) ----
+# Taken in the DETECTION AREA (this camera's ROI) only - samples outside it are skipped.
+# Each button saves ONE view of the person's current outfit, separately:
+#   1) the person shows their face in the detection area -> locked on their body track;
+#   2) for up to VIEW_CAPTURE_SECONDS that track is followed and only samples of the
+#      asked view are kept: FRONT = face visible on the body right now; BACK = pose model
+#      sees the shoulders from behind and no face. Crowded / too small / lost = skipped.
+# Front becomes the current outfit's main vector (+ colours); back becomes its back
+# vector. Both also update the walk-through NEAR band and get a crop folder in the dataset.
+VIEW_CAPTURE_SECONDS = 12
+VIEW_CAPTURE_TARGET = 8      # stop early once this many good samples are in
+VIEW_CAPTURE_MIN = 3         # fewer = not saved
+# A BACK sample only counts after the pose model said "back" this many samples in a row
+# while the person stood still: walking towards the camera looking down at a phone (no
+# face, shoulders misread) flickers between readings and moves - live test case.
+VIEW_CAPTURE_BACK_RUN = 3
+VIEW_CAPTURE_STILL = 0.25    # box centre moved less than this x box width between samples
+
+
+def _detection_area_points(camera_id):
+    """This camera's drawn ROI (= the detection area) as [{x,y}] in 0..1, or []."""
+    try:
+        with sqlite3.connect(DB_PATH, timeout=2) as db:
+            row = db.execute("SELECT points_json FROM camera_rois WHERE camera_id=?", (camera_id,)).fetchone()
+        pts = json.loads(row[0] or "[]") if row else []
+        return pts if len(pts) >= 3 else []
+    except (sqlite3.Error, ValueError, TypeError):
+        return []
+
+
+def _in_detection_area(points, box, frame):
+    """True when the body's feet or centre is inside the ROI polygon (points in 0..1)."""
+    import numpy as np
+    h, w = frame.shape[:2]
+    poly = np.array([[int(float(p_["x"]) * w), int(float(p_["y"]) * h)] for p_ in points], dtype=np.int32)
+    cx = (box["x1"] + box["x2"]) / 2.0
+    return any(cv2.pointPolygonTest(poly, (int(cx), int(y_)), False) >= 0
+               for y_ in (box["y2"] - 2, (box["y1"] + box["y2"]) / 2.0))
+
+
+def _view_capture_run(job, worker, person_id, camera_id, view, person_name="", camera_name=""):
+    import numpy as np
+    global _authorized_appearance_gallery
+    try:
+        area = _detection_area_points(camera_id)
+        if not area:
+            raise RuntimeError("no detection area (ROI) drawn for this camera - draw and save the ROI first")
+        track_id = _wait_face_lock(job, worker, person_id)
+        job.update(state="recording", track_id=track_id, wait_left=0, elapsed=0)
+        print(f"[ViewCapture] {person_id} {view}: face locked on body track #{track_id}")
+        start = time.monotonic()
+        last_snap_t, next_grab = None, start
+        crops, embs, colours, snap_jpg = [], [], [], None
+        back_run, prev_c = 0, None
+        skipped = {"crowded": 0, "lost": 0, "small": 0, "other_view": 0, "outside_area": 0}
+        while time.monotonic() - start < VIEW_CAPTURE_SECONDS and len(embs) < VIEW_CAPTURE_TARGET:
+            now = time.monotonic()
+            job["elapsed"] = int(now - start)
+            if worker.stop_event.is_set():
+                raise RuntimeError("camera worker stopped")
+            if job.get("cancel"):
+                raise RuntimeError("cancelled")
+            if now < next_grab:
+                time.sleep(0.03)
+                continue
+            next_grab = now + 1.0 / VIDEO_ENROLL_FPS
+            snap = _fresh_track_snapshot(worker)
+            if snap is None or snap.get("t") == last_snap_t or snap.get("raw") is None:
+                continue
+            last_snap_t = snap.get("t")
+            tracks = snap.get("tracks", [])
+            mine = next((t for t in tracks if t["track_id"] == track_id), None)
+            if mine is None:
+                relock = _face_locked_track(snap, person_id)   # only ever by face, never by position
+                if relock is not None:
+                    track_id = job["track_id"] = relock
+                    mine = next((t for t in tracks if t["track_id"] == track_id), None)
+            if mine is None or (mine.get("predicted") and mine.get("since_update", 0) > 0.3):
+                skipped["lost"] += 1
+                continue
+            box = {"x1": mine["box"][0], "y1": mine["box"][1], "x2": mine["box"][2], "y2": mine["box"][3]}
+            if box["y2"] - box["y1"] < VIDEO_ENROLL_MIN_BOX_H:
+                skipped["small"] += 1
+                continue
+            if any(t["track_id"] != track_id and _enroll_box_iou(box, {"x1": t["box"][0], "y1": t["box"][1],
+                                                                "x2": t["box"][2], "y2": t["box"][3]})
+                   >= VIDEO_ENROLL_CROWD_IOU for t in tracks):
+                skipped["crowded"] += 1
+                continue
+            if not _in_detection_area(area, box, snap["raw"]):
+                skipped["outside_area"] += 1   # front / back are taken in the detection area only
+                job["skipped"] = dict(skipped)
+                back_run, prev_c = 0, None
+                continue
+            frame = snap["raw"].copy()
+            face_age = mine.get("face_age")
+            face_now = (face_age is not None and face_age <= VIDEO_ENROLL_FRONT_FACE_AGE
+                        and str(mine.get("person_id") or "") == str(person_id))
+            cx_, cy_ = (box["x1"] + box["x2"]) / 2.0, (box["y1"] + box["y2"]) / 2.0
+            still = prev_c is not None and (abs(cx_ - prev_c[0]) + abs(cy_ - prev_c[1])
+                                            < VIEW_CAPTURE_STILL * max(1.0, box["x2"] - box["x1"]))
+            prev_c = (cx_, cy_)
+            if view == "front":
+                ok = face_now
+            else:
+                back_run = back_run + 1 if (not face_now and still and _is_back_view(frame, box) is True) else 0
+                ok = back_run >= VIEW_CAPTURE_BACK_RUN
+            if not ok:
+                skipped["other_view"] += 1
+                job["skipped"] = dict(skipped)
+                continue
+            emb = _body_clothes_emb(frame, box)
+            if emb is None:
+                continue
+            embs.append(np.asarray(emb, dtype=np.float32))
+            if sample_clothes_person is not None:
+                try:
+                    colours.append(sample_clothes_person(frame, box))
+                except Exception:
+                    pass
+            if snap_jpg is None and view == "front":
+                snap_jpg = _person_snapshot_jpeg(frame, box)
+            x1, y1, x2, y2 = (int(max(0, v)) for v in (box["x1"], box["y1"], box["x2"], box["y2"]))
+            okj, jpg = cv2.imencode(".jpg", frame[y1:y2, x1:x2], [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+            if okj:
+                crops.append(jpg.tobytes())
+            job["frames"] = len(embs)
+            job["views"] = {view: len(embs)}
+            job["skipped"] = dict(skipped)
+        job["elapsed"] = VIEW_CAPTURE_SECONDS
+        if len(embs) < VIEW_CAPTURE_MIN:
+            hint = ("look at the camera" if view == "front" else
+                    "turn your back to the camera and stand still, both shoulders in view")
+            if skipped["outside_area"]:
+                hint = "stay INSIDE the detection area (ROI) and " + hint
+            raise RuntimeError(f"only {len(embs)} {view} samples (need {VIEW_CAPTURE_MIN}) - {hint}, "
+                               "away from other people")
+
+        job["state"] = "analyzing"
+        vec = _norm_vec(np.mean(np.stack(embs), axis=0))
+        up = low = ""
+        if vote_colors is not None and colours:
+            up, _ = vote_colors(colours, "upper")
+            low, _ = vote_colors(colours, "lower")
+        db = sqlite3.connect(DB_PATH, timeout=5)
+        try:
+            cur = db.execute("SELECT appearance_embedding FROM authorized_appearance WHERE person_id=?",
+                             (person_id,)).fetchone()
+            cur_vec = _norm_vec(np.frombuffer(cur[0], dtype=np.float32)) if cur is not None and cur[0] else None
+            note = ""
+            if view == "front":
+                same_outfit = cur_vec is not None and cross_cam_reid.cosine(cur_vec, vec) >= AUTHORIZED_PROFILE_SAME_OUTFIT_THRESHOLD
+                alt = None
+                if cur_vec is not None and not same_outfit:
+                    _archive_current_outfit(db, person_id)   # other clothes: keep the old outfit as a saved one
+                    note = " (new outfit - previous one kept; capture the back view again)"
+                elif same_outfit:
+                    row = db.execute("SELECT appearance_embedding_alt FROM authorized_appearance WHERE person_id=?",
+                                     (person_id,)).fetchone()
+                    alt = row[0] if row and row[0] else None
+                _write_current_outfit(db, person_id, vec.astype(np.float32).tobytes(), alt, up, low,
+                                      snap_jpg, samples=len(embs))
+            else:
+                if cur_vec is None:
+                    raise RuntimeError("no front view saved yet - press Capture Front View first")
+                if cross_cam_reid.cosine(cur_vec, vec) < BACK_VIEW_MIN_SIM:
+                    raise RuntimeError("back samples do not look like the saved front view - capture the front again")
+                db.execute("UPDATE authorized_appearance SET appearance_embedding_alt=?, updated_at=CURRENT_TIMESTAMP "
+                           "WHERE person_id=?", (vec.astype(np.float32).tobytes(), person_id))
+            col = "near_front" if view == "front" else "near_back"
+            if db.execute("SELECT 1 FROM authorized_band_profiles WHERE person_id=?", (person_id,)).fetchone():
+                db.execute(f"UPDATE authorized_band_profiles SET {col}=? WHERE person_id=?",
+                           (vec.astype(np.float32).tobytes(), person_id))
+            _log_profile_saved_event(camera_id, camera_name, person_id, person_name, db=db,
+                                     label="Front View Saved" if view == "front" else "Back View Saved")
+            db.commit()
+        finally:
+            db.close()
+        with AUTHORIZED_APPEARANCE_LOCK:
+            _authorized_appearance_gallery = None
+        # crops -> dataset/<pid>/<view>_capture/ (replaced each time)
+        try:
+            folder = _walk_dataset_path(person_id) / f"{view}_capture"
+            if folder.exists():
+                for f_ in folder.glob("*.jpg"):
+                    f_.unlink()
+            folder.mkdir(parents=True, exist_ok=True)
+            for n_, jpg in enumerate(crops, 1):
+                (folder / f"{view}_{n_:03d}.jpg").write_bytes(jpg)
+        except Exception as exc:
+            print(f"[ViewCapture] could not write crops for {person_id}: {exc}")
+        colour_txt = f"; top {up or '?'}, bottom {low or '?'}" if view == "front" else ""
+        job.update(state="done", summary=f"{view.capitalize()} view saved from {len(embs)} samples{colour_txt}{note}.")
+        print(f"[ViewCapture] {person_id}: {job['summary']}")
+    except Exception as exc:
+        job.update(state="error", message=str(exc))
+        print(f"[ViewCapture] {person_id} {view} failed: {exc}")
+
+
+@app.route("/admin/people/<int:person_pk>/view-capture/start", methods=["POST"])
+@admin_required
+def view_capture_start(person_pk):
+    payload = request.get_json(silent=True) or request.form
+    view = str(payload.get("view") or "").strip().lower()
+    if view not in ("front", "back"):
+        return jsonify(ok=False, message="view must be front or back."), 400
+    try:
+        camera_id = int(payload.get("camera_id"))
+    except (TypeError, ValueError):
+        return jsonify(ok=False, message="Camera select karanna."), 400
+    person = get_db().execute("SELECT person_id, name FROM people WHERE id=?", (person_pk,)).fetchone()
+    if not person or not person["person_id"]:
+        return jsonify(ok=False, message="Person not found."), 404
+    worker = ensure_camera_worker(camera_id)
+    if worker is None:
+        return jsonify(ok=False, message="Camera eka enabled na / RTSP URL na."), 400
+    if worker.latest_raw_frame()[1] is None:
+        return jsonify(ok=False, message="Camera eken thama frames enne na - connect wenakan inna."), 400
+    with _VIDEO_ENROLL_LOCK:
+        if any(j["state"] in _VIDEO_ENROLL_ACTIVE for j in _VIDEO_ENROLL_JOBS.values()):
+            return jsonify(ok=False, message="Thawa capture ekak run wenawa - eka iwara wenakan inna."), 409
+        job = {"state": "waiting_face", "elapsed": 0, "duration": VIEW_CAPTURE_SECONDS, "frames": 0,
+               "summary": "", "branches": {}, "message": "", "camera_id": camera_id, "mode": view,
+               "wait_left": VIDEO_ENROLL_FACE_WAIT, "track_id": None, "views": {}, "skipped": {},
+               "started_at": time.time()}
+        _VIDEO_ENROLL_JOBS[person_pk] = job
+    _threading.Thread(target=_view_capture_run, args=(job, worker, person["person_id"], camera_id, view,
+                                                      person["name"], worker.name),
+                      name=f"ViewCapture-{person_pk}", daemon=True).start()
+    return jsonify(ok=True, name=person["name"], **_video_enroll_public(job))
 
 
 @app.route("/admin/people/<int:person_pk>/video-enroll/start", methods=["POST"])
 @admin_required
 def video_enroll_start(person_pk):
-    """Start a 10s video-capture enrollment from a live camera (see block comment above)."""
+    """Start a walk-through enrollment from a live camera (see block comment above)."""
     payload = request.get_json(silent=True) or request.form
     try:
         camera_id = int(payload.get("camera_id"))
@@ -9809,17 +10771,29 @@ def video_enroll_start(person_pk):
     if worker.latest_raw_frame()[1] is None:
         return jsonify(ok=False, message="Camera eken thama frames enne na - connect wenakan inna."), 400
     with _VIDEO_ENROLL_LOCK:
-        # One recording at a time: ~30 full-res frames in memory, plus CPU/GPU
+        # One enrollment at a time: ~60 full-res frames in memory, plus CPU/GPU
         # inference that shares the camera workers' models.
-        if any(j["state"] in ("recording", "analyzing") for j in _VIDEO_ENROLL_JOBS.values()):
+        if any(j["state"] in _VIDEO_ENROLL_ACTIVE for j in _VIDEO_ENROLL_JOBS.values()):
             return jsonify(ok=False, message="Thawa enrollment ekak run wenawa - eka iwara wenakan inna."), 409
-        job = {"state": "recording", "elapsed": 0, "duration": VIDEO_ENROLL_SECONDS, "frames": 0,
+        job = {"state": "waiting_face", "elapsed": 0, "duration": VIDEO_ENROLL_SECONDS, "frames": 0,
                "summary": "", "branches": {}, "message": "", "camera_id": camera_id,
+               "wait_left": VIDEO_ENROLL_FACE_WAIT, "track_id": None,
+               "views": {"front": 0, "back": 0, "side": 0}, "skipped": {},
                "started_at": time.time()}
         _VIDEO_ENROLL_JOBS[person_pk] = job
     _threading.Thread(target=_video_enroll_run, args=(job, worker, person["person_id"], camera_id),
-                      name=f"VideoEnroll-{person_pk}", daemon=True).start()
+                      name=f"WalkEnroll-{person_pk}", daemon=True).start()
     return jsonify(ok=True, name=person["name"], **_video_enroll_public(job))
+
+
+@app.route("/admin/people/<int:person_pk>/video-enroll/cancel", methods=["POST"])
+@admin_required
+def video_enroll_cancel(person_pk):
+    job = _VIDEO_ENROLL_JOBS.get(person_pk)
+    if job is None or job.get("state") not in ("waiting_face", "recording"):
+        return jsonify(ok=False, message="Nothing to cancel."), 404
+    job["cancel"] = True
+    return jsonify(ok=True)
 
 
 @app.route("/admin/people/<int:person_pk>/video-enroll/status")
@@ -9829,7 +10803,6 @@ def video_enroll_status(person_pk):
     if job is None:
         return jsonify(ok=False, state="none", message="No enrollment started for this person."), 404
     return jsonify(ok=True, **_video_enroll_public(job))
-
 
 def _appearance_embedding_from_event_image(image_rel_path):
     """One OSNet embedding (+ upper/lower colour) from an already-saved Events-log

@@ -267,22 +267,54 @@ def _cloth_pixels(frame_bgr, box, fg_mask, gains):
     return crop[keep], used_fg, crop, keep
 
 
-def dominant_color(pixels_bgr, clusters=3):
-    """(name, hex, share, lab) of the largest colour cluster among clothing pixels."""
+SHADOW_MIN_SHARE = 0.12   # a cluster smaller than this never decides the colour on its own
+
+
+def dominant_color(pixels_bgr, clusters=4):
+    """(name, hex, share, lab) of the main clothing colour.
+
+    The pixels are split into colour clusters and EACH cluster is named; clusters
+    with the same name are then added together. One shirt is usually split by the
+    light into a lit part and a shadowed part - picking only the single biggest
+    cluster used to let a fold, a shadow or a bag win over the shirt itself.
+    Very dark clusters (deep shadow, L < 15) only count when nothing else is big
+    enough, because almost every garment has some of them."""
     data = pixels_bgr.reshape(-1, 3).astype(np.float32) / 255.0
     lab = cv2.cvtColor(data.reshape(-1, 1, 3), cv2.COLOR_BGR2LAB).reshape(-1, 3)
     k = max(1, min(clusters, len(lab)))
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 15, 0.5)
     cv2.setRNGSeed(7)  # deterministic for the same pixels
-    _, labels, centers = cv2.kmeans(lab.astype(np.float32), k, None, criteria, 2, cv2.KMEANS_PP_CENTERS)
+    _, labels, _centers = cv2.kmeans(lab.astype(np.float32), k, None, criteria, 2, cv2.KMEANS_PP_CENTERS)
     labels = labels.flatten()
     counts = np.bincount(labels, minlength=k)
-    best = int(np.argmax(counts))
-    # Median of the winning cluster is more robust than its mean (shadows / highlights).
-    L, a, b = (float(v) for v in np.median(lab[labels == best], axis=0))
-    bgr = np.median(pixels_bgr.reshape(-1, 3)[labels == best], axis=0)
+    total = float(len(lab))
+    clusters_info = []
+    for c in range(k):
+        if counts[c] == 0:
+            continue
+        # Median of a cluster is more robust than its mean (shadows / highlights).
+        L, a, b = (float(v) for v in np.median(lab[labels == c], axis=0))
+        clusters_info.append({"c": c, "name": lab_color_name(L, a, b), "share": counts[c] / total,
+                              "lab": (L, a, b), "deep_shadow": L < 15})
+    by_name = {}
+    for ci in clusters_info:
+        by_name.setdefault(ci["name"], []).append(ci)
+    def score(name):
+        items = by_name[name]
+        share = sum(i["share"] for i in items)
+        if all(i["deep_shadow"] for i in items):
+            share *= 0.5   # deep shadow inside the garment, not its colour
+        return share
+    name = max(by_name, key=score)
+    main = max(by_name[name], key=lambda i: i["share"])
+    if score(name) < SHADOW_MIN_SHARE:
+        main = max(clusters_info, key=lambda i: i["share"])
+        name = main["name"]
+    share = sum(i["share"] for i in by_name[name])
+    sel = np.isin(labels, [i["c"] for i in by_name[name]])
+    bgr = np.median(pixels_bgr.reshape(-1, 3)[sel], axis=0)
     hex_value = "#{:02x}{:02x}{:02x}".format(int(bgr[2]), int(bgr[1]), int(bgr[0]))
-    return lab_color_name(L, a, b), hex_value, float(counts[best]) / float(len(lab)), (L, a, b)
+    return name, hex_value, float(share), main["lab"]
 
 
 def sample_clothes(frame_bgr, face, fg_mask=None, gains=None, night=None):
