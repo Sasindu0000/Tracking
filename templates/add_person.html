@@ -11,6 +11,37 @@
 .upload input{margin-top:10px;width:100%;color:var(--text)}
 .count{font-weight:700;color:var(--blue);margin-top:8px}
 .actions{display:flex;gap:10px;justify-content:flex-end;margin-top:22px}
+.mode-tabs{display:flex;gap:6px;margin:10px 0 14px;flex-wrap:wrap}
+.mode-tabs button{border:1px solid var(--line);background:var(--surface);color:var(--text);border-radius:9px;padding:8px 14px;font-weight:600;cursor:pointer;font-size:14px}
+.mode-tabs button.active{background:var(--blue);border-color:var(--blue);color:#fff}
+.cam-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,300px);gap:16px;align-items:start}
+@media (max-width:820px){.cam-grid{grid-template-columns:1fr}}
+.cam-wrap{position:relative;background:#000;border-radius:12px;overflow:hidden;aspect-ratio:4/3;display:grid;place-items:center;max-width:640px;width:100%}
+.cam-wrap video{width:100%;height:100%;object-fit:cover}
+.cam-wrap video.mirror{transform:scaleX(-1)}
+.cam-oval{position:absolute;left:50%;top:47%;width:42%;height:68%;transform:translate(-50%,-50%);border:3px dashed rgba(255,255,255,.75);border-radius:50%;pointer-events:none}
+.cam-oval.ok{border-color:#22c55e;border-style:solid}
+.cam-oval.bad{border-color:#ef4444}
+.cam-idle{position:absolute;inset:0;display:grid;place-items:center;color:#cbd5e1;font-size:14px;text-align:center;padding:20px}
+.cam-count{position:absolute;inset:0;display:grid;place-items:center;font-size:84px;font-weight:800;color:#fff;text-shadow:0 2px 12px rgba(0,0,0,.6);pointer-events:none}
+.cam-flash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .25s}
+.step{font-size:16px;font-weight:700;margin:12px 0 4px}
+.step-hint{color:var(--muted);font-size:13px;margin:0 0 10px}
+.cam-actions{display:flex;gap:8px;flex-wrap:wrap}
+.cam-actions .btn{height:40px}
+.cam-msg{min-height:20px;font-size:14px;margin-top:10px;font-weight:600}
+.cam-msg.ok{color:var(--green)}.cam-msg.bad{color:var(--red)}.cam-msg.warn{color:#b45309}
+.shots{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
+@media (min-width:821px){.shots{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.shot{position:relative;border:2px dashed var(--line);border-radius:10px;aspect-ratio:3/4;background:var(--surface);display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:11px;color:var(--muted);text-align:center;overflow:hidden;cursor:pointer;padding:4px}
+.shot.current{border-color:var(--blue);border-style:solid}
+.shot.done{border-style:solid;border-color:var(--green);padding:0}
+.shot img{width:100%;height:100%;object-fit:cover}
+.shot .lbl{position:absolute;left:0;right:0;bottom:0;background:rgba(0,0,0,.55);color:#fff;font-size:10px;padding:2px}
+.shot .redo{position:absolute;top:4px;right:4px;background:rgba(0,0,0,.6);color:#fff;border:0;border-radius:6px;font-size:11px;padding:2px 6px;cursor:pointer}
+.phone-note{border:1px solid var(--line);background:var(--surface);border-radius:10px;padding:12px;font-size:13px;margin-top:4px}
+.phone-note .btn{margin-top:10px}
+.sr-file{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
 </style>
 </head>
 <body class="ss">
@@ -22,7 +53,7 @@
   <div class="page-head">
     <div class="title-wrap">
       <div class="title-icon"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10" cy="8" r="3.5"/><path d="M3 20c0-3.6 3.1-6 7-6s7 2.4 7 6"/><path d="M19 8v6M16 11h6"/></svg></div>
-      <div><h1>{{ 'Edit Person' if person else 'Add Person' }}</h1><p>Register five clear images of the same person, with slightly different angles or lighting.</p></div>
+      <div><h1>{{ 'Edit Person' if person else 'Add Person' }}</h1><p>Scan the face with a webcam or phone camera (5 guided poses), or upload five clear images of the same person.</p></div>
     </div>
     <a class="btn secondary" href="{{ url_for('admin_settings') }}#people">← Back to People Management</a>
   </div>
@@ -36,11 +67,262 @@
 <div class="field"><label class="f" for="status">Status</label><select class="input" id="status" name="status"><option value="Authorized" {% if not person or person['status']=='Authorized' %}selected{% endif %}>Authorized</option><option value="Blocked" {% if person and person['status']=='Blocked' %}selected{% endif %}>Blocked</option><option value="Unknown" {% if person and person['status']=='Unknown' %}selected{% endif %}>Unknown</option></select></div>
 </div>
 <div class="field"><label class="f" for="notes">Notes</label><textarea class="input" id="notes" name="notes">{{ person['notes'] if person else '' }}</textarea></div>
-<div class="upload"><label for="photos"><strong>{{ 'Replace face image set (select all 5)' if person else 'Face Images (select exactly 5)' }} *</strong></label><p class="hint">JPG, JPEG, PNG, or WEBP. Use one face per image; include front, left/right angle, and normal lighting variations. {{ 'Leave empty to keep current images.' if person else 'All five images are required.' }}</p><input id="photos" name="photos" type="file" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" multiple {% if not person %}required{% endif %}><div class="count" id="count">0 images selected</div></div>
+<div class="upload">
+  <strong>{{ 'Replace face image set (5 images)' if person else 'Face Images (5 required)' }} *</strong>
+  <div class="mode-tabs" role="tablist">
+    <button type="button" class="active" data-mode="camera">📷 Scan with camera</button>
+    <button type="button" data-mode="upload">Upload images</button>
+  </div>
+
+  <div id="camPane">
+    <div class="cam-grid">
+      <div>
+        <div class="cam-wrap" id="camWrap">
+          <video id="camVideo" playsinline muted autoplay hidden></video>
+          <div class="cam-oval" id="camOval" hidden></div>
+          <div class="cam-idle" id="camIdle">Press <b>&nbsp;Start camera&nbsp;</b> and allow camera access.</div>
+          <div class="cam-count" id="camCount"></div>
+          <div class="cam-flash" id="camFlash"></div>
+        </div>
+        <div class="step" id="stepText"></div>
+        <p class="step-hint">Keep the face inside the oval, good light on the face, no cap / sunglasses / mask.</p>
+        <div class="cam-actions" id="liveActions">
+          <button type="button" class="btn" id="camStart">Start camera</button>
+          <button type="button" class="btn" id="camAuto" hidden>Auto scan (all 5)</button>
+          <button type="button" class="btn secondary" id="camShot" hidden>Capture this pose</button>
+          <button type="button" class="btn secondary" id="camSwitch" hidden>Switch camera</button>
+          <button type="button" class="btn secondary" id="camStop" hidden>Stop</button>
+        </div>
+        <div class="phone-note" id="phoneNote" hidden>
+          <b>Live camera preview is not available on this connection</b> (browsers allow it only on <code>https://</code> or on this PC at <code>http://127.0.0.1</code>).
+          You can still take each photo with this device's camera:
+          <div><button type="button" class="btn" id="phoneShot">📷 Take photo for this pose</button></div>
+          <input class="sr-file" id="phoneInput" type="file" accept="image/*" capture="user">
+        </div>
+        <div class="cam-msg" id="camMsg" aria-live="polite"></div>
+      </div>
+      <div>
+        <div class="shots" id="shots"></div>
+        <div class="count" id="shotCount">0 / 5 captured</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="uploadPane" hidden>
+    <label for="photos" class="hint">JPG, JPEG, PNG, or WEBP. Use one face per image; include front, left/right angle, and normal lighting variations. {{ 'Leave empty to keep current images.' if person else 'Select exactly 5 images.' }}</label>
+    <input id="photos" name="photos" type="file" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" multiple>
+    <div class="count" id="count">0 images selected</div>
+  </div>
+  {% if person %}<p class="hint" style="margin-top:10px">Leave both empty to keep the current face images.</p>{% endif %}
+</div>
 <div class="actions"><a class="btn secondary" href="{{ url_for('admin_settings') }}#people">Cancel</a><button class="btn" type="submit">{{ 'Save Changes' if person else 'Register Person' }}</button></div>
 </form>
   </section>
 </main>
 </div>
-<script>const input=document.getElementById('photos'),count=document.getElementById('count');input.addEventListener('change',()=>{const n=input.files.length;count.textContent=`${n} image${n===1?'':'s'} selected`;count.style.color=(n===5||({{ 'true' if person else 'false' }}&&n===0))?'#15803d':'#b45309';if(n!==0&&n!==5)count.textContent+= ' — select exactly 5';});document.querySelector('form').addEventListener('submit',e=>{const n=input.files.length;const editing={{ 'true' if person else 'false' }};if((!editing&&n!==5)||(editing&&n!==0&&n!==5)){e.preventDefault();alert(editing?'Select exactly 5 images to replace the current set, or leave empty to keep it.':'Please select exactly 5 face images.');}});</script>
+<script>
+(() => {
+  const EDITING = {{ 'true' if person else 'false' }};
+  const EXCLUDE_ID = {{ (person['person_id'] if person else '')|tojson }};
+  const CHECK_URL = {{ url_for('check_enroll_face')|tojson }};
+  const POSES = [
+    ['Look straight at the camera', 'Front'],
+    ['Turn your head slightly LEFT', 'Left'],
+    ['Turn your head slightly RIGHT', 'Right'],
+    ['Tilt your chin slightly UP', 'Up'],
+    ['Tilt your chin slightly DOWN', 'Down'],
+  ];
+  const $ = id => document.getElementById(id);
+  const form = document.querySelector('form');
+  const input = $('photos'), count = $('count');
+  const video = $('camVideo'), oval = $('camOval'), idle = $('camIdle'), cnt = $('camCount'), flashEl = $('camFlash');
+  const msg = $('camMsg'), stepText = $('stepText'), shotsEl = $('shots'), shotCount = $('shotCount');
+  const btnStart = $('camStart'), btnAuto = $('camAuto'), btnShot = $('camShot'), btnSwitch = $('camSwitch'), btnStop = $('camStop');
+  const phoneNote = $('phoneNote'), phoneInput = $('phoneInput');
+  let mode = 'camera', stream = null, facing = 'user', busy = false, autoRun = false;
+  const shots = new Array(POSES.length).fill(null);   // {file, url}
+  let current = 0;
+
+  const liveOk = !!(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  if (!liveOk) { $('liveActions').hidden = true; phoneNote.hidden = false; idle.textContent = 'Use the button below to take each photo with the camera.'; }
+
+  function say(text, cls) { msg.textContent = text || ''; msg.className = 'cam-msg' + (cls ? ' ' + cls : ''); }
+  function nextEmpty(from) { for (let i = 0; i < POSES.length; i++) { const j = (from + i) % POSES.length; if (!shots[j]) return j; } return -1; }
+
+  function render() {
+    shotsEl.innerHTML = '';
+    POSES.forEach((p, i) => {
+      const d = document.createElement('div');
+      d.className = 'shot' + (shots[i] ? ' done' : '') + (i === current && !shots[i] ? ' current' : '');
+      d.title = 'Pose ' + (i + 1) + ': ' + p[0];
+      if (shots[i]) {
+        d.innerHTML = '<img alt=""><span class="lbl"></span><button type="button" class="redo">Retake</button>';
+        d.querySelector('img').src = shots[i].url;
+        d.querySelector('.lbl').textContent = (i + 1) + '. ' + p[1];
+        d.querySelector('.redo').onclick = ev => { ev.stopPropagation(); URL.revokeObjectURL(shots[i].url); shots[i] = null; current = i; render(); say('Pose ' + (i + 1) + ' cleared - capture it again.'); };
+      } else {
+        d.textContent = (i + 1) + '. ' + p[1];
+      }
+      d.onclick = () => { if (!shots[i]) { current = i; render(); } };
+      shotsEl.appendChild(d);
+    });
+    const n = shots.filter(Boolean).length;
+    shotCount.textContent = n + ' / ' + POSES.length + ' captured';
+    shotCount.style.color = n === POSES.length ? 'var(--green)' : '';
+    stepText.textContent = n === POSES.length ? '✓ All 5 poses captured - you can register now.'
+      : 'Pose ' + (current + 1) + ' of ' + POSES.length + ': ' + POSES[current][0];
+    if (mode === 'camera') syncInput();
+  }
+
+  function syncInput() {
+    const dt = new DataTransfer();
+    if (shots.every(Boolean)) shots.forEach(s => dt.items.add(s.file));
+    input.files = dt.files;
+  }
+
+  async function startCam() {
+    stopCam();
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: false,
+        video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 960 } } });
+    } catch (e) {
+      say('Camera could not be opened: ' + (e && e.message ? e.message : e) + '. Allow camera permission in the browser and try again.', 'bad');
+      return;
+    }
+    video.srcObject = stream; video.hidden = false; oval.hidden = false; idle.hidden = true;
+    video.classList.toggle('mirror', facing === 'user');
+    btnStart.hidden = true; btnAuto.hidden = btnShot.hidden = btnStop.hidden = false;
+    try {
+      const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+      btnSwitch.hidden = devs.length < 2;
+    } catch (e) { btnSwitch.hidden = true; }
+    say('Camera ready. Press Auto scan, or capture each pose yourself.');
+  }
+  function stopCam() {
+    autoRun = false;
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    stream = null; video.srcObject = null; video.hidden = true; oval.hidden = true; idle.hidden = false;
+    btnStart.hidden = false; btnAuto.hidden = btnShot.hidden = btnStop.hidden = btnSwitch.hidden = true;
+    cnt.textContent = '';
+  }
+
+  function toJpeg(source, w, h) {
+    const max = 1280, k = Math.min(1, max / Math.max(w, h));
+    const c = document.createElement('canvas');
+    c.width = Math.round(w * k); c.height = Math.round(h * k);
+    c.getContext('2d').drawImage(source, 0, 0, c.width, c.height);
+    return new Promise(res => c.toBlob(res, 'image/jpeg', 0.92));
+  }
+
+  async function checkAndStore(blob, idx) {
+    const fd = new FormData();
+    fd.append('image', blob, 'shot.jpg');
+    if (EXCLUDE_ID) fd.append('exclude_person_id', EXCLUDE_ID);
+    let r;
+    try {
+      const resp = await fetch(CHECK_URL, { method: 'POST', body: fd, credentials: 'same-origin' });
+      r = await resp.json();
+    } catch (e) { r = { ok: true, warning: 'Could not check the photo (server not reachable) - accepted.' }; }
+    oval.className = 'cam-oval ' + (r.ok ? 'ok' : 'bad');
+    setTimeout(() => { oval.className = 'cam-oval'; }, 900);
+    if (!r.ok) { say('✗ Pose ' + (idx + 1) + ': ' + (r.message || 'Not accepted.') , 'bad'); return false; }
+    const file = new File([blob], 'scan_' + (idx + 1) + '.jpg', { type: 'image/jpeg' });
+    if (shots[idx]) URL.revokeObjectURL(shots[idx].url);
+    shots[idx] = { file, url: URL.createObjectURL(blob) };
+    const nxt = nextEmpty(idx);
+    current = nxt < 0 ? idx : nxt;
+    render();
+    say(r.warning ? '⚠ ' + r.warning : '✓ Pose ' + (idx + 1) + ' saved.', r.warning ? 'warn' : 'ok');
+    return true;
+  }
+
+  async function captureLive() {
+    if (!stream || busy || !video.videoWidth) return false;
+    busy = true;
+    const idx = current;
+    flashEl.style.opacity = '.8'; setTimeout(() => flashEl.style.opacity = '0', 120);
+    const blob = await toJpeg(video, video.videoWidth, video.videoHeight);
+    say('Checking photo…');
+    const ok = await checkAndStore(blob, idx);
+    busy = false;
+    return ok;
+  }
+
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  async function autoScan() {
+    if (!stream) return;
+    autoRun = true; btnAuto.disabled = btnShot.disabled = true;
+    let tries = 0;
+    while (autoRun && nextEmpty(current) >= 0 && tries < 15) {
+      current = nextEmpty(current); render();
+      for (let s = 3; s > 0 && autoRun; s--) { cnt.textContent = s; await wait(800); }
+      cnt.textContent = '';
+      if (!autoRun) break;
+      const ok = await captureLive();
+      tries++;
+      await wait(ok ? 500 : 1300);
+    }
+    cnt.textContent = ''; autoRun = false; btnAuto.disabled = btnShot.disabled = false;
+    if (shots.every(Boolean)) { say('✓ All 5 poses captured. Check the photos, then press ' + ({{ 'true' if person else 'false' }} ? 'Save Changes.' : 'Register Person.'), 'ok'); stopCam(); }
+  }
+
+  btnStart.onclick = startCam;
+  btnStop.onclick = stopCam;
+  btnShot.onclick = captureLive;
+  btnAuto.onclick = autoScan;
+  btnSwitch.onclick = () => { facing = facing === 'user' ? 'environment' : 'user'; startCam(); };
+
+  $('phoneShot').onclick = () => { phoneInput.value = ''; phoneInput.click(); };
+  phoneInput.onchange = async () => {
+    const f = phoneInput.files && phoneInput.files[0];
+    if (!f) return;
+    say('Checking photo…');
+    try {
+      const bmp = await createImageBitmap(f, { imageOrientation: 'from-image' });
+      const blob = await toJpeg(bmp, bmp.width, bmp.height);
+      await checkAndStore(blob, current);
+    } catch (e) {
+      await checkAndStore(f, current);
+    }
+  };
+
+  document.querySelectorAll('.mode-tabs button').forEach(b => b.onclick = () => {
+    mode = b.dataset.mode;
+    document.querySelectorAll('.mode-tabs button').forEach(x => x.classList.toggle('active', x === b));
+    $('camPane').hidden = mode !== 'camera';
+    $('uploadPane').hidden = mode !== 'upload';
+    if (mode === 'upload') { stopCam(); input.value = ''; count.textContent = '0 images selected'; }
+    else { render(); }
+    say('');
+  });
+
+  input.addEventListener('change', () => {
+    if (mode !== 'upload') return;
+    const n = input.files.length;
+    count.textContent = n + ' image' + (n === 1 ? '' : 's') + ' selected';
+    count.style.color = (n === 5 || (EDITING && n === 0)) ? '#15803d' : '#b45309';
+    if (n !== 0 && n !== 5) count.textContent += ' — select exactly 5';
+  });
+
+  form.addEventListener('submit', e => {
+    if (mode === 'camera') syncInput();
+    const n = input.files.length;
+    const partial = mode === 'camera' && shots.some(Boolean) && !shots.every(Boolean);
+    if (partial || (!EDITING && n !== 5) || (EDITING && n !== 0 && n !== 5)) {
+      e.preventDefault();
+      if (mode === 'camera') {
+        const have = shots.filter(Boolean).length;
+        alert(EDITING ? 'Capture all 5 poses to replace the face images (' + have + '/5 done), or clear them to keep the current images.'
+                      : 'Capture all 5 face poses first (' + have + '/5 done).');
+      } else {
+        alert(EDITING ? 'Select exactly 5 images to replace the current set, or leave empty to keep it.' : 'Please select exactly 5 face images.');
+      }
+      return;
+    }
+    stopCam();
+  });
+  window.addEventListener('pagehide', stopCam);
+  render();
+})();
+</script>
 </body></html>

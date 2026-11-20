@@ -393,6 +393,10 @@ def detect_faces(frame, confidence_threshold: float = 0.40, check_liveness: bool
             item = {
                 "x1": x1, "y1": y1, "x2": x2, "y2": y2, "score": score,
                 "embedding": getattr(face, "normed_embedding", None),
+                # 5 landmarks (eyes, nose, mouth corners): app.py uses them to tell a
+                # clear, camera-facing face from a turned / looking-down one.
+                "kps": ([[float(p[0]), float(p[1])] for p in face.kps]
+                        if getattr(face, "kps", None) is not None else None),
                 # From the 'genderage' model (None when it is not loaded).
                 "age": getattr(face, "age", None),
                 "gender": getattr(face, "sex", None),
