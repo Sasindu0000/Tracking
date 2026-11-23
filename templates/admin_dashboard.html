@@ -1177,7 +1177,7 @@ updateCameraPreview();
           btn.textContent = `${s.mode === 'front' ? 'Front' : 'Back'}: ${n} / 8`;
           out.textContent = s.mode === 'front'
             ? `Locked on body #${s.track_id}. Keep facing the camera... ${n} front samples.`
-            : `Locked on body #${s.track_id}. Now TURN ROUND - back to the camera, both shoulders visible... ${n} back samples.`;
+            : `Locked on body #${s.track_id}. Now TURN ROUND slowly (not just head down) - back to the camera, both shoulders visible... ${n} back samples.`;
           if (outside) out.textContent += ' Stay inside the detection area (ROI).';
           return;
         }

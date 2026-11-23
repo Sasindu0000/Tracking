@@ -739,8 +739,9 @@ tbody tr:hover td{background:var(--row-hover)}
       const v=sel.value; sel.disabled=true;
       try{
         const d=await postJSON('{{ url_for("set_event_confirm_time") }}',{seconds:v}); previous=v;
-        $('eventConfirmMessage').textContent = v==='0' ? 'Instant: the event is logged from the first frame the person is seen.'
-          : 'The system watches the person for '+v+' s and logs one event with the clearest frame (largest, sharpest, fully inside the ROI) and the most likely identity.';
+        $('eventConfirmMessage').textContent = (v==='0' ? 'Instant: the event is logged from the first frame the person is seen.'
+          : 'The system watches the person for '+v+' s and logs one event with the clearest frame (largest, sharpest, fully inside the ROI) and the most likely identity.')
+          + (d && d.cameras_reset ? ' Applied to all cameras ('+d.cameras_reset+' camera override(s) cleared).' : '');
       }catch(e){ sel.value=previous; $('eventConfirmMessage').textContent='Could not save: '+e.message; }
       finally{ sel.disabled=false; }
     });

@@ -337,7 +337,7 @@ PER_CAMERA_SETTINGS = {
     "person_fps":          ("int", (1, 15)),
     "detection_area":      ("enum", ("ROI Only", "Full Frame")),
     "tracking_area":       ("enum", ("Outside ROI", "Full Area")),
-    "event_confirm_seconds": ("enum", ("1", "2", "3")),
+    "event_confirm_seconds": ("enum", ("0", "1", "2", "3", "5")),   # 0 = Instant (same list as the global setting)
     "uncertain_margin":    ("enum", ("0", "0.08", "0.12", "0.16")),
     "head_crop_faces":     ("bool", None),
     # Person box tracker (body_tracker.py)
@@ -879,6 +879,18 @@ def init_db():
     for col_ in ("upper_set", "lower_set"):
         try:
             db.execute(f"ALTER TABLE authorized_band_profiles ADD COLUMN {col_} TEXT")
+        except sqlite3.OperationalError:
+            pass
+    # Exact colour values (hex, JSON list) the camera read on the CURRENT outfit's shirt /
+    # trousers - compared by hue angle, which colour NAMES are too coarse for.
+    for col_ in ("upper_hexes", "lower_hexes", "back_upper", "back_lower"):
+        try:
+            db.execute(f"ALTER TABLE authorized_appearance ADD COLUMN {col_} TEXT")
+        except sqlite3.OperationalError:
+            pass
+    for col_ in ("back_upper", "back_lower"):   # colours read on the saved BACK view of an earlier outfit
+        try:
+            db.execute(f"ALTER TABLE authorized_outfits ADD COLUMN {col_} TEXT")
         except sqlite3.OperationalError:
             pass
     # Hybrid Re-ID Branch B (body-shape): one running silhouette-ratio vector per
@@ -2003,18 +2015,21 @@ def _prune_outfits(db, person_id):
 def _archive_current_outfit(db, person_id):
     """Move person_id's CURRENT outfit into the saved-outfits list (kept for matching)."""
     db.execute("""INSERT INTO authorized_outfits(person_id, appearance_embedding, appearance_embedding_alt,
-                                                 upper_color, lower_color, snapshot, saved_at, last_seen_at)
+                                                 upper_color, lower_color, snapshot, saved_at, last_seen_at,
+                                                 back_upper, back_lower)
                   SELECT person_id, appearance_embedding, appearance_embedding_alt, upper_color, lower_color,
-                         snapshot, updated_at, updated_at
+                         snapshot, updated_at, updated_at, back_upper, back_lower
                   FROM authorized_appearance WHERE person_id=?""", (person_id,))
     _prune_outfits(db, person_id)
     # The near/far vectors belong to the outfit that was current - not to the next one.
     db.execute("DELETE FROM authorized_band_profiles WHERE person_id=?", (person_id,))
 
 
-def _write_current_outfit(db, person_id, emb_bytes, alt_bytes, upper_color, lower_color, snapshot, samples=1):
-    """Make this vector person_id's CURRENT outfit. alt (back view) and snapshot are
-    written exactly as given - a new outfit must not keep the old outfit's back view."""
+def _write_current_outfit(db, person_id, emb_bytes, alt_bytes, upper_color, lower_color, snapshot, samples=1,
+                          upper_hexes=None, lower_hexes=None):
+    """Make this vector person_id's CURRENT outfit. alt (back view), snapshot and the exact
+    colour values are written exactly as given - a new outfit must not keep the old
+    outfit's back view or colours (None = no colour values: matching falls back to names)."""
     db.execute(
         """INSERT INTO authorized_appearance(person_id, appearance_embedding, samples, updated_at,
                                               upper_color, lower_color, appearance_embedding_alt, snapshot)
@@ -2024,6 +2039,14 @@ def _write_current_outfit(db, person_id, emb_bytes, alt_bytes, upper_color, lowe
              updated_at=CURRENT_TIMESTAMP, upper_color=excluded.upper_color, lower_color=excluded.lower_color,
              appearance_embedding_alt=excluded.appearance_embedding_alt, snapshot=excluded.snapshot""",
         (person_id, emb_bytes, int(samples), str(upper_color or ""), str(lower_color or ""), alt_bytes, snapshot))
+    try:
+        db.execute("UPDATE authorized_appearance SET upper_hexes=?, lower_hexes=? WHERE person_id=?",
+                   (json.dumps(upper_hexes) if upper_hexes else None,
+                    json.dumps(lower_hexes) if lower_hexes else None, person_id))
+        if alt_bytes is None:   # no back view on this outfit -> no back colours either
+            db.execute("UPDATE authorized_appearance SET back_upper=NULL, back_lower=NULL WHERE person_id=?", (person_id,))
+    except sqlite3.OperationalError:
+        pass
 
 
 def maybe_refresh_authorized_profile(person_id, appearance, camera_id, db=None,
@@ -2070,9 +2093,14 @@ def maybe_refresh_authorized_profile(person_id, appearance, camera_id, db=None,
             if same_outfit and still_fresh:
                 return False  # nothing changed - leave the saved profile exactly as it is
             if same_outfit:
-                # Same clothes, just due for a refresh: keep its back view and photo.
+                # Same clothes, just due for a refresh: keep its back view, photo and measured colours.
+                try:
+                    hx = own_db.execute("SELECT upper_hexes, lower_hexes FROM authorized_appearance WHERE person_id=?",
+                                        (person_id,)).fetchone() or (None, None)
+                except sqlite3.OperationalError:
+                    hx = (None, None)
                 _write_current_outfit(own_db, person_id, emb_bytes, row[2], upper_color, lower_color,
-                                      snapshot or row[3])
+                                      snapshot or row[3], upper_hexes=_json_list(hx[0]), lower_hexes=_json_list(hx[1]))
                 result = "refreshed"
             else:
                 # A different outfit. One they already wore (a saved one)?
@@ -2475,16 +2503,17 @@ def _load_authorized_appearance_gallery(db):
     rows = db.execute(
         """SELECT aa.person_id, aa.appearance_embedding, aa.appearance_embedding_alt,
                   aa.upper_color, aa.lower_color,
-                  (julianday('now') - julianday(aa.updated_at)) * 24.0
+                  (julianday('now') - julianday(aa.updated_at)) * 24.0, aa.upper_hexes, aa.lower_hexes
            FROM authorized_appearance aa JOIN people p ON p.person_id = aa.person_id""").fetchall()
-    for person_id, blob, alt_blob, upper_color, lower_color, age_hours in rows:
+    for person_id, blob, alt_blob, upper_color, lower_color, age_hours, u_hex, l_hex in rows:
         vec = _norm_vec(np.frombuffer(blob, dtype=np.float32)) if blob else None
         alt_vec = _norm_vec(np.frombuffer(alt_blob, dtype=np.float32)) if alt_blob else None
         if person_id and vec is not None:
             gallery[person_id] = {"appearance": vec, "appearance_alt": alt_vec,
                                    "upper_color": str(upper_color or ""), "lower_color": str(lower_color or ""),
                                    "age_hours": float(age_hours) if age_hours is not None else 1e9,
-                                   "loaded_at": time.monotonic(), "outfits": []}
+                                   "loaded_at": time.monotonic(), "outfits": [],
+                                   "upper_hexes": _json_list(u_hex), "lower_hexes": _json_list(l_hex)}
     # Earlier outfits (see authorized_outfits) - matched exactly like the current one,
     # each with its own colours and age. Read through _gallery_variants().
     try:
@@ -3078,11 +3107,12 @@ _COLOUR_GROUPS = (
     ("navy", "blue", "light blue"),                           # one blue shirt: navy in shade, blue in light
     ("dark green", "green", "olive"),
     ("maroon", "red", "pink"),
+    ("purple", "light purple"),
 )
 _COLOUR_FAMILIES = {
     "navy": "blue", "blue": "blue", "light blue": "blue", "teal": "blue",
     "green": "green", "dark green": "green", "olive": "green",
-    "red": "red", "maroon": "red", "pink": "red", "purple": "red",
+    "red": "red", "maroon": "red", "pink": "red", "purple": "red", "light purple": "red",
     "orange": "warm", "yellow": "warm", "brown": "warm", "beige": "warm",
 }
 # Colours a CCTV camera routinely mixes up for the SAME garment (light, shade, white
@@ -3096,6 +3126,9 @@ _COLOUR_NEAR = {
     frozenset(("blue", "teal")): 0.5, frozenset(("green", "teal")): 0.5,
     frozenset(("light blue", "teal")): 0.5,   # light-blue shirt in shade reads teal
     frozenset(("navy", "purple")): 0.4, frozenset(("blue", "purple")): 0.4,
+    frozenset(("light purple", "navy")): 0.5, frozenset(("light purple", "blue")): 0.4,   # muted purple in shade reads navy
+    frozenset(("light purple", "grey")): 0.4, frozenset(("light purple", "light blue")): 0.4,
+    frozenset(("light purple", "pink")): 0.4,
     frozenset(("beige", "white")): 0.4, frozenset(("beige", "light grey")): 0.4,
     frozenset(("beige", "brown")): 0.5, frozenset(("beige", "yellow")): 0.4, frozenset(("beige", "olive")): 0.3,
     frozenset(("brown", "maroon")): 0.5, frozenset(("brown", "olive")): 0.4, frozenset(("brown", "orange")): 0.5,
@@ -3118,6 +3151,8 @@ def _box_is_partial(box, frame):
     h = frame.shape[0]
     return float(box.get("y1", 0)) <= 3 or float(box.get("y2", h)) >= h - 3
 NO_COLOUR_EXTRA_THRESHOLD = 0.05  # colours unreadable this frame: OSNet must be this much surer
+BODY_ONLY_MIN_SCORE = 0.80          # faceless (clothes/colour/shape) match: never below this, whatever the setting
+BODY_ONLY_BLOCKED_MIN_SCORE = 0.88  # ...and for a BLOCKED person (raises alarms) even stricter
 FEATURE_MARGIN = 0.05           # winner must beat the next registered person's score by this
 TOP_COLOUR_VETO = 0.3           # top colour similarity below this = a different shirt: never named
 
@@ -3148,6 +3183,78 @@ def _colour_part_similarity(a, b):
         return 0.5
     fa, fb = _COLOUR_FAMILIES.get(a), _COLOUR_FAMILIES.get(b)
     return 0.25 if fa and fa == fb else 0.0
+
+
+def _json_list(text):
+    try:
+        v = json.loads(text or "[]")
+        return [str(x) for x in v] if isinstance(v, list) else []
+    except (ValueError, TypeError):
+        return []
+
+
+def _hex_lch(hx):
+    """'#rrggbb' -> (L, C, hue degrees) in CIE Lab (D65), or None."""
+    try:
+        rgb = [int(str(hx)[i:i + 2], 16) / 255.0 for i in (1, 3, 5)]
+    except (ValueError, TypeError, IndexError):
+        return None
+    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+    x = (0.4124 * lin[0] + 0.3576 * lin[1] + 0.1805 * lin[2]) / 0.95047
+    y = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+    z = (0.0193 * lin[0] + 0.1192 * lin[1] + 0.9505 * lin[2]) / 1.08883
+    f = lambda t: t ** (1.0 / 3.0) if t > 0.008856 else 7.787 * t + 16.0 / 116.0
+    fx, fy, fz = f(x), f(y), f(z)
+    L, a, b = 116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)
+    return L, math.hypot(a, b), math.degrees(math.atan2(b, a)) % 360.0
+
+
+# Colour NAMES are coarse buckets: a light-blue shirt in shade and a green T-shirt both
+# read "teal". Measured on the live camera: the same light-blue shirt (sun and shade)
+# stays within hue 240-266, the green one sat at 191-193. So colours are compared by HUE
+# when both are clearly coloured, and by lightness when both are grey/black/white.
+HUE_SAME_DEG = 25.0        # hue this close = same garment in other light
+HUE_DIFF_DEG = 55.0        # this far apart = a different colour
+CHROMA_COLOURED = 10.0     # chroma at/above this = a real colour, below = grey/black/white
+CHROMA_PALE = 16.0         # a coloured garment this pale can look grey in shade
+
+
+def _hex_colour_sim(h1, h2):
+    """0..1 similarity of two measured colours, or None when either is unreadable."""
+    a, b = _hex_lch(h1), _hex_lch(h2)
+    if a is None or b is None:
+        return None
+    (L1, C1, H1), (L2, C2, H2) = a, b
+    if C1 >= CHROMA_COLOURED and C2 >= CHROMA_COLOURED:
+        d = abs(H1 - H2) % 360.0
+        d = min(d, 360.0 - d)
+        return max(0.0, min(1.0, (HUE_DIFF_DEG - d) / (HUE_DIFF_DEG - HUE_SAME_DEG)))
+    if C1 < CHROMA_COLOURED and C2 < CHROMA_COLOURED:
+        dl = abs(L1 - L2)
+        return max(0.0, min(1.0, (45.0 - dl) / 30.0))
+    coloured = C1 if C1 >= CHROMA_COLOURED else C2
+    return 0.4 if coloured < CHROMA_PALE else 0.15
+
+
+def _hex_sim_any(live_hex, stored_hexes):
+    stored = [h for h in stored_hexes or () if h and _hex_lch(h) is not None]
+    coloured = [h for h in stored if _hex_lch(h)[1] >= CHROMA_COLOURED]
+    if stored and len(coloured) >= 0.6 * len(stored):
+        # A coloured garment: its few near-grey readings are the same shirt in deep shade.
+        # Kept, they would let any dark-grey / black top match it fully.
+        stored = coloured
+    sims = [x for x in (_hex_colour_sim(live_hex, h) for h in stored) if x is not None]
+    return max(sims) if sims else None
+
+
+def _hex_list(samples, part, limit=12):
+    """Exact colour values of one garment across samples, evenly thinned to `limit`."""
+    hexes = [((s_ or {}).get(part) or {}).get("hex") for s_ in samples or ()]
+    hexes = [h for h in hexes if h]
+    if len(hexes) > limit:
+        step = len(hexes) / float(limit)
+        hexes = [hexes[int(i * step)] for i in range(limit)]
+    return hexes
 
 
 COLOUR_SET_MIN_SHARE = 0.10   # a colour name read on at least this share of enrollment frames
@@ -3215,12 +3322,15 @@ def identify_by_features(appearance, threshold, frame, person_box, settings, cam
                  if now - e["last_seen"] <= FRESH_VISIT_SECONDS}
     # Live features of this body - read ONCE, compared with every candidate.
     box_ratio = _body_distance_ratio(person_box, frame)   # near / far: picks the enrollment band
-    live_upper = live_lower = None
+    live_upper = live_lower = live_upper_hex = live_lower_hex = None
     if weights.get("colour", 0) > 0 and sample_clothes_person is not None and frame is not None and person_box is not None:
         try:
             sample = sample_clothes_person(frame, person_box)
             live_upper = (sample.get("upper") or {}).get("name")
             live_lower = (sample.get("lower") or {}).get("name")
+            if not sample.get("night"):
+                live_upper_hex = (sample.get("upper") or {}).get("hex")
+                live_lower_hex = (sample.get("lower") or {}).get("hex")
         except Exception:
             pass
     live_shape = (None, 0.0)
@@ -3276,8 +3386,13 @@ def identify_by_features(appearance, threshold, frame, person_box, settings, cam
                 continue
             app_sim = max(0.0, max(sims))
             # The saved colour plus every name the camera gave that garment during the walk.
-            top = _part_sim_any(live_upper, [v.get("upper_color")] + list(v.get("upper_set") or ()))
-            bottom = _part_sim_any(live_lower, [v.get("lower_color")] + list(v.get("lower_set") or ()))
+            # Measured hue first (when this outfit has measured colours), colour names otherwise.
+            top = _hex_sim_any(live_upper_hex, v.get("upper_hexes")) if v.get("upper_hexes") else None
+            if top is None:
+                top = _part_sim_any(live_upper, [v.get("upper_color")] + list(v.get("upper_set") or ()))
+            bottom = _hex_sim_any(live_lower_hex, v.get("lower_hexes")) if v.get("lower_hexes") else None
+            if bottom is None:
+                bottom = _part_sim_any(live_lower, [v.get("lower_color")] + list(v.get("lower_set") or ()))
             parts_ = [x for x in (top, bottom) if x is not None]
             colour = sum(parts_) / len(parts_) if parts_ else None
             if (top is not None and top < TOP_COLOUR_VETO) or (bottom is not None and bottom < TOP_COLOUR_VETO):
@@ -3324,9 +3439,17 @@ def identify_by_features(appearance, threshold, frame, person_box, settings, cam
         reason = "score below needed"
     elif len(results) > 1 and best["fused"] - results[1]["fused"] < FEATURE_MARGIN:
         reason = f"too close to {results[1]['pid']}"
-    # (No "looks like an Unknown visitor" check here any more: a registered person
-    # whose face was once misread as Unknown gets a U-code holding THEIR OWN
-    # clothes, and that U-code then blocked them - e.g. walking in back-turned.)
+    # LOOKS LIKE A STRANGER WHO IS HERE NOW: Unknown visitors whose face was seen clearly
+    # (U-codes, kept 1 minute after they leave) hold their clothes. A faceless body that
+    # looks at least as much like one of them as like the registered person is that
+    # visitor - clothing from behind can't tell two similar outfits apart (live test:
+    # a woman in green scored 0.55-0.65 against Sasindu, his own back 0.61-0.82).
+    # U-codes whose FACE resembles this registered person are skipped
+    # (_ucode_is_probably): that is them, misread once, not a stranger.
+    if not reason:
+        unk_sim = _best_unknown_visitor_similarity(appearance, best["pid"])
+        if unk_sim > 0 and unk_sim >= best["app"] - UNKNOWN_NEGATIVE_MARGIN:
+            reason = f"looks like an Unknown visitor here now ({unk_sim:.2f})"
     if settings.get("reid_diagnostics", "0") == "1":
         key = (camera_id, best["pid"])
         if now - _feature_diag_last.get(key, 0.0) >= 1.0:
@@ -3344,6 +3467,13 @@ def identify_by_features(appearance, threshold, frame, person_box, settings, cam
     except sqlite3.Error:
         row = None
     if not row:
+        return None
+    # HOME SECURITY: clothes alone never prove who someone is - a stranger in similar clothes must
+    # not be let in (Authorized) or have a registered person's alert pinned on them (Blocked).
+    # Whatever the Match Sensitivity setting, a faceless match needs this much score; a BLOCKED
+    # match (it raises alarms) needs more.
+    floor_ = BODY_ONLY_BLOCKED_MIN_SCORE if str(row[1] or "").strip().lower() == "blocked" else BODY_ONLY_MIN_SCORE
+    if best["fused"] < floor_:
         return None
     return {"person_id": best["pid"], "name": row[0], "status": row[1], "similarity": best["fused"],
             "direct_entry": not best["in_visit"], "fresh_visit": best["in_visit"] and best["pid"] in fresh}
@@ -4305,6 +4435,34 @@ def _is_back_view(frame, person):
         return None
 
 
+def _pose_shoulders(frame, person):
+    """(seen_from_behind, shoulder_width / box_height) from one pose run.
+    seen_from_behind: True / False / None (can't tell). width None = a shoulder not
+    clearly visible (side-on, mid-turn)."""
+    if pose_estimator is None or frame is None or person is None:
+        return None, None
+    try:
+        pose = pose_estimator.estimate_pose_from_box(frame, person)
+    except Exception:
+        return None, None
+    if pose is None:
+        return None, None
+    try:
+        k = pose["keypoints"]
+        ls, rs = k[5], k[6]
+        box_h = max(1.0, float(person["y2"]) - float(person["y1"]))
+        if float(ls[2]) < BACK_VIEW_MIN_KP_CONF or float(rs[2]) < BACK_VIEW_MIN_KP_CONF:
+            return None, None
+        width = abs(float(rs[0]) - float(ls[0]))
+        face_conf = max(float(k[0][2]), float(k[1][2]), float(k[2][2]))
+        behind = None
+        if width >= 0.10 * max(1.0, float(pose.get("box_w", 1.0))):
+            behind = float(ls[0]) < float(rs[0]) and face_conf < BACK_VIEW_MAX_FACE_KP_CONF
+        return behind, width / box_h
+    except (TypeError, IndexError, ValueError, KeyError):
+        return None, None
+
+
 def _maybe_save_back_view(tr, person, appearance, frame, camera_id, camera_name="", settings=None):
     """Save the BACK clothing view of a face-confirmed authorized person to their
     current saved outfit (see BACK_VIEW_FACE_RECENT_SECONDS). Throttled per person."""
@@ -5138,23 +5296,23 @@ def _body_clothes_emb(raw_frame, b):
 
 
 def _body_colours(raw_frame, b):
-    """(upper, lower) colour names of a tracked body box, None where unreadable."""
+    """(upper, lower) MEASURED colours (hex) of a tracked body box, None where unreadable."""
     if sample_clothes_person is None or raw_frame is None:
         return None, None
     try:
         s_ = sample_clothes_person(raw_frame, {k: b[k] for k in ("x1", "y1", "x2", "y2")})
         if s_.get("night"):
             return None, None   # IR / greyscale: colours mean nothing
-        return (s_.get("upper") or {}).get("name"), (s_.get("lower") or {}).get("name")
+        return (s_.get("upper") or {}).get("hex"), (s_.get("lower") or {}).get("hex")
     except Exception:
         return None, None
 
 
 def _colours_clash(live, stored):
-    """True when the shirt OR the trousers are clearly unlike EVERY colour name that
-    garment was given while the face proved who it is (stored = ([upper names], [lower names]))."""
-    for a, names in zip(live or (None, None), stored or ((), ())):
-        sim = _part_sim_any(a, list(names or ()))
+    """True when the shirt OR the trousers are clearly unlike EVERY colour measured on
+    that garment while the face proved who it is (stored = ([upper hexes], [lower hexes]))."""
+    for a, seen in zip(live or (None, None), stored or ((), ())):
+        sim = _hex_sim_any(a, list(seen or ()))
         if sim is not None and sim < TOP_COLOUR_VETO:
             return True
     return False
@@ -7162,6 +7320,8 @@ def _camera_worker_loop(worker):
                             ident_auth = (ident is not None and rec_on
                                           and str(ident.get("recognized_status") or "").strip().lower() == "authorized"
                                           and bool(str(ident.get("recognized_id") or "").strip()))
+                            ident_blk = (ident is not None and rec_on
+                                         and str(ident.get("recognized_status") or "").strip().lower() == "blocked")
                             face_fresh = ident is not None and now_id - float(ident.get("face_seen_at", -1e9)) <= 2.0
                             ent = body_identity.get(tid) if rec_on else None
                             if ent is not None and ent.get("trk") is not body_trk:
@@ -7173,12 +7333,13 @@ def _camera_worker_loop(worker):
                             # one. An Unknown face never replaces an Authorized memory (that is a covered face).
                             crowded_now = any(k != j and _plain_iou(b, o) >= 0.30 for k, o in enumerate(body_view))
                             kind_now = "authorized" if (ident_auth and face_fresh) else (
-                                "unknown" if (rec_on and ident_label == "Unknown" and face_fresh) else None)
-                            if kind_now is not None and not (kind_now == "unknown" and ent is not None and ent["kind"] == "authorized"):
-                                pid_now = str(ident.get("recognized_id") or "") if kind_now == "authorized" else ""
+                                "blocked" if (ident_blk and face_fresh) else (
+                                "unknown" if (rec_on and ident_label == "Unknown" and face_fresh) else None))
+                            if kind_now is not None and not (kind_now == "unknown" and ent is not None and ent["kind"] in ("authorized", "blocked")):
+                                pid_now = str(ident.get("recognized_id") or "") if kind_now in ("authorized", "blocked") else ""
                                 if ent is None or ent["kind"] != kind_now or ent["id"] != pid_now:
                                     ent = {"trk": body_trk, "kind": kind_now, "embs": [], "chk_t": 0.0, "bad": 0}
-                                ent.update(name=ident.get("recognized_name", "") if kind_now == "authorized" else "Unknown",
+                                ent.update(name=ident.get("recognized_name", "") if kind_now in ("authorized", "blocked") else "Unknown",
                                            id=pid_now, t=now_id, verified_t=now_id)   # a real face just proved it
                                 if now_id - ent["chk_t"] >= 1.0 and not b["predicted"]:
                                     ent["chk_t"] = now_id
@@ -7194,6 +7355,8 @@ def _camera_worker_loop(worker):
                             if ent is not None:
                                 ent["seen"] = now_id
                             kept = ent if rec_on else None
+                            if kept is not None and kept["kind"] == "blocked" and ident_blk:
+                                kept = None   # the face itself says Blocked: nothing to carry
                             if kept is not None and (ident is None or ident_label in ("", "Unknown")):
                                 # The face is gone (turned, covered, too small) but the body track - and its ID - goes on:
                                 # keep the box coloured as before. Clothes only VETO (two clear mismatches in a row = a
@@ -7202,6 +7365,10 @@ def _camera_worker_loop(worker):
                                 crowded_ = crowded_now
                                 if crowded_:
                                     kept["crowd_t"] = now_id   # people overlapping: the tracker may swap IDs here
+                                if b.get("state") == "lost" or float(b.get("since_update", 0.0)) > 0.3:
+                                    # The detector lost this body for a moment: the track may have been handed to the
+                                    # person standing next to it (the original left). Clothes must prove it again.
+                                    kept["crowd_t"] = now_id
                                 reacq_ok = True
                                 if max(float(b.get("reacquired_t", -1e9)), float(kept.get("crowd_t", -1e9))) > float(kept.get("verified_t", -1e9)) and not crowded_:
                                     # This ID came back after a break. Show the name only when the
@@ -7219,7 +7386,8 @@ def _camera_worker_loop(worker):
                                     if settings_diag_on and not reacq_ok:
                                         print(f"[BodyID] cam {camera_id}: body #{tid} came back / crossed someone - "
                                               f"{kept['name']} not shown until clothes prove it")
-                                if kept["embs"] and cross_cam_reid is not None and now_id - kept["chk_t"] >= 1.0 and not b["predicted"]:
+                                if (kept["embs"] and cross_cam_reid is not None and now_id - kept["chk_t"] >= 1.0 and not b["predicted"]
+                                        and not crowded_):   # overlapped boxes mix two people's clothes: no judging now
                                     kept["chk_t"] = now_id
                                     e_ = _body_clothes_emb(captured_frame, b)
                                     if e_ is not None:
@@ -7236,10 +7404,11 @@ def _camera_worker_loop(worker):
                                             kept["bad"] = (2 if sim_ < 0.30 else kept["bad"] + 1) if sim_ < COVERED_BODY_KEEP_SIM else 0
                                         if sim_ >= 0.65 and not clash_ and not crowded_:
                                             kept["embs"] = (kept["embs"] + [e_])[-4:]   # learns the back view
-                                if (now_id - kept["t"] <= COVERED_FACE_HOLD_SECONDS and not crowded_ and kept["bad"] < 2 and reacq_ok
+                                if (now_id - kept["t"] <= COVERED_FACE_HOLD_SECONDS and kept["bad"] < 2 and reacq_ok
                                         and not (kept["kind"] == "unknown" and ident is not None)):
-                                    held = ({"recognized_name": kept["name"], "recognized_id": kept["id"], "recognized_status": "Authorized"}
-                                            if kept["kind"] == "authorized" else
+                                    held = ({"recognized_name": kept["name"], "recognized_id": kept["id"],
+                                             "recognized_status": "Blocked" if kept["kind"] == "blocked" else "Authorized"}
+                                            if kept["kind"] in ("authorized", "blocked") else
                                             {"recognized_name": "Unknown", "recognized_id": "", "recognized_status": "Unknown"})
                                     if i is not None:
                                         smoothed_faces[i].update(held)   # the face box takes the same colour (per-frame copy)
@@ -7248,6 +7417,17 @@ def _camera_worker_loop(worker):
                                     if kept["bad"] >= 2:
                                         body_identity.pop(tid, None)   # a different person - forget the old identity
                                     kept = None
+                            elif (kept is not None and kept["kind"] == "unknown" and ident_auth and not face_fresh
+                                  and now_id - kept["verified_t"] <= COVERED_FACE_HOLD_SECONDS and kept.get("bad", 0) < 2):
+                                # This very body track's FACE said "stranger"; clothing alone (back turned)
+                                # now says a registered person. The face wins: two people in similar
+                                # clothes look alike from behind, so it stays Unknown.
+                                held = {"recognized_name": "Unknown", "recognized_id": "", "recognized_status": "Unknown"}
+                                smoothed_faces[i].update(held)
+                                held_label = _identity_color_label(held, rec_on)
+                                if settings_diag_on:
+                                    print(f"[BodyID] cam {camera_id}: body #{tid} kept Unknown - its face was a stranger's, "
+                                          f"clothes alone said {ident.get('recognized_name')}")
                             else:
                                 kept = None
                             if kept is not None and i is None:
@@ -8424,8 +8604,15 @@ def set_event_confirm_time():
     if value not in EVENT_CONFIRM_CHOICES:
         return jsonify(ok=False, message="Choose 0, 1, 2, 3 or 5 seconds."), 400
     save_settings({"event_confirm_seconds": value})
-    return jsonify(ok=True, seconds=value,
-                   message="Events are logged instantly." if value == "0" else f"Events are confirmed for {value} s before logging.")
+    # A camera with its OWN value (set earlier in the per-camera scope) ignores the global one,
+    # so "Instant" here used to change nothing on those cameras. Choosing a value in the
+    # global control now applies to every camera: their own copies of this key are cleared.
+    db = get_db()
+    reset = db.execute("DELETE FROM camera_settings WHERE setting_key='event_confirm_seconds'").rowcount
+    db.commit()
+    base = "Events are logged instantly." if value == "0" else f"Events are confirmed for {value} s before logging."
+    return jsonify(ok=True, seconds=value, cameras_reset=reset,
+                   message=base + (f" Applied to all cameras ({reset} camera override(s) cleared)." if reset else ""))
 
 
 @app.route("/admin/events/relog-time", methods=["POST"])
@@ -9775,11 +9962,11 @@ def saved_profiles_page():
     people = db.execute("SELECT id, person_id, name, status FROM people "
                         "WHERE person_id IS NOT NULL AND person_id<>'' ORDER BY name COLLATE NOCASE").fetchall()
     current = {r["person_id"]: r for r in db.execute(
-        "SELECT person_id, upper_color, lower_color, updated_at, samples, "
+        "SELECT person_id, upper_color, lower_color, back_upper, back_lower, updated_at, samples, "
         "appearance_embedding_alt IS NOT NULL AS has_back, snapshot IS NOT NULL AS has_photo "
         "FROM authorized_appearance")}
     older = {}
-    for r in db.execute("SELECT id, person_id, upper_color, lower_color, saved_at, last_seen_at, "
+    for r in db.execute("SELECT id, person_id, upper_color, lower_color, back_upper, back_lower, saved_at, last_seen_at, "
                         "appearance_embedding_alt IS NOT NULL AS has_back, snapshot IS NOT NULL AS has_photo "
                         "FROM authorized_outfits ORDER BY last_seen_at DESC, id DESC"):
         older.setdefault(r["person_id"], []).append(r)
@@ -9792,10 +9979,12 @@ def saved_profiles_page():
         cur = current.get(pid)
         if cur is not None:
             outfits.append({"kind": "current", "key": pid, "upper": cur["upper_color"], "lower": cur["lower_color"],
+                            "back_upper": cur["back_upper"], "back_lower": cur["back_lower"],
                             "has_back": bool(cur["has_back"]), "has_photo": bool(cur["has_photo"]),
                             "saved": _utc_text_to_local(cur["updated_at"]), "seen": None})
         for o in older.get(pid, []):
             outfits.append({"kind": "outfit", "key": str(o["id"]), "upper": o["upper_color"], "lower": o["lower_color"],
+                            "back_upper": o["back_upper"], "back_lower": o["back_lower"],
                             "has_back": bool(o["has_back"]), "has_photo": bool(o["has_photo"]),
                             "saved": _utc_text_to_local(o["saved_at"]), "seen": _utc_text_to_local(o["last_seen_at"])})
         item = {"person": p, "outfits": outfits,
@@ -10192,6 +10381,8 @@ def _video_enroll_analyze(samples, camera_id):
                                  "upper": up or "", "lower": low or "",
                                  "upper_set": _colour_set(color_samples, "upper"),
                                  "lower_set": _colour_set(color_samples, "lower"),
+                                 "upper_hexes": _hex_list(color_samples, "upper"),
+                                 "lower_hexes": _hex_list(color_samples, "lower"),
                                  "snapshot": snapshot[1] if snapshot else None,
                                  "bands": _near_far_bands(labelled, ratios)}
         else:
@@ -10283,7 +10474,8 @@ def _video_enroll_save(person_id, res):
                     _archive_current_outfit(db, person_id)
             alt_bytes = a["alt"].tobytes() if a.get("alt") is not None else None
             _write_current_outfit(db, person_id, a["vector"].tobytes(), alt_bytes, a["upper"], a["lower"],
-                                  a.get("snapshot"), samples=a["samples"])
+                                  a.get("snapshot"), samples=a["samples"],
+                                  upper_hexes=a.get("upper_hexes"), lower_hexes=a.get("lower_hexes"))
             bands = a.get("bands")
             if bands:
                 blob = lambda v: v.astype(np.float32).tobytes() if v is not None else None
@@ -10538,6 +10730,11 @@ VIEW_CAPTURE_MIN = 3         # fewer = not saved
 # face, shoulders misread) flickers between readings and moves - live test case.
 VIEW_CAPTURE_BACK_RUN = 3
 VIEW_CAPTURE_STILL = 0.25    # box centre moved less than this x box width between samples
+# A real 180-degree turn passes through SIDE-ON, where the shoulders look narrow (or one is
+# hidden). Looking down at a phone while facing the camera never does - the shoulders stay
+# wide - so back samples only count once a turn like that was seen after the face.
+VIEW_CAPTURE_TURN_RATIO = 0.60   # shoulder width below this x the facing-camera width = turning
+VIEW_CAPTURE_SIDE_ABS = 0.13     # ...or below this x body height when no facing width was measured
 
 
 def _detection_area_points(camera_id):
@@ -10575,6 +10772,7 @@ def _view_capture_run(job, worker, person_id, camera_id, view, person_name="", c
         last_snap_t, next_grab = None, start
         crops, embs, colours, snap_jpg = [], [], [], None
         back_run, prev_c = 0, None
+        front_widths, turned = [], False
         skipped = {"crowded": 0, "lost": 0, "small": 0, "other_view": 0, "outside_area": 0}
         while time.monotonic() - start < VIEW_CAPTURE_SECONDS and len(embs) < VIEW_CAPTURE_TARGET:
             now = time.monotonic()
@@ -10626,7 +10824,17 @@ def _view_capture_run(job, worker, person_id, camera_id, view, person_name="", c
             if view == "front":
                 ok = face_now
             else:
-                back_run = back_run + 1 if (not face_now and still and _is_back_view(frame, box) is True) else 0
+                behind, sw = _pose_shoulders(frame, box)
+                if face_now:
+                    if sw is not None:
+                        front_widths.append(sw)    # how wide the shoulders look facing the camera
+                    turned, back_run = False, 0   # facing the camera again: a new turn is needed
+                else:
+                    ref = sorted(front_widths)[len(front_widths) // 2] if front_widths else None
+                    if sw is None or (ref is not None and sw < VIEW_CAPTURE_TURN_RATIO * ref)                             or (ref is None and sw < VIEW_CAPTURE_SIDE_ABS):
+                        turned = True              # side-on: they are turning round
+                    back_run = back_run + 1 if (turned and still and behind is True) else 0
+                job["turned"] = turned
                 ok = back_run >= VIEW_CAPTURE_BACK_RUN
             if not ok:
                 skipped["other_view"] += 1
@@ -10653,7 +10861,8 @@ def _view_capture_run(job, worker, person_id, camera_id, view, person_name="", c
         job["elapsed"] = VIEW_CAPTURE_SECONDS
         if len(embs) < VIEW_CAPTURE_MIN:
             hint = ("look at the camera" if view == "front" else
-                    "turn your back to the camera and stand still, both shoulders in view")
+                    "turn SLOWLY all the way round (not just head down) and stand still with your back to the camera, "
+                    "both shoulders in view")
             if skipped["outside_area"]:
                 hint = "stay INSIDE the detection area (ROI) and " + hint
             raise RuntimeError(f"only {len(embs)} {view} samples (need {VIEW_CAPTURE_MIN}) - {hint}, "
@@ -10682,14 +10891,16 @@ def _view_capture_run(job, worker, person_id, camera_id, view, person_name="", c
                                      (person_id,)).fetchone()
                     alt = row[0] if row and row[0] else None
                 _write_current_outfit(db, person_id, vec.astype(np.float32).tobytes(), alt, up, low,
-                                      snap_jpg, samples=len(embs))
+                                      snap_jpg, samples=len(embs),
+                                      upper_hexes=_hex_list(colours, "upper"), lower_hexes=_hex_list(colours, "lower"))
             else:
                 if cur_vec is None:
                     raise RuntimeError("no front view saved yet - press Capture Front View first")
                 if cross_cam_reid.cosine(cur_vec, vec) < BACK_VIEW_MIN_SIM:
                     raise RuntimeError("back samples do not look like the saved front view - capture the front again")
-                db.execute("UPDATE authorized_appearance SET appearance_embedding_alt=?, updated_at=CURRENT_TIMESTAMP "
-                           "WHERE person_id=?", (vec.astype(np.float32).tobytes(), person_id))
+                db.execute("UPDATE authorized_appearance SET appearance_embedding_alt=?, back_upper=?, back_lower=?, "
+                           "updated_at=CURRENT_TIMESTAMP WHERE person_id=?",
+                           (vec.astype(np.float32).tobytes(), up or None, low or None, person_id))
             col = "near_front" if view == "front" else "near_back"
             if db.execute("SELECT 1 FROM authorized_band_profiles WHERE person_id=?", (person_id,)).fetchone():
                 db.execute(f"UPDATE authorized_band_profiles SET {col}=? WHERE person_id=?",
@@ -10712,7 +10923,7 @@ def _view_capture_run(job, worker, person_id, camera_id, view, person_name="", c
                 (folder / f"{view}_{n_:03d}.jpg").write_bytes(jpg)
         except Exception as exc:
             print(f"[ViewCapture] could not write crops for {person_id}: {exc}")
-        colour_txt = f"; top {up or '?'}, bottom {low or '?'}" if view == "front" else ""
+        colour_txt = f"; top {up or '?'}, bottom {low or '?'}"
         job.update(state="done", summary=f"{view.capitalize()} view saved from {len(embs)} samples{colour_txt}{note}.")
         print(f"[ViewCapture] {person_id}: {job['summary']}")
     except Exception as exc:

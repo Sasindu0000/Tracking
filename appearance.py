@@ -66,6 +66,9 @@ _PALETTE_RGB = {
     "blue":       [(40, 90, 200), (60, 120, 220), (30, 70, 170), (70, 110, 180)],
     "navy":       [(25, 35, 80), (30, 45, 100), (20, 30, 60)],
     "purple":     [(110, 50, 150), (140, 80, 180), (80, 40, 110)],
+    # muted / pale purples (a lilac shirt on camera is greyish, not the vivid purple above -
+    # without these it was read as navy)
+    "light purple": [(150, 130, 190), (170, 150, 205), (125, 110, 160), (105, 95, 135), (190, 170, 215)],
 }
 
 
