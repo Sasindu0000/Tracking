@@ -23,12 +23,13 @@
 .features p{display:flex;align-items:center;gap:10px;margin:14px 0;color:var(--text)}
 footer{margin-top:28px;color:var(--muted);font-size:13px}
 </style>
+<link rel="icon" type="image/png" href="{{ url_for('static', filename='img/app-icon.png') }}"><link rel="apple-touch-icon" href="{{ url_for('static', filename='img/app-icon.png') }}">
 </head>
 <body>
 <div class="ss-auth">
 <button type="button" class="ss-theme-btn" id="ssThemeToggle">🌙 Dark Mode</button>
 <div class="hero">
-  <div class="logo"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6z"/></svg></div>
+  <div class="logo"><img src="{{ url_for('static', filename='img/app-icon.png') }}" alt="Smart Security"></div>
   <h1>Smart <span>Security</span></h1>
   <p class="sub">Human Identification System</p>
   <div class="tagline">SAFE PEOPLE | SECURE PLACES</div>

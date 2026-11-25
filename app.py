@@ -47,19 +47,126 @@ esp32_last_status = None
 esp32_alarm_enabled = False
 
 
+esp32_port_in_use = ESP32_PORT          # the port actually opened (may be auto-detected)
+esp32_board_log = __import__("collections").deque(maxlen=30)   # (time text, line, seq) the board printed
+esp32_board_seq = 0                      # running count of board lines (the deque above drops old ones)
+esp32_last_error = ""
+_esp32_generation = 0                    # bumped on every (re)connect: an old reader thread stops itself
+ESP32_USB_NAMES = ("CP210", "CH340", "CH910", "CH9102", "USB-SERIAL", "USB TO UART", "USB SERIAL", "FTDI", "ESP32")
+
+
+def _esp32_port_candidates():
+    """The configured port first (Settings > Alarm, else the ESP32_PORT env), then any other
+    USB-to-serial adapter the PC can see - the ESP32 sometimes comes back as another COM number."""
+    configured = ESP32_PORT
+    try:
+        with sqlite3.connect(DB_PATH, timeout=1) as db_:
+            row = db_.execute("SELECT setting_value FROM app_settings WHERE setting_key='esp32_port'").fetchone()
+            if row and str(row[0]).strip():
+                configured = str(row[0]).strip()
+    except Exception:
+        pass
+    out = [configured]
+    try:
+        from serial.tools import list_ports
+        for p_ in list_ports.comports():
+            desc = f"{p_.description} {p_.manufacturer or ''}".upper()
+            if p_.device not in out and any(k in desc for k in ESP32_USB_NAMES):
+                out.append(p_.device)
+    except Exception:
+        pass
+    return out
+
+
 def connect_esp32():
-    """Open the ESP32 serial connection once when the Flask app starts."""
-    global esp32_serial
+    """Open the ESP32 serial connection (configured port, else an auto-detected USB adapter)
+    and start the reader that watches the board's replies."""
+    global esp32_serial, esp32_port_in_use, esp32_last_error, _esp32_generation
     if serial is None:
+        esp32_last_error = "pyserial is not installed: python -m pip install pyserial"
         print("[ESP32] pyserial is not installed; run: python -m pip install pyserial")
         return
-    try:
-        esp32_serial = serial.Serial(ESP32_PORT, ESP32_BAUD, timeout=1)
-        time.sleep(2)  # Allow the ESP32 to reset after opening the serial port.
-        print(f"[ESP32] Connected on {ESP32_PORT}")
-    except Exception as exc:
-        esp32_serial = None
-        print(f"[ESP32] Connection failed on {ESP32_PORT}: {exc}")
+    errors = []
+    for port in _esp32_port_candidates():
+        try:
+            ser = serial.Serial(port, ESP32_BAUD, timeout=0.5, write_timeout=2)
+        except Exception as exc:
+            errors.append(f"{port}: {exc}")
+            continue
+        time.sleep(1.5)   # opening the port resets the board; it is ready after ~0.2 s
+        with esp32_lock:
+            esp32_serial = ser
+            esp32_port_in_use = port
+            _esp32_generation += 1
+            gen = _esp32_generation
+        esp32_last_error = ""
+        print(f"[ESP32] Connected on {port}")
+        __import__("threading").Thread(target=_esp32_reader, args=(ser, gen), daemon=True,
+                                       name="ESP32-reader").start()
+        return
+    esp32_serial = None
+    esp32_last_error = "; ".join(errors) or "no serial port found"
+    print(f"[ESP32] Connection failed: {esp32_last_error}")
+    if any("denied" in e.lower() or "permission" in e.lower() for e in errors):
+        print("[ESP32] The port is in use - close the Arduino Serial Monitor / esp32_led.py tester.")
+
+
+def _esp32_reader(ser, gen):
+    """Read what the board prints. The firmware IGNORES status (LED) commands while its alarm
+    is OFF and boots with the alarm OFF - so after a board reset, or whenever it says it
+    ignored a command while the app is armed, the app re-arms it and resends the colour."""
+    global esp32_serial, esp32_last_status, esp32_board_seq
+    while gen == _esp32_generation:
+        try:
+            raw = ser.readline()
+        except Exception as exc:
+            if gen == _esp32_generation:
+                print(f"[ESP32] Connection lost ({exc}) - reconnecting automatically")
+                with esp32_lock:
+                    esp32_serial = None
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+            return
+        if not raw:
+            continue
+        line = raw.decode(errors="replace").strip()
+        if not line:
+            continue
+        if line.count("�") > 3:
+            # Not text at 115200 baud: the board's boot ROM (74880 baud) after a RESET / power dip,
+            # or electrical noise on the USB cable. Show it readably instead of a row of '?'.
+            line = f"[unreadable bytes from board - reset or USB noise] {raw[:12].hex(' ')}"
+            print(f"[ESP32] {line}")
+        esp32_board_seq += 1
+        esp32_board_log.append((datetime.now().strftime("%H:%M:%S"), line, esp32_board_seq))
+        reset = "Controller Ready" in line
+        ignored = "command ignored" in line.lower()
+        if esp32_alarm_enabled and (reset or ignored):
+            print(f"[ESP32] Board said '{line}' while armed - re-arming and resending the LED status")
+            esp32_last_status = None
+            send_esp32_command("ALARM_ON")
+
+
+def _esp32_watchdog():
+    """Reconnect every 5 s while the board is not connected (USB unplugged / port busy at start)."""
+    while True:
+        time.sleep(5)
+        if serial is None or (esp32_serial is not None and getattr(esp32_serial, "is_open", False)):
+            continue
+        connect_esp32()
+        if esp32_serial is not None:
+            try:
+                with sqlite3.connect(DB_PATH, timeout=1) as db_:
+                    row = db_.execute("SELECT setting_value FROM app_settings WHERE setting_key='alarm_enabled'").fetchone()
+                apply_alarm_armed(bool(row) and row[0] == "1")
+            except Exception as exc:
+                print(f"[ESP32] Could not restore the alarm state: {exc}")
+
+
+def start_esp32_watchdog():
+    __import__("threading").Thread(target=_esp32_watchdog, daemon=True, name="ESP32-watchdog").start()
 
 
 def send_esp32_command(command):
@@ -149,6 +256,131 @@ def clear_blocked_alarm():
     """A blocked face is no longer present; allow the next one to re-trigger."""
     global esp32_blocked_active
     esp32_blocked_active = False
+
+
+# ONE decision drives the board. Every camera worker used to send its own LED command each
+# cycle, so a camera that saw nobody switched the LEDs off right after another had lit them.
+# Now each camera only REPORTS what it sees; the camera chosen in Settings > Alarm > "Camera
+# for ESP32 Signal" (or "All cameras": Blocked beats Authorized beats nothing) decides.
+ESP32_REPORT_STALE_SECONDS = 3.0
+_esp32_reports = {}            # camera_id -> (status, monotonic time)
+_esp32_reports_lock = __import__("threading").Lock()
+_esp32_choice_cache = {"value": "all", "at": -1e9}
+esp32_test_until = 0.0          # Settings "Test Lights" is running: camera reports wait
+
+
+def esp32_signal_camera():
+    """'all' or a camera id (str) - which camera drives the ESP32 (cached 2 s)."""
+    now = time.monotonic()
+    if now - _esp32_choice_cache["at"] >= 2.0:
+        _esp32_choice_cache["at"] = now
+        try:
+            with sqlite3.connect(DB_PATH, timeout=1) as db_:
+                row = db_.execute("SELECT setting_value FROM app_settings WHERE setting_key='esp32_camera'").fetchone()
+            _esp32_choice_cache["value"] = (str(row[0]).strip() if row and str(row[0]).strip() else "all")
+        except Exception:
+            pass
+    return _esp32_choice_cache["value"]
+
+
+def esp32_decide(reports, choice, now):
+    """BLOCKED / AUTHORIZED / UNKNOWN from {camera_id: (status, t)} (pure - unit tested)."""
+    fresh = {cam: st for cam, (st, t) in reports.items() if now - t <= ESP32_REPORT_STALE_SECONDS}
+    if choice != "all":
+        fresh = {cam: st for cam, st in fresh.items() if str(cam) == str(choice)}
+    if "BLOCKED" in fresh.values():
+        return "BLOCKED"
+    if "AUTHORIZED" in fresh.values():
+        return "AUTHORIZED"
+    return "UNKNOWN"
+
+
+ESP32_LED_HOLD_SECONDS = 2.0   # a colour stays on this long after the person was last recognised
+_esp32_seen = {}               # camera_id -> {"BLOCKED": t, "AUTHORIZED": t} last time each was seen
+esp32_signal_source = {"camera": None, "status": "UNKNOWN"}   # which camera the LEDs follow now (Settings page)
+
+
+def esp32_held_status(seen, status, now, hold=ESP32_LED_HOLD_SECONDS):
+    """Per-camera hold (pure - unit tested): one frame where the face is turned / blurred must
+    not switch the light off - a colour stays for `hold` s after it was last seen. Blocked wins."""
+    if status in ("BLOCKED", "AUTHORIZED"):
+        seen[status] = now
+    if now - seen.get("BLOCKED", -1e9) <= hold:
+        return "BLOCKED"
+    if now - seen.get("AUTHORIZED", -1e9) <= hold:
+        return "AUTHORIZED"
+    return "UNKNOWN"
+
+
+def esp32_report(camera_id, status):
+    """A camera worker reports what it sees this cycle; the chosen camera(s) drive the board."""
+    status = status if status in ("BLOCKED", "AUTHORIZED") else "UNKNOWN"
+    now = time.monotonic()
+    cam = int(camera_id)
+    with _esp32_reports_lock:
+        held = esp32_held_status(_esp32_seen.setdefault(cam, {}), status, now)
+        _esp32_reports[cam] = (held, now)
+        reports = dict(_esp32_reports)
+    if now < esp32_test_until:
+        return
+    choice = esp32_signal_camera()
+    final = esp32_decide(reports, choice, now)
+    if final == "BLOCKED":
+        trigger_blocked_alarm()
+    else:
+        clear_blocked_alarm()
+    # The LEDs no longer follow every frame: they blink when an EVENT is saved (esp32_event_blink).
+
+
+ESP32_PULSE_SECONDS = 2.0      # an Authorized / Blocked EVENT blinks its colour this long, then both LEDs go off
+_esp32_pulse = {"led": "UNKNOWN", "until": 0.0, "token": 0}
+_esp32_pulse_lock = __import__("threading").Lock()
+
+
+def esp32_pulse_step(state, status, now, pulse=ESP32_PULSE_SECONDS):
+    """A new event arrived: (LED command to send now, blink started?) - pure, unit tested.
+    Authorized -> green for `pulse` s, Blocked -> red for `pulse` s, then off. A new event restarts
+    the 2 s; a red blink is never cut short by a green one (fail-safe)."""
+    status = str(status or "").strip().upper()
+    if status not in ("AUTHORIZED", "BLOCKED"):
+        return None, False   # Unknown / Candidate / profile markers: no blink
+    if state["led"] == "BLOCKED" and now < state["until"] and status == "AUTHORIZED":
+        return None, False
+    state["led"], state["until"] = status, now + pulse
+    return status, True
+
+
+def esp32_event_blink(camera_id, status):
+    """Called right after an event row is saved. Blinks only for the camera chosen in
+    Settings > Alarm > Camera for ESP32 Signal ("all" = any camera). No anti-spoofing condition."""
+    choice = esp32_signal_camera()
+    if choice != "all" and str(choice) != str(camera_id):
+        return
+    if time.monotonic() < esp32_test_until:
+        return   # Settings "Test Lights" is running
+    with _esp32_pulse_lock:
+        led, started = esp32_pulse_step(_esp32_pulse, status, time.monotonic())
+        if not started:
+            return
+        _esp32_pulse["token"] += 1
+        token = _esp32_pulse["token"]
+    esp32_signal_source.update(camera=int(camera_id), status=led)
+    global esp32_last_status
+    esp32_last_status = None   # always send: a 2nd event of the same colour restarts the blink
+    set_esp32_led(led)
+    print(f"[ESP32] Event on camera {camera_id}: {led} blink {ESP32_PULSE_SECONDS:g} s")
+    t_ = __import__("threading").Timer(ESP32_PULSE_SECONDS, _esp32_pulse_off, args=(token,))
+    t_.daemon = True
+    t_.start()
+
+
+def _esp32_pulse_off(token):
+    with _esp32_pulse_lock:
+        if _esp32_pulse.get("token") != token:
+            return   # a newer event's blink is running
+        _esp32_pulse["led"] = "UNKNOWN"
+    esp32_signal_source.update(camera=None, status="UNKNOWN")
+    set_esp32_led("UNKNOWN")
 
 try:
     from face_recognition import recognize_embedding, invalidate_gallery
@@ -408,6 +640,10 @@ def effective_setting(db, camera_id, key, default=None):
 
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
+# Pick up edited page templates without restarting the app (Waitress runs without debug mode,
+# where Flask would otherwise keep serving the first-loaded copy of every page).
+app.config["TEMPLATES_AUTO_RELOAD"] = True
+app.jinja_env.auto_reload = True
 
 
 @app.after_request
@@ -1127,6 +1363,12 @@ def login_required(view):
         return view(*args, **kwargs)
     return wrapped
 
+
+
+@app.route("/favicon.ico")
+def favicon():
+    """Browsers ask for /favicon.ico on their own: answer with the app icon (no login needed)."""
+    return app.send_static_file("img/app-icon.png")
 
 
 @app.route("/api/theme", methods=["GET", "POST"])
@@ -4639,6 +4881,8 @@ def _unname_bodies_with_unknown_faces(bodies, tracks, camera_id, box_iou, settin
     for body in bodies or []:
         if not body.get("face_unknown"):
             continue
+        if body.get("crowded"):
+            continue   # people overlapping: which face belongs to which body is not reliable here
         best_t, best_iou = None, 0.30
         for t in tracks:
             tb = {k: t.get("target_" + k, t[k]) for k in ("x1", "y1", "x2", "y2")}
@@ -4647,6 +4891,9 @@ def _unname_bodies_with_unknown_faces(bodies, tracks, camera_id, box_iou, settin
                 best_t, best_iou = t, iou
         if best_t is None:
             continue
+        tb_ = {k: best_t.get("target_" + k, best_t[k]) for k in ("x1", "y1", "x2", "y2")}
+        if any(o is not body and box_iou(tb_, o) >= best_iou for o in bodies):
+            continue   # that track sits on a NEIGHBOUR's body as much as on this one - not this face's track
         # A clear, unregistered face on this body: features may not name it for a while.
         best_t["strong_unknown_face_at"] = now
         pid = str(best_t.get("recognized_id") or "").strip()
@@ -5147,6 +5394,10 @@ def record_recognition_event(camera_id, camera_name, face, frame=None, frame_his
                 (person_name, camera_name, status, person_id, camera_id, image_filename, video_filename, match_source)
             )
             event_id = cur.lastrowid
+            try:
+                esp32_event_blink(camera_id, status)   # Authorized -> green 2 s, Blocked -> red 2 s
+            except Exception as led_exc:
+                print(f"[ESP32] Event blink failed: {led_exc}")
             # Appearance (age / gender / clothes colour). Runs on the clean frame before
             # boxes are drawn; a few milliseconds per event, never per frame. Skipped for a
             # body_reid event: the box here is a person/clothing region, not a face, so
@@ -5749,6 +6000,13 @@ def _camera_worker_loop(worker):
                     det_rid = (str(det.get("recognized_id") or "").strip()
                                if det.get("recognized_band", "known") == "known" else "")
                     if tr_rid and det_rid and det_rid != tr_rid:
+                        continue
+                    # TRACK LOCK 3: an Authorized / Blocked track never takes a CLEARLY UNKNOWN face
+                    # that is not its own (an Unknown person walking up close): that face gets its own
+                    # track, so the registered person's box / name don't switch to the stranger.
+                    if (tr_rid and det.get("recognized_band") == "unknown" and distant_faces is not None
+                            and tr.get("embedding") is not None and det.get("embedding") is not None
+                            and not distant_faces._same_face(det.get("embedding"), tr.get("embedding"))):
                         continue
                     dw, dh = max(1.0, det["x2"] - det["x1"]), max(1.0, det["y2"] - det["y1"])
                     if tr_on_body:
@@ -7042,6 +7300,7 @@ def _camera_worker_loop(worker):
                     continue
                 last_sequence = sequence
                 last_frame_at = time.monotonic()
+                led_body_statuses = []   # Authorized / Blocked names the BODY boxes carry this frame (ESP32 LEDs)
                 now = time.monotonic()
                 due_detect = now - last_detect_at >= detect_interval
                 has_viewers = worker.viewer_count() > 0
@@ -7465,6 +7724,8 @@ def _camera_worker_loop(worker):
                                 bc["unknown_code"] = it["ucode"]
                             if it.get("face_emb") is not None:
                                 bc["embedding"] = it["face_emb"]
+                        # MIDDLE of the body box (centre point) crosses the IN/OUT lines - draw the lines
+                        # where the middle of a person's body passes (about waist height).
                         pt = ((b_["x1"] + b_["x2"]) / 2.0, (b_["y1"] + b_["y2"]) / 2.0)
                         prev, bc["_pt"] = bc.get("_pt"), pt
                         if prev is not None:
@@ -7550,7 +7811,7 @@ def _camera_worker_loop(worker):
                                 crowded_ = crowded_now
                                 if crowded_:
                                     kept["crowd_t"] = now_id   # people overlapping: the tracker may swap IDs here
-                                if b.get("state") == "lost" or float(b.get("since_update", 0.0)) > 0.3:
+                                if b.get("state") == "lost" and float(b.get("since_update", 0.0)) > 0.7:
                                     # The detector lost this body for a moment: the track may have been handed to the
                                     # person standing next to it (the original left). Clothes must prove it again.
                                     kept["crowd_t"] = now_id
@@ -7567,7 +7828,7 @@ def _camera_worker_loop(worker):
                                         if sim_ >= COVERED_BODY_REACQ_SIM:
                                             kept["verified_t"], kept["bad"], reacq_ok = now_id, 0, True
                                         elif sim_ < COVERED_BODY_KEEP_SIM:
-                                            kept["bad"] = 2   # someone else: dropped below
+                                            kept["bad"] += 1   # one poor reading (counter, turning): a strike, not a verdict
                                     if settings_diag_on and not reacq_ok:
                                         print(f"[BodyID] cam {camera_id}: body #{tid} came back / crossed someone - "
                                               f"{kept['name']} not shown until clothes prove it")
@@ -7666,6 +7927,8 @@ def _camera_worker_loop(worker):
                                           f"#{w_['b']['track_id']} has that name, this one shown Unknown")
                             elif it["pid"]:
                                 shown_pids.add(it["pid"])
+                                if it["status"] in ("authorized", "blocked"):   # never Candidate (clothes only)
+                                    led_body_statuses.append(it["status"].upper())
                             _body_line_crossing(it, mode)
                             _faceless_body_event(it, mode)
                             b, p1, p2, color = it["b"], it["p1"], it["p2"], it["color"]
@@ -7836,18 +8099,15 @@ def _camera_worker_loop(worker):
                     last_detections = []
                     tracks = []
 
-                # ESP32 output: Authorized=green, Blocked=red, all other cases=both OFF.
-                # If anti-spoofing is enabled, only a LIVE face can activate an LED.
+                # ESP32: this per-frame report only drives the Blocked ALARM; the green / red LEDs
+                # blink 2 s when an event is saved (esp32_event_blink in record_recognition_event).
                 if (current_settings.get("face_detection", "1") != "1"
                         or current_settings.get("face_recognition", "1") != "1"):
-                    set_esp32_led("UNKNOWN")
+                    esp32_report(camera_id, "UNKNOWN")
                 else:
-                    anti_spoof_enabled = current_settings.get("anti_spoofing", "0") == "1"
                     valid_statuses = []
                     for tracked_face in tracks:
-                        live_state = str(tracked_face.get("liveness", "UNKNOWN")).upper()
-                        if anti_spoof_enabled and live_state != "LIVE":
-                            continue
+                        # (no anti-spoofing condition here - removed on request)
                         # LEDs react to the immediate recognition result, so they turn green /
                         # red the moment a face is recognized as Authorized / Blocked - they no
                         # longer wait for the event-confirmation window. (The event LOG still
@@ -7862,16 +8122,13 @@ def _camera_worker_loop(worker):
                         elif face_status == "AUTHORIZED":
                             valid_statuses.append("AUTHORIZED")
 
+                    # The person's BODY box keeps the face-proven name while the face is turned away /
+                    # blurred - the LEDs follow it too, instead of dropping to OFF every such frame.
+                    valid_statuses.extend(led_body_statuses)
                     # Fail-safe priority: a blocked live face takes priority over authorized.
-                    if "BLOCKED" in valid_statuses:
-                        trigger_blocked_alarm()   # start the alarm on a blocked face
-                        set_esp32_led("BLOCKED")
-                    elif "AUTHORIZED" in valid_statuses:
-                        clear_blocked_alarm()
-                        set_esp32_led("AUTHORIZED")
-                    else:
-                        clear_blocked_alarm()
-                        set_esp32_led("UNKNOWN")
+                    # This camera only REPORTS; esp32_report() lets the chosen camera drive the board.
+                    esp32_report(camera_id, "BLOCKED" if "BLOCKED" in valid_statuses else
+                                 "AUTHORIZED" if "AUTHORIZED" in valid_statuses else "UNKNOWN")
 
                 # Limit only browser output, not camera reading or scheduled detection.
                 # This avoids spending CPU encoding frames faster than the UI needs.
@@ -8019,6 +8276,26 @@ class CameraWorker(_threading.Thread):
 CAMERA_WORKERS = {}
 CAMERA_WORKERS_LOCK = _threading.RLock()
 _workers_started = False
+
+
+def _ai_live_status():
+    """Live (in-memory) state for the AI assistant's system_status tool - no secrets, no paths."""
+    now_ = time.monotonic()
+    with CAMERA_WORKERS_LOCK:
+        workers = list(CAMERA_WORKERS.values())
+    cams = []
+    for w in workers:
+        at = getattr(w, "_jpeg_at", None)
+        cams.append({"camera": w.name, "running": True, "receiving_video": bool(getattr(w, "connected", False)),
+                     "last_frame_seconds_ago": round(now_ - at, 1) if at else None})
+    esp = _esp32_status()
+    return {"cameras_running": cams,
+            "esp32": {"connected": esp["connected"], "port": esp["port"], "led_now": esp["led"],
+                      "alarm_armed_on_board": esp["armed"]}}
+
+
+if ai_agent is not None:
+    ai_agent.LIVE_STATUS = _ai_live_status
 
 
 def _load_camera_row(camera_id):
@@ -8256,8 +8533,12 @@ def _mask_rtsp(url):
 
 def _esp32_status():
     connected = esp32_serial is not None and bool(getattr(esp32_serial, "is_open", False))
-    return {"connected": connected, "port": ESP32_PORT, "baud": ESP32_BAUD,
-            "pyserial_installed": serial is not None}
+    return {"connected": connected, "port": esp32_port_in_use, "baud": ESP32_BAUD,
+            "pyserial_installed": serial is not None, "error": "" if connected else esp32_last_error,
+            "led": esp32_last_status or "UNKNOWN", "armed": bool(esp32_alarm_enabled),
+            "signal_camera": esp32_signal_camera(),
+            "source_camera": esp32_signal_source.get("camera"),
+            "board_log": [f"{t} {l}" for t, l, _ in list(esp32_board_log)[-8:]]}
 
 
 @app.route("/admin/settings")
@@ -8304,8 +8585,63 @@ def esp32_reconnect():
     if status["connected"]:
         # Re-assert the saved armed state to the freshly connected board.
         apply_alarm_armed(get_settings().get("alarm_enabled", "0") == "1")
-        return jsonify(ok=True, message=f"ESP32 connected on {ESP32_PORT}.", **status)
-    return jsonify(ok=False, message=f"ESP32 not found on {ESP32_PORT}. Check the USB cable, COM port and close the serial tester.", **status), 503
+        return jsonify(ok=True, message=f"ESP32 connected on {esp32_port_in_use}.", **status)
+    return jsonify(ok=False, message=f"ESP32 not connected ({status.get('error') or 'no port'}). Check the USB cable / COM "
+                                     "port and close the Arduino Serial Monitor or esp32_led.py tester.", **status), 503
+
+
+@app.route("/admin/esp32/settings", methods=["POST"])
+@admin_required
+def esp32_settings():
+    """Which camera drives the ESP32, and (optionally) its COM port."""
+    payload = request.get_json(silent=True) or {}
+    db = get_db()
+    msg = []
+    if "camera" in payload:
+        cam = str(payload.get("camera") or "all").strip()
+        valid = {"all"} | {str(r[0]) for r in db.execute("SELECT id FROM cameras").fetchall()}
+        if cam not in valid:
+            return jsonify(ok=False, message="Unknown camera."), 400
+        save_settings({"esp32_camera": cam})
+        _esp32_choice_cache["at"] = -1e9
+        name = "all cameras" if cam == "all" else (db.execute("SELECT name FROM cameras WHERE id=?", (int(cam),)).fetchone() or ["?"])[0]
+        msg.append(f"ESP32 now follows {name}.")
+    if "port" in payload:
+        port = str(payload.get("port") or "").strip().upper()
+        if port and not _re.fullmatch(r"COM\d{1,3}|/DEV/[A-Z0-9_/]+", port):
+            return jsonify(ok=False, message="Port must look like COM3."), 400
+        save_settings({"esp32_port": port})
+        msg.append(f"Port set to {port or 'automatic'} - press Reconnect.")
+    return jsonify(ok=True, message=" ".join(msg) or "Nothing changed.", **_esp32_status())
+
+
+@app.route("/admin/esp32/test", methods=["POST"])
+@admin_required
+def esp32_test_lights():
+    """Green 2 s -> red 2 s -> off, and report what the board answered."""
+    global esp32_test_until, esp32_last_status
+    if esp32_serial is None or not getattr(esp32_serial, "is_open", False):
+        return jsonify(ok=False, message="ESP32 not connected - press Reconnect first.", **_esp32_status()), 503
+    esp32_test_until = time.monotonic() + 7.0
+    was_armed = esp32_alarm_enabled
+    start = esp32_board_seq
+    try:
+        if not was_armed:
+            send_esp32_command("ALARM_ON")      # the firmware ignores LED commands while its alarm is OFF
+        for cmd, wait in (("AUTHORIZED", 2.0), ("BLOCKED", 2.0), ("UNKNOWN", 0.6)):
+            send_esp32_command(cmd)
+            time.sleep(wait)
+        if not was_armed:
+            send_esp32_command("ALARM_OFF")
+            time.sleep(0.4)
+    finally:
+        esp32_last_status = None
+        esp32_test_until = 0.0
+    replies = [l for _, l, q in list(esp32_board_log) if q > start]
+    ok = any("AUTHORIZED" in r for r in replies) and any("BLOCKED" in r for r in replies)
+    return jsonify(ok=ok, replies=replies,
+                   message=("Board confirmed: green, red, off." if ok else
+                            "The board did not confirm the colours - check wiring / firmware."), **_esp32_status())
 
 
 _USERNAME_RE = _re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
@@ -9107,6 +9443,7 @@ def api_line_counts():
         camera_id = int(request.args.get("camera_id", ""))
     except (TypeError, ValueError):
         return jsonify(ok=True, enabled=enabled, configured=False, camera_id=None, count_in=0, count_out=0, since="")
+    enabled = effective_setting(db, camera_id, "line_counting", "0") == "1"   # this camera's own value wins
     row = db.execute("SELECT line_in_json, line_out_json FROM camera_lines WHERE camera_id=?", (camera_id,)).fetchone()
     configured = _parse_count_lines(row) is not None
     reset_value = settings.get(_line_count_reset_key(camera_id), "")
@@ -10232,6 +10569,23 @@ def delete_person_profile(person_pk):
     return jsonify(ok=True, message=f"Deleted {person['name']}'s saved profile (Appearance, Shape, Pose).")
 
 
+def _outfit_validity(utc_text, valid_hours, keep_days=None):
+    """For the Saved Profiles page: can this outfit still name someone who walks in with the face
+    covered (Settings > Tracking > "Saved Clothing Profile Valid For"), and until when; and when it is
+    deleted (earlier outfits only: OUTFIT_KEEP_DAYS after it was last worn)."""
+    try:
+        from datetime import timezone
+        t = datetime.strptime(str(utc_text), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).astimezone()
+    except (TypeError, ValueError):
+        return {"usable": False, "until": "", "deleted_on": ""}
+    now_ = datetime.now().astimezone()
+    until = t + timedelta(hours=valid_hours)
+    out = {"usable": now_ <= until, "until": until.strftime("%Y-%m-%d %I:%M %p"), "deleted_on": ""}
+    if keep_days:
+        out["deleted_on"] = (t + timedelta(days=keep_days)).strftime("%Y-%m-%d")
+    return out
+
+
 def _utc_text_to_local(text):
     """'YYYY-MM-DD HH:MM:SS' stored by SQLite CURRENT_TIMESTAMP (UTC) -> local display text."""
     try:
@@ -10261,6 +10615,7 @@ def saved_profiles_page():
         older.setdefault(r["person_id"], []).append(r)
     shape_at = {r[0]: r[1] for r in db.execute("SELECT person_id, updated_at FROM body_shape_features")}
     pose_at = {r[0]: r[1] for r in db.execute("SELECT person_id, updated_at FROM pose_features")}
+    valid_hours = _direct_entry_max_age(get_settings())
     with_profiles, without = [], []
     for p in people:
         pid = p["person_id"]
@@ -10270,18 +10625,21 @@ def saved_profiles_page():
             outfits.append({"kind": "current", "key": pid, "upper": cur["upper_color"], "lower": cur["lower_color"],
                             "back_upper": cur["back_upper"], "back_lower": cur["back_lower"],
                             "has_back": bool(cur["has_back"]), "has_photo": bool(cur["has_photo"]),
-                            "saved": _utc_text_to_local(cur["updated_at"]), "seen": None})
+                            "saved": _utc_text_to_local(cur["updated_at"]), "seen": None,
+                            **_outfit_validity(cur["updated_at"], valid_hours)})
         for o in older.get(pid, []):
             outfits.append({"kind": "outfit", "key": str(o["id"]), "upper": o["upper_color"], "lower": o["lower_color"],
                             "back_upper": o["back_upper"], "back_lower": o["back_lower"],
                             "has_back": bool(o["has_back"]), "has_photo": bool(o["has_photo"]),
-                            "saved": _utc_text_to_local(o["saved_at"]), "seen": _utc_text_to_local(o["last_seen_at"])})
+                            "saved": _utc_text_to_local(o["saved_at"]), "seen": _utc_text_to_local(o["last_seen_at"]),
+                            **_outfit_validity(o["last_seen_at"], valid_hours, OUTFIT_KEEP_DAYS)})
         item = {"person": p, "outfits": outfits,
                 "shape_at": _utc_text_to_local(shape_at[pid]) if pid in shape_at else None,
                 "pose_at": _utc_text_to_local(pose_at[pid]) if pid in pose_at else None}
         (with_profiles if outfits or item["shape_at"] or item["pose_at"] else without).append(item)
     return render_template("saved_profiles.html", user=g.user, rows=with_profiles, without=without,
-                           max_outfits=MAX_SAVED_OUTFITS, keep_days=OUTFIT_KEEP_DAYS)
+                           max_outfits=MAX_SAVED_OUTFITS, keep_days=OUTFIT_KEEP_DAYS, valid_hours=valid_hours,
+                           valid_label={12: "12 hours", 24: "24 hours", 48: "2 days", 168: "1 week"}.get(int(valid_hours), f"{valid_hours:g} hours"))
 
 
 @app.route("/admin/saved-profiles/photo/<kind>/<key>")
@@ -10719,6 +11077,7 @@ def _video_enroll_analyze(samples, camera_id):
         pose_ok = True
 
     labelled, color_samples, shapes, poses = [], [], [], []
+    back_color_samples = []   # colours read on BACK-view frames only (shown on the saved profile)
     ratios = []   # distance (box height / frame height) of each labelled sample
     snapshot = None
     for s in samples:
@@ -10772,6 +11131,8 @@ def _video_enroll_analyze(samples, camera_id):
             if sample_clothes_person is not None:
                 try:
                     color_samples.append(sample_clothes_person(frame, box))
+                    if view == "back":
+                        back_color_samples.append(color_samples[-1])
                 except Exception:
                     pass
         if shape_ok and not partial:  # cut-off boxes give a wrong shape
@@ -10791,13 +11152,17 @@ def _video_enroll_analyze(samples, camera_id):
     if app_ok:
         if labelled:
             primary, alt, n_primary, n_alt = _front_back_from_labels(labelled)
-            up = low = ""
+            up = low = back_up = back_low = ""
             if vote_colors is not None and color_samples:
                 up, _ = vote_colors(color_samples, "upper")
                 low, _ = vote_colors(color_samples, "lower")
+            if vote_colors is not None and back_color_samples and alt is not None:
+                back_up, _ = vote_colors(back_color_samples, "upper")
+                back_low, _ = vote_colors(back_color_samples, "lower")
             res["appearance"] = {"ok": True, "reason": "", "vector": primary, "alt": alt,
                                  "samples": len(labelled), "n_primary": n_primary, "n_alt": n_alt,
                                  "upper": up or "", "lower": low or "",
+                                 "back_upper": back_up or None, "back_lower": back_low or None,
                                  "upper_set": _colour_set(color_samples, "upper"),
                                  "lower_set": _colour_set(color_samples, "lower"),
                                  "upper_hexes": _hex_list(color_samples, "upper"),
@@ -10895,6 +11260,9 @@ def _video_enroll_save(person_id, res):
             _write_current_outfit(db, person_id, a["vector"].tobytes(), alt_bytes, a["upper"], a["lower"],
                                   a.get("snapshot"), samples=a["samples"],
                                   upper_hexes=a.get("upper_hexes"), lower_hexes=a.get("lower_hexes"))
+            if alt_bytes is not None:   # the walk's BACK view also gets its own colours
+                db.execute("UPDATE authorized_appearance SET back_upper=?, back_lower=? WHERE person_id=?",
+                           (a.get("back_upper"), a.get("back_lower"), person_id))
             bands = a.get("bands")
             if bands:
                 blob = lambda v: v.astype(np.float32).tobytes() if v is not None else None
@@ -11141,7 +11509,7 @@ def _video_enroll_run(job, worker, person_id, camera_id):
 #      sees the shoulders from behind and no face. Crowded / too small / lost = skipped.
 # Front becomes the current outfit's main vector (+ colours); back becomes its back
 # vector. Both also update the walk-through NEAR band and get a crop folder in the dataset.
-VIEW_CAPTURE_SECONDS = 12
+VIEW_CAPTURE_SECONDS = 20   # turning round + standing still takes time; stops early at VIEW_CAPTURE_TARGET
 VIEW_CAPTURE_TARGET = 8      # stop early once this many good samples are in
 VIEW_CAPTURE_MIN = 3         # fewer = not saved
 # A BACK sample only counts after the pose model said "back" this many samples in a row
@@ -12070,6 +12438,7 @@ if __name__ == "__main__":
     except sqlite3.Error as exc:
         print(f"[DB] Keep-alive connection not opened: {exc}")
     connect_esp32()
+    start_esp32_watchdog()   # reconnects by itself if the port was busy / the USB is re-plugged
     # Restore the saved alarm state on startup so the ESP32 matches the dashboard setting.
     # apply_alarm_armed sets the in-memory armed flag too, so detection can trigger the
     # alarm even if the board is plugged in a little later.

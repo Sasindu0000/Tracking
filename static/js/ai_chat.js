@@ -5,11 +5,12 @@
   var TOOL_LABEL = {
     search_events: 'events', count_crossings: 'IN/OUT counts', list_crossings: 'IN/OUT list', who_is_inside: 'who is inside',
     visit_history: 'visits', person_summary: 'person summary', list_people: 'people', daily_summary: 'daily summary',
-    system_status: 'system status'
+    system_status: 'system status', security_check: 'security check', camera_activity: 'camera activity',
+    explain_system: 'how the system works'
   };
   var EXAMPLES = [
-    'Who is inside right now?', 'How many came IN and OUT today?', 'Did any Unknown person come? Show the photo',
-    'Who came in a red shirt after 10 AM today?', "Give me today's summary", 'Is the alarm ON?'
+    'Anything suspicious today?', 'Was anyone here last night?', 'Who is inside right now?',
+    'How many came IN and OUT today?', 'Show the photo of the last blocked person', 'What does Candidate mean?'
   ];
 
   function el(tag, cls, text) {

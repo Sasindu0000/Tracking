@@ -17,12 +17,13 @@
 .ss-auth .back{display:block;text-align:center;margin-top:16px;color:var(--muted);font-size:14px;text-decoration:none}
 
 </style>
+<link rel="icon" type="image/png" href="{{ url_for('static', filename='img/app-icon.png') }}"><link rel="apple-touch-icon" href="{{ url_for('static', filename='img/app-icon.png') }}">
 </head>
 <body>
 <div class="ss-auth">
 <button type="button" class="ss-theme-btn" id="ssThemeToggle">🌙 Dark Mode</button>
 <main class="ss-auth-card">
-  <div class="logo"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6z"/></svg></div>
+  <div class="logo"><img src="{{ url_for('static', filename='img/app-icon.png') }}" alt="Smart Security"></div>
   <h1>User Login</h1>
   <p class="sub">Smart Security · Human Identification System</p>
   {% if request.args.get('nocookie') %}<p class="error">Your password was correct, but this browser did not keep the login. Turn off Private/Incognito mode or allow cookies for this site, then log in again.</p>{% endif %}

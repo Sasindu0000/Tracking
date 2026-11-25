@@ -105,6 +105,7 @@ tbody tr:hover td{background:var(--row-hover)}
 .danger-zone b{display:block}.danger-zone small{color:var(--muted);font-size:12px}
 .num{max-width:140px}
 </style>
+<link rel="icon" type="image/png" href="{{ url_for('static', filename='img/app-icon.png') }}"><link rel="apple-touch-icon" href="{{ url_for('static', filename='img/app-icon.png') }}">
 </head>
 <body class="ss">
 {% set active = 'settings' %}
@@ -463,19 +464,31 @@ tbody tr:hover td{background:var(--row-hover)}
         <h3>ESP32 Connection</h3>
         <div class="kv">
           <span>Status</span><b id="espStatus"><span class="pill {{ 'ok' if esp32.connected else 'bad' }}">{{ 'Connected' if esp32.connected else 'Not connected' }}</span></b>
-          <span>Port</span><b>{{ esp32.port }}</b>
+          <span>Port</span><b id="espPortNow">{{ esp32.port }}</b>
           <span>Baud rate</span><b>{{ esp32.baud }}</b>
+          <span>LED now</span><b id="espLedNow">{{ esp32.led }}{% for c in cameras if c.id == esp32.source_camera %} (from {{ c.name }}){% endfor %}</b>
         </div>
+        <label class="f" for="espCamera" style="margin-top:14px;display:block"><b>Camera for ESP32 Signal</b></label>
+        <select class="input" id="espCamera">
+          <option value="all" {% if (settings.esp32_camera|default('all'))=='all' %}selected{% endif %}>All cameras (Blocked on any camera wins)</option>
+          {% for c in cameras %}<option value="{{ c.id }}" {% if (settings.esp32_camera|default('all'))==(c.id|string) %}selected{% endif %}>{{ c.name }} (camera {{ c.id }}){% if not c.enabled %} - disabled{% endif %}</option>{% endfor %}
+        </select>
+        <label class="f" for="espPort" style="margin-top:10px;display:block">COM port (empty = {{ esp32.port }} / auto-detect)</label>
+        <div style="display:flex;gap:8px"><input class="input" id="espPort" placeholder="COM3" value="{{ settings.esp32_port|default('') }}" style="max-width:140px"><button class="btn secondary" type="button" id="espPortSave">Save port</button></div>
         {% if not esp32.pyserial_installed %}<p class="hint">pyserial is not installed: <code>python -m pip install pyserial</code></p>{% endif %}
-        <button class="btn secondary" type="button" id="espReconnect" style="margin-top:14px">⟳ Reconnect ESP32</button>
-        <p class="hint" id="espMessage">Close the standalone serial tester before reconnecting. Change the port with the ESP32_PORT environment variable.</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">
+          <button class="btn secondary" type="button" id="espReconnect">⟳ Reconnect ESP32</button>
+          <button class="btn secondary" type="button" id="espTest">💡 Test Lights</button>
+        </div>
+        <p class="hint" id="espMessage">{% if esp32.error %}Not connected: {{ esp32.error }}. {% endif %}Close the Arduino Serial Monitor / esp32_led.py tester first - only one program can use the port. The app reconnects by itself every 5 s.</p>
+        <pre class="hint" id="espBoardLog" style="white-space:pre-wrap;max-height:140px;overflow:auto;margin:6px 0 0">{{ esp32.board_log|join('\n') }}</pre>
       </div>
       <div class="stat-card">
         <h3>LED behaviour</h3>
-        <div class="led"><i style="background:#22c55e"></i> Green (GPIO 25) — Authorized face</div>
-        <div class="led"><i style="background:#ef4444"></i> Red (GPIO 26) — Blocked face (triggers the alarm)</div>
-        <div class="led"><i style="background:#94a3b8"></i> Both off — Unknown face, no face, or Alarm OFF</div>
-        <p class="hint">With anti-spoofing ON, only faces classified LIVE can switch an LED on.</p>
+        <div class="led"><i style="background:#22c55e"></i> Green (GPIO 25) — Authorized event saved: blinks 2 s</div>
+        <div class="led"><i style="background:#ef4444"></i> Red (GPIO 26) — Blocked event saved: blinks 2 s (a Blocked person also triggers the alarm)</div>
+        <div class="led"><i style="background:#94a3b8"></i> Both off — after the 2 s blink, Unknown events, or Alarm OFF. Only events from the camera chosen below.</div>
+        <p class="hint">The LEDs blink when the event is created (anti-spoofing does not affect them).</p>
       </div>
     </div>
   </section>
@@ -715,7 +728,26 @@ tbody tr:hover td{background:var(--row-hover)}
     catch(e){ $('espMessage').textContent='Reconnect failed: '+e.message; }
     finally{ b.disabled=false; }
   });
-  setInterval(async()=>{ if(document.hidden) return; try{ const d=await (await fetch('/api/esp32-status',{cache:'no-store',credentials:'same-origin'})).json(); showEsp(!!d.connected); if(!alarm.disabled) alarm.checked=!!d.alarm_enabled; }catch(_){ } },5000);
+  const ESP_CAMS={ {% for c in cameras %}{{ c.id }}:{{ c.name|tojson }},{% endfor %} };
+  function showEspDetail(d){ if(!d) return; showEsp(!!d.connected); if(d.port) $('espPortNow').textContent=d.port; $('espLedNow').textContent=(d.led||'UNKNOWN')+(d.source_camera!=null&&ESP_CAMS[d.source_camera]?' (from '+ESP_CAMS[d.source_camera]+')':''); if(d.board_log) $('espBoardLog').textContent=d.board_log.join('\n'); }
+  setInterval(async()=>{ if(document.hidden) return; try{ const d=await (await fetch('/api/esp32-status',{cache:'no-store',credentials:'same-origin'})).json(); showEspDetail(d); if(!alarm.disabled) alarm.checked=!!d.alarm_enabled; }catch(_){ } },5000);
+  $('espCamera').addEventListener('change',async()=>{
+    const sel=$('espCamera'); sel.disabled=true;
+    try{ const d=await postJSON('{{ url_for("esp32_settings") }}',{camera:sel.value}); $('espMessage').textContent=d.message||'Saved.'; showEspDetail(d); }
+    catch(e){ $('espMessage').textContent='Not saved: '+e.message; }
+    finally{ sel.disabled=false; }
+  });
+  $('espPortSave').addEventListener('click',async()=>{
+    try{ const d=await postJSON('{{ url_for("esp32_settings") }}',{port:$('espPort').value}); $('espMessage').textContent=d.message||'Saved.'; }
+    catch(e){ $('espMessage').textContent='Not saved: '+e.message; }
+  });
+  $('espTest').addEventListener('click',async()=>{
+    const b=$('espTest'); b.disabled=true; $('espMessage').textContent='Testing: green 2 s, red 2 s, then off…';
+    try{ const r=await fetch('{{ url_for("esp32_test_lights") }}',{method:'POST',credentials:'same-origin'}); const d=await r.json();
+         $('espMessage').textContent=(d.message||'')+(d.replies&&d.replies.length?' Board: '+d.replies.join(' | '):''); showEspDetail(d); }
+    catch(e){ $('espMessage').textContent='Test failed: '+e.message; }
+    finally{ b.disabled=false; }
+  });
 
   /* People search */
   const ps=$('peopleSearch');

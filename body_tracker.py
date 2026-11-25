@@ -609,7 +609,11 @@ class BodyTracker:
             tr.predict_to(t, self.kf)
             target = tr.box()
             box = self._display(tr, target, t)
-            predicted = since > 1e-6 or not tr.matched_now
+            # "predicted" = the detector did NOT see this body in its latest run (box is only the
+            # Kalman prediction). It used to be `since > 1e-6 or ...`, which is True on every drawn
+            # frame (drawing always happens a few ms after the update) - so everything gated on
+            # "not predicted" (IN/OUT crossings, faceless events, clothes checks) never ran.
+            predicted = not tr.matched_now
             out.append({"track_id": tr.track_id,
                         "x1": float(box[0]), "y1": float(box[1]), "x2": float(box[2]), "y2": float(box[3]),
                         "det_box": [float(v) for v in tr.det],

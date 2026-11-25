@@ -29,6 +29,9 @@
 .badge{position:absolute;top:8px;left:8px;font-size:11px;font-weight:700;padding:3px 8px;border-radius:6px;background:var(--chip-gray-bg);color:var(--text)}
 .outfit.current .badge{background:var(--green);color:#fff}
 .info{padding:10px 12px;font-size:13px;display:flex;flex-direction:column;gap:4px;flex:1}
+.info .valid{font-size:12px;color:#f59e0b}
+.info .valid.ok{color:#22c55e}
+.rules{margin-top:6px;font-size:13px;line-height:1.5}
 .info b{font-weight:600}
 .info .muted{color:var(--muted);font-size:12px}
 .outfit form{padding:0 12px 12px}
@@ -38,6 +41,7 @@
 .empty{padding:40px 20px;text-align:center;color:var(--muted);background:var(--surface);border:1px dashed var(--line);border-radius:14px}
 .none-list{color:var(--muted);font-size:14px;margin-top:6px}
 </style>
+<link rel="icon" type="image/png" href="{{ url_for('static', filename='img/app-icon.png') }}"><link rel="apple-touch-icon" href="{{ url_for('static', filename='img/app-icon.png') }}">
 </head>
 <body class="ss">
 {% set active = 'profiles' %}
@@ -50,7 +54,7 @@
       <div class="title-icon"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M8 3L3 6l2 4 3-1v12h8V9l3 1 2-4-5-3c-.6 1.5-2.1 2.5-4 2.5S8.6 4.5 8 3z"/></svg></div>
       <div>
         <h1>Saved Profiles</h1>
-        <p>Clothing outfits saved automatically when a registered person's face is confirmed at the door with the full body in view. Each person keeps up to {{ max_outfits }} outfits (the current one plus earlier ones); an earlier outfit not seen for {{ keep_days }} days is removed automatically.</p>
+        <p>Profiles of registered people recognised by face at the door with their whole body visible. Each profile can have multiple saved outfits, body shapes and poses.</p>
       </div>
     </div>
   </div>
@@ -91,6 +95,9 @@
           <span>Back view: <b>{{ 'saved ✓' if o.has_back else 'not yet' }}</b>{% if o.has_back %} &mdash; Top: <b>{{ o.back_upper or '?' }}</b> · Bottom: <b>{{ o.back_lower or '?' }}</b>{% if not o.back_upper %} <i class="muted">(saved before colours were recorded - capture the back view again)</i>{% endif %}{% endif %}</span>
           <span class="muted">Saved {{ o.saved }}</span>
           {% if o.seen and o.seen != o.saved %}<span class="muted">Last worn {{ o.seen }}</span>{% endif %}
+          {% if o.usable %}<span class="valid ok">Face-covered entry: valid until {{ o.until }}</span>
+          {% else %}<span class="valid">Face-covered entry: expired {{ o.until }} &mdash; at most a Candidate until the face confirms</span>{% endif %}
+          {% if o.deleted_on %}<span class="muted">Deleted on {{ o.deleted_on }} if not worn again</span>{% endif %}
         </div>
         <form method="post" action="{{ url_for('saved_profile_delete') }}" data-confirm="Delete this outfit of {{ p['name'] }}?" onsubmit="return confirm(this.dataset.confirm);">
           <input type="hidden" name="kind" value="{{ o.kind }}"><input type="hidden" name="key" value="{{ o.key }}">

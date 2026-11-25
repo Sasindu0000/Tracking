@@ -2,7 +2,7 @@
 {% set _role = nav_role if nav_role is defined else (view_role if view_role is defined else 'user') %}
 <header class="ss-topbar">
   <a class="ss-brand" href="{{ url_for('admin_dashboard') if _role == 'admin' else (url_for('user_view') if user and user['role'] == 'admin' else url_for('dashboard')) }}">
-    <span class="ss-brand-icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6z"/></svg></span>
+    <span class="ss-brand-icon"><img src="{{ url_for('static', filename='img/app-icon.png') }}" alt=""></span>
     <span><b>Smart Security</b><small>Human Identification System</small></span>
   </a>
   <div class="ss-top-right">
