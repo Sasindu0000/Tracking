@@ -187,6 +187,8 @@ tbody tr:hover td{background:var(--row-hover)}
           <label class="toggle"><input id="person_detection" type="checkbox" {% if settings.person_detection|default('0')=='1' %}checked{% endif %} {% if not person_info.model_available %}disabled{% endif %}><span class="slider"></span></label></div>
         <div class="row"><div><b>Show Person Boxes on Live View</b><small>Thin purple box around each detected person; "Person (no face)" when the face is not visible (or a numbered, colour-coded box per person if Access -> "Track People Without Faces" is also ON). Turning this OFF hides all person boxes, including that one.</small></div>
           <label class="toggle"><input id="person_boxes" type="checkbox" {% if settings.person_boxes|default('1')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
+        <div class="row"><div><b>Show Face Boxes on Live View</b><small>OFF (recommended): each person has ONE smoothly moving body box that carries their name - no separate face box. ON: a thin face box is drawn inside the body box too. Recognition is the same either way.</small></div>
+          <label class="toggle"><input id="face_boxes" type="checkbox" {% if settings.face_boxes|default('0')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
         <div class="row"><div><b>Distant Face Boost (Head Crops)</b><small id="headCropStatus">{{ 'ON: for people far from the camera, the head area is cut from the full-resolution frame, enlarged and searched for a face again. Needs Person Detection ON.' if settings.head_crop_faces|default('1')=='1' else 'OFF: only faces found in the normal (smaller) detection frame are used.' }}</small></div>
           <label class="toggle"><input id="head_crop_faces" type="checkbox" {% if settings.head_crop_faces|default('1')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
       </div>
@@ -218,9 +220,9 @@ tbody tr:hover td{background:var(--row-hover)}
         <div><label class="f" for="trk_min_hits">Tracker: Detections Before Showing</label>
           <select class="input" id="trk_min_hits" name="trk_min_hits">{% for v in ['1','2','3'] %}<option value="{{ v }}" {% if _th==v %}selected{% endif %}>{{ v }}{% if v=='2' %} (recommended){% endif %}</option>{% endfor %}</select>
           <p class="hint">Higher = fewer flashes from one-off false detections, but a new person's box appears slightly later.</p></div>
-        {% set _ts = settings.trk_smooth_tau|default('0.06') %}
+        {% set _ts = settings.trk_smooth_tau|default('0.20') %}
         <div><label class="f" for="trk_smooth_tau">Tracker: Box Smoothing</label>
-          <select class="input" id="trk_smooth_tau" name="trk_smooth_tau">{% for v, label in [('0','Off'),('0.04','Light'),('0.06','Normal (recommended)'),('0.10','Strong'),('0.15','Very strong (more lag)')] %}<option value="{{ v }}" {% if _ts==v %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
+          <select class="input" id="trk_smooth_tau" name="trk_smooth_tau">{% for v, label in [('0','Off'),('0.04','Light'),('0.06','Normal'),('0.10','Strong'),('0.15','Very strong'),('0.20','Smooth (recommended)'),('0.30','Extra smooth (more lag)')] %}<option value="{{ v }}" {% if _ts==v %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
         <div><label class="f" for="min_person_size">Minimum Face Size (px)</label>
           <input class="input" id="min_person_size" name="min_person_size" type="number" min="10" max="1000" value="{{ settings.min_person_size }}"></div>
         {% set _um = settings.uncertain_margin|default('0.12') %}
@@ -634,6 +636,7 @@ tbody tr:hover td{background:var(--row-hover)}
   bindSwitch('appearance_analysis','{{ url_for("toggle_appearance_analysis") }}','appearanceStatus','ON: each new event saves estimated age, gender and top/bottom clothes colour. Runs locally, no internet.','OFF: events are saved without appearance details.');
   bindSwitch('person_detection','{{ url_for("toggle_person_detection") }}','personStatus','ON: whole-body detection. Clothes colour is read from the body mask, and people without a visible face are shown.','OFF: only faces are detected.');
   bindSwitch('person_boxes','{{ url_for("toggle_person_boxes") }}',null);
+  bindSwitch('face_boxes','{{ url_for("toggle_face_boxes") }}',null);
   bindSwitch('head_crop_faces','{{ url_for("toggle_head_crop_faces") }}','headCropStatus','ON: for people far from the camera, the head area is cut from the full-resolution frame, enlarged and searched for a face again. Needs Person Detection ON.','OFF: only faces found in the normal (smaller) detection frame are used.');
   /* AI Assistant settings */
   (function(){
@@ -936,7 +939,7 @@ tbody tr:hover td{background:var(--row-hover)}
     // element id -> setting key
     const FIELD_KEY={
       face_detection:'face_detection',face_recognition:'face_recognition',anti_spoofing:'anti_spoofing',
-      appearance_analysis:'appearance_analysis',person_detection:'person_detection',person_boxes:'person_boxes',head_crop_faces:'head_crop_faces',uncertain_margin:'uncertain_margin',
+      appearance_analysis:'appearance_analysis',person_detection:'person_detection',person_boxes:'person_boxes',face_boxes:'face_boxes',head_crop_faces:'head_crop_faces',uncertain_margin:'uncertain_margin',
       confidence:'confidence',detection_area:'detection_area',recognition_threshold:'recognition_threshold',
       person_fps:'person_fps',min_person_size:'min_person_size',
       tracker_engine:'tracker_engine',trk_max_predict_seconds:'trk_max_predict_seconds',trk_max_lost_seconds:'trk_max_lost_seconds',trk_min_hits:'trk_min_hits',trk_smooth_tau:'trk_smooth_tau',
@@ -945,7 +948,7 @@ tbody tr:hover td{background:var(--row-hover)}
       accessHistoryToggle:'access_history',lineCountingToggle:'line_counting',access_pair_hours:'access_pair_hours'
     };
     const PANEL_IDS={
-      detection:['face_detection','face_recognition','anti_spoofing','appearance_analysis','person_detection','person_boxes','head_crop_faces','uncertain_margin','confidence','detection_area','recognition_threshold','person_fps','min_person_size','tracker_engine','trk_max_predict_seconds','trk_max_lost_seconds','trk_min_hits','trk_smooth_tau'],
+      detection:['face_detection','face_recognition','anti_spoofing','appearance_analysis','person_detection','person_boxes','face_boxes','head_crop_faces','uncertain_margin','confidence','detection_area','recognition_threshold','person_fps','min_person_size','tracker_engine','trk_max_predict_seconds','trk_max_lost_seconds','trk_min_hits','trk_smooth_tau'],
       events:['eventLoggingToggle','eventVideoToggle','eventVideoSeconds','eventVideoFps','eventConfirmSeconds','eventRelogSeconds'],
       access:['accessHistoryToggle','lineCountingToggle','access_pair_hours']
     };

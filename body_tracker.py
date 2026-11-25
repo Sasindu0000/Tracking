@@ -46,7 +46,8 @@ class TrackerConfig:
     appearance_weight: float = 1.0   # 0 = IoU only; >0 = BoT-SORT-style min(iou_cost, emb_cost)
     appearance_gate: float = 0.35    # embedding cost (1 - cosine) above this never helps
     proximity_gate: float = 0.20     # ...and only for boxes overlapping at least this much
-    smooth_tau: float = 0.06         # display smoothing time constant (s); 0 = off
+    smooth_tau: float = 0.20         # display smoothing time constant (s); 0 = off. The detector runs only
+                                     # 3-5 times a second: shorter values let the box jump at every run
     deadband: float = 0.01           # display: centre moves < this x box height are ignored
     min_box_h: float = 20.0          # ignore detections shorter than this (px)
     # Fast movers: a detection that does not overlap its track's predicted box (the person
@@ -55,6 +56,7 @@ class TrackerConfig:
     fast_match_dist: float = 1.0
     fast_match_min_sim: float = 0.45  # ...and its clothes don't clearly differ (when known)
     ghost_iou: float = 0.45          # a lost (predicted) box this overlapped with a live one = a ghost
+    draw_ghost_iou: float = 0.20     # ...and is not DRAWN when it overlaps a live box even this much
     dup_det_iou: float = 0.60        # an unmatched detection this overlapped with a matched track = duplicate
     # Re-entry: a person who leaves and comes back within reentry_seconds gets their OLD
     # track ID back when their clothing embedding matches at least reentry_sim.
@@ -134,6 +136,22 @@ def xyah_to_box(m):
     h = max(1.0, float(m[3]))
     w = max(1.0, float(m[2]) * h)
     return np.array([m[0] - w / 2.0, m[1] - h / 2.0, m[0] + w / 2.0, m[1] + h / 2.0])
+
+
+def same_person_boxes(a, b, contain=0.80, head_tol=0.15):
+    """Two boxes that are the SAME person seen twice by the detector: the smaller box is
+    mostly inside the bigger one AND their tops (head) are at about the same height -
+    e.g. a whole-body box and an upper-body box of one person. A person standing BEHIND
+    someone has their head at another height, so they are not merged."""
+    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    area_a = max(1e-9, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1e-9, (b[2] - b[0]) * (b[3] - b[1]))
+    if ix * iy / min(area_a, area_b) < contain:
+        return False
+    h = max(a[3] - a[1], b[3] - b[1])
+    return abs(a[1] - b[1]) <= head_tol * h
 
 
 def iou_matrix(a, b):
@@ -312,6 +330,27 @@ class BodyTracker:
         m3, um_tent, um_left = _assign(cost, 1.0 - cfg.tentative_match_iou)
         for ti, di in m3:
             self._apply(tentative[ti], left_high[di], t)
+        # A fast walker's 2nd detection may not overlap the 1st (thin box, low detector rate):
+        # confirm by a nearby centre of about the same size instead - otherwise they never get a box.
+        if um_tent and um_left:
+            def _cxh(b):
+                return (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0, max(1.0, b[3] - b[1])
+            pairs = []
+            for a in um_tent:
+                ax, ay, ah = _cxh(tentative[a].det)
+                for b in um_left:
+                    bx, by, bh = _cxh(left_high[b]["box"])
+                    d = ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5 / ah
+                    if d <= cfg.fast_match_dist and 0.75 <= bh / ah <= 1.33:
+                        pairs.append((d, a, b))
+            used_a, used_b = set(), set()
+            for d, a, b in sorted(pairs):
+                if a in used_a or b in used_b:
+                    continue
+                used_a.add(a); used_b.add(b)
+                self._apply(tentative[a], left_high[b], t)
+            um_tent = [a for a in um_tent if a not in used_a]
+            um_left = [b for b in um_left if b not in used_b]
         for i in um_tent:
             tentative[i].state = REMOVED   # a one-off detection: never shown
 
@@ -330,7 +369,8 @@ class BodyTracker:
             d = left_high[i]
             if d["score"] < cfg.new_track_thresh:
                 continue
-            if matched_boxes and iou_matrix(d["box"][None, :], np.array(matched_boxes)).max() >= cfg.dup_det_iou:
+            if matched_boxes and (iou_matrix(d["box"][None, :], np.array(matched_boxes)).max() >= cfg.dup_det_iou
+                                  or any(same_person_boxes(d["box"], mb) for mb in matched_boxes)):
                 self.stats["dup_dets"] += 1   # a second detection of someone already tracked
                 continue
             # Someone we saw a moment ago (lost) or within reentry_seconds (gone): same ID.
@@ -405,7 +445,14 @@ class BodyTracker:
                 if a.state == REMOVED or b.state == REMOVED:
                     continue
                 if a.matched_now and b.matched_now:
-                    continue  # two real detections (people crossing): both are real people
+                    # Two real detections are two people (crossing) - unless one box sits inside
+                    # the other with the head at the same height: one person detected twice.
+                    if not same_person_boxes(a.box(), b.box()):
+                        continue
+                    loser, winner = (a, b) if a.start > b.start else (b, a)   # keep the older ID
+                    loser.state = REMOVED
+                    self.stats["ghosts_removed"] += 1
+                    continue
                 # One of them is only a prediction: a ghost box left behind by a fast mover
                 # when it overlaps the live one this much (lower bar than two predictions).
                 gate = self.cfg.ghost_iou if (a.matched_now or b.matched_now) else self.cfg.duplicate_iou
@@ -554,9 +601,10 @@ class BodyTracker:
             if tr.state == LOST and since > cfg.max_predict_seconds:
                 continue
             if tr.state == LOST and live_boxes:
-                # A predicted box sitting on someone being tracked right now is a ghost
-                # (the person moved on faster than the prediction) - don't draw it.
-                if iou_matrix(tr.box()[None, :], np.array(live_boxes)).max() >= cfg.ghost_iou:
+                # A predicted box sitting on (or next to) someone being tracked right now is a
+                # ghost (the person moved on faster than the prediction) - don't draw it.
+                if (iou_matrix(tr.box()[None, :], np.array(live_boxes)).max() >= cfg.draw_ghost_iou
+                        or any(same_person_boxes(tr.box(), lb) for lb in live_boxes)):
                     continue
             tr.predict_to(t, self.kf)
             target = tr.box()

@@ -337,6 +337,7 @@ PER_CAMERA_SETTINGS = {
     "anti_spoofing":       ("bool", None),
     "person_detection":    ("bool", None),
     "person_boxes":        ("bool", None),
+    "face_boxes":          ("bool", None),
     "appearance_analysis": ("bool", None),
     "recognition_threshold": ("float", (0.25, 0.80)),
     "confidence":          ("float", (0.10, 0.95)),
@@ -352,7 +353,7 @@ PER_CAMERA_SETTINGS = {
     "trk_max_predict_seconds": ("enum", ("0.5", "1.0", "1.5", "2.0")),
     "trk_max_lost_seconds":    ("enum", ("2", "3", "5", "8")),
     "trk_min_hits":            ("enum", ("1", "2", "3")),
-    "trk_smooth_tau":          ("enum", ("0", "0.04", "0.06", "0.10", "0.15")),
+    "trk_smooth_tau":          ("enum", ("0", "0.04", "0.06", "0.10", "0.15", "0.20", "0.30")),
     # Event
     "event_logging":       ("bool", None),
     "video_logging":       ("bool", None),
@@ -752,7 +753,7 @@ def init_db():
         "body_reid_direct_entry":"1", "body_profile_max_age_hours":"24", "fusion_weight_colour":"0.20",
         "candidate_threshold":"0.45",
         "appearance_analysis":"1",
-        "person_detection":"0", "person_fps":"3", "person_boxes":"1",
+        "person_detection":"0", "person_fps":"3", "person_boxes":"1", "face_boxes":"0",
         "event_confirm_seconds":"2",
         "event_relog_seconds":"10",
         "event_video_seconds":"10",
@@ -5393,6 +5394,32 @@ def _colours_clash(live, stored):
     return False
 
 
+FACELESS_EVENT_AFTER = 3.0   # s a faceless body is tracked before it gets its own Unknown event
+
+
+def _one_box_per_person(items):
+    """[(item, mode, winner)] with mode "keep" | "duplicate" | "other": a registered person
+    (item["pid"]) keeps their name on ONE box only - the highest item["prio"]. Another box
+    with the same name overlapping the winner is the same person detected twice
+    ("duplicate", not drawn); elsewhere it is somebody else ("other", shown Unknown)."""
+    winners = {}
+    for it in items:
+        if it["pid"] and (it["pid"] not in winners or it["prio"] > winners[it["pid"]]["prio"]):
+            winners[it["pid"]] = it
+    out = []
+    for it in items:
+        w_ = winners.get(it["pid"]) if it["pid"] else None
+        if w_ is None or w_ is it:
+            out.append((it, "keep", w_))
+            continue
+        bw, bl = w_["b"], it["b"]
+        same = _plain_iou(bw, bl) >= 0.30 or (
+            body_tracker_mod is not None and body_tracker_mod.same_person_boxes(
+                [bl["x1"], bl["y1"], bl["x2"], bl["y2"]], [bw["x1"], bw["y1"], bw["x2"], bw["y2"]]))
+        out.append((it, "duplicate" if same else "other", w_))
+    return out
+
+
 def _draw_dashed_rect(frame, p1, p2, color, dash=8):
     (x1, y1), (x2, y2) = p1, p2
     for x in range(x1, x2, dash * 2):
@@ -5501,6 +5528,8 @@ def _camera_worker_loop(worker):
         last_people_at = 0.0
         body_trk = None   # body_tracker.BodyTracker for this camera (tracker_engine = kalman)
         body_identity = {}   # body track id -> {"name","id","t"}: last face-confirmed AUTHORIZED person on that body
+        body_cross = {}      # body track id -> IN/OUT line state + identity at crossing time (see the body-box loop)
+        cross_state = {"body": False}   # True while body boxes drive IN/OUT (face-track crossings then off)
         polygon = None    # ROI polygon of the latest detection cycle (also read when drawing)
         # {id(person_dict): (bgr_color, label)} for the faceless people_full boxes this
         # cycle, filled in by update_tracks() when "Track People Without Faces" is ON -
@@ -5859,7 +5888,7 @@ def _camera_worker_loop(worker):
                                                                  frame=frame, camera_name=camera["name"])
                         except Exception:
                             pass  # clothing-appearance signal is a bonus, never worth losing the track over
-                if line_counting_active():
+                if line_counting_active() and not cross_state["body"]:
                     try:
                         process_line_crossing(tr, (oldcx, oldcy), (newcx, newcy))
                     except Exception as line_exc:
@@ -7381,6 +7410,69 @@ def _camera_worker_loop(worker):
                     # sits on it this frame lends its colour + name; a face box stays a
                     # separate thin box. Replaces the raw person boxes below.
                     body_view = None
+                    cross_state["body"] = False   # set True below when body boxes run this frame
+                    shown_pids = set()   # registered people already drawn on this frame (one box each)
+                    draw_items = []
+
+                    def _faceless_body_event(it, mode):
+                        """An EVENT for someone whose face is never seen (back turned the whole time):
+                        logged once per body track as Unknown after FACELESS_EVENT_AFTER seconds, inside
+                        the detection area. A body that a face ever linked to is left to the face events."""
+                        b_ = it["b"]
+                        bc = body_cross.get(b_["track_id"])
+                        if bc is None or bc.get("_trk") is not body_trk:
+                            bc = body_cross[b_["track_id"]] = {"_trk": body_trk}
+                        bc["_seen"] = time.monotonic()
+                        if it.get("has_face"):
+                            bc["_had_face"] = True
+                            return
+                        if (bc.get("_had_face") or bc.get("_event_logged") or b_["predicted"]
+                                or float(b_.get("age", 0.0)) < FACELESS_EVENT_AFTER
+                                or current_settings.get("face_recognition", "1") != "1"
+                                or (it["pid"] and mode == "keep")):
+                            return
+                        if _roi_contains_point(polygon, (b_["x1"] + b_["x2"]) / 2.0, b_["y2"] - 2) is False:
+                            return   # outside the detection area (same rule as face events)
+                        bc["_event_logged"] = True
+                        try:
+                            record_recognition_event(
+                                camera_id, camera["name"],
+                                {"recognized_name": "Unknown", "recognized_id": "", "recognized_status": "Unknown",
+                                 "match_source": "body", "x1": b_["x1"], "y1": b_["y1"], "x2": b_["x2"], "y2": b_["y2"]},
+                                captured_frame, in_roi=True)
+                        except Exception as ev_exc:
+                            print(f"[Events] Faceless body event not saved: {ev_exc}")
+
+                    def _body_line_crossing(it, mode):
+                        """IN/OUT from the BODY box: counted whether or not the face is visible
+                        (back turned, head down). Identity = this box's final name; only a FACE-proven
+                        Authorized / Blocked name counts - a Candidate (clothes only) is Unknown here."""
+                        b_ = it["b"]
+                        if b_["predicted"] or not line_counting_active():
+                            return
+                        bc = body_cross.get(b_["track_id"])
+                        if bc is None or bc.get("_trk") is not body_trk:
+                            bc = body_cross[b_["track_id"]] = {"_trk": body_trk}
+                        named = mode == "keep" and it["pid"] and it["status"] in ("authorized", "blocked")
+                        bc.update(recognized_id=it["pid"] if named else "",
+                                  recognized_name=it["name"] if named else "Unknown",
+                                  recognized_status=it["status"].capitalize() if named else "Unknown",
+                                  x1=b_["x1"], y1=b_["y1"], x2=b_["x2"], y2=b_["y2"], _seen=time.monotonic())
+                        if not named:
+                            # Unknown: keep the U-code / face vector the FACE gave this person (when seen), so
+                            # Access History pairs IN and OUT to one visitor; else the body track keeps its own code.
+                            if it.get("ucode") and not bc.get("unknown_code"):
+                                bc["unknown_code"] = it["ucode"]
+                            if it.get("face_emb") is not None:
+                                bc["embedding"] = it["face_emb"]
+                        pt = ((b_["x1"] + b_["x2"]) / 2.0, (b_["y1"] + b_["y2"]) / 2.0)
+                        prev, bc["_pt"] = bc.get("_pt"), pt
+                        if prev is not None:
+                            try:
+                                process_line_crossing(bc, prev, pt)
+                            except Exception as line_exc:
+                                print(f"[LineCount] Body crossing check failed: {line_exc}")
+
                     if body_trk is not None and current_settings.get("person_boxes", "1") == "1":
                         body_view = body_trk.boxes_at(time.monotonic())
                         rec_on = current_settings.get("face_recognition", "1") == "1"
@@ -7544,16 +7636,53 @@ def _camera_worker_loop(worker):
                                 # from the door into the tracking area. Display only - Re-ID and
                                 # naming still respect the Tracking Area setting.
                                 color, label = (220, 80, 200), "Person"
-                            label = f"{label}  #{b['track_id']}" if label else f"#{b['track_id']}"
+                            # Who this box names (for the one-box-per-person rule below).
+                            src_ = held if (kept is not None and i is None) else (smoothed_faces[i] if i is not None else None)
+                            pid_ = str((src_ or {}).get("recognized_id") or "").strip() if rec_on else ""
+                            st_ = str((src_ or {}).get("recognized_status") or "").strip().lower()
+                            if st_ in ("", "unknown", "not found"):
+                                pid_ = ""
+                            prio_ = ((3 if (i is not None and face_fresh and st_ != "candidate") else
+                                      2 if kept is not None else 1),
+                                     float(kept.get("verified_t", 0.0)) if kept is not None else now_id,
+                                     -float(b.get("age", 0.0)))
+                            draw_items.append({"b": b, "p1": p1, "p2": p2, "color": color, "label": label, "pid": pid_,
+                                               "name": str((src_ or {}).get("recognized_name") or ""), "status": st_,
+                                               "face_emb": (src_ or {}).get("embedding"), "ucode": (src_ or {}).get("unknown_code"),
+                                               "has_face": i is not None or kept is not None,
+                                               "prio": prio_, "thick": 2 if (i is not None or kept is not None) else 1})
+                        # ONE BOX PER REGISTERED PERSON: the same Authorized / Blocked / Candidate person
+                        # can't be in two places on one camera. The best-proven box keeps the name (a fresh
+                        # face, then the most recently verified, then the older track); a second box with
+                        # that name sitting ON the winner is the same person detected twice - not drawn;
+                        # one elsewhere is somebody else - shown as Unknown.
+                        for it, mode, w_ in _one_box_per_person(draw_items):
+                            if mode == "duplicate":
+                                continue   # the same person detected twice: only the winner's box is drawn
+                            if mode == "other":
+                                it["color"], it["label"] = _identity_color_label({"recognized_status": "Unknown"}, rec_on)
+                                if settings_diag_on:
+                                    print(f"[BodyID] cam {camera_id}: #{it['b']['track_id']} also read as {it['pid']} - "
+                                          f"#{w_['b']['track_id']} has that name, this one shown Unknown")
+                            elif it["pid"]:
+                                shown_pids.add(it["pid"])
+                            _body_line_crossing(it, mode)
+                            _faceless_body_event(it, mode)
+                            b, p1, p2, color = it["b"], it["p1"], it["p2"], it["color"]
+                            label = f"{it['label']}  #{b['track_id']}" if it["label"] else f"#{b['track_id']}"
                             if b["predicted"] and b["since_update"] > 0.5:
                                 _draw_dashed_rect(frame, p1, p2, color)   # detector hasn't seen them for a while
                             else:
-                                cv2.rectangle(frame, p1, p2, color, 2 if (i is not None or kept is not None) else 1, cv2.LINE_AA)
+                                cv2.rectangle(frame, p1, p2, color, it["thick"], cv2.LINE_AA)
                             (tw, th), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
                             cv2.rectangle(frame, p1, (p1[0] + tw + 8, p1[1] + th + base + 6), color, -1)
                             cv2.putText(frame, label, (p1[0] + 4, p1[1] + th + 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                                         (255, 255, 255), 1, cv2.LINE_AA)
                         live_ids = {b_["track_id"] for b_ in body_view}
+                        cross_state["body"] = True
+                        for k_ in [k_ for k_, v_ in body_cross.items()
+                                   if k_ not in live_ids and time.monotonic() - v_.get("_seen", 0.0) > BODY_MEMORY_SECONDS]:
+                            body_cross.pop(k_, None)
                         # Gone for over a minute (left the camera and not back): forget them -
                         # Unknown people's data is not kept longer than BODY_MEMORY_SECONDS.
                         for k_ in [k_ for k_ in body_identity if k_ not in live_ids and
@@ -7621,8 +7750,28 @@ def _camera_worker_loop(worker):
                     # Face detection only: light-green box, no text.
                     recognition_on = current_settings.get("face_recognition", "1") == "1"
                     anti_spoof_on = current_settings.get("anti_spoofing", "0") == "1"
+                    show_face_boxes = current_settings.get("face_boxes", "0") == "1"
+                    body_boxes_drawn = body_view or []
                     for face in smoothed_faces:
                         x1, y1, x2, y2 = (int(face[k]) for k in ("x1", "y1", "x2", "y2"))
+                        # A body-tracking identity box (no face visible) vs a real face box.
+                        body_sized = bool(face.get("_body_sized")) or str(face.get("source") or "") in ("body", "body_reid")
+                        on_body_box = bool(body_boxes_drawn) and any(
+                            _plain_iou(face, b_) >= 0.15
+                            or (not body_sized and face_in_person is not None and face_in_person(face, b_) is not None)
+                            for b_ in body_boxes_drawn)
+                        if body_sized and on_body_box:
+                            continue   # the smoothed body box already shows this person (and name): ONE box
+                        if not body_sized and not show_face_boxes:
+                            continue   # face boxes turned off (Settings > Show Face Boxes on Live View)
+                        fpid_ = str(face.get("recognized_id") or "").strip()
+                        if (fpid_ and fpid_ in shown_pids and not on_body_box
+                                and str(face.get("recognized_status") or "").strip().lower() not in ("", "unknown", "not found")):
+                            if body_sized:
+                                continue   # that person's box is already on screen - not a second one
+                            face = dict(face, recognized_name="Unknown", recognized_id="", recognized_status="Unknown")
+                        elif fpid_ and not on_body_box:
+                            shown_pids.add(fpid_)
                         name = str(face.get("recognized_name", "Unknown"))
                         status = str(face.get("recognized_status", "Unknown")).strip().lower()
                         live_state = str(face.get("liveness", "UNKNOWN")).upper()
@@ -8765,6 +8914,13 @@ def toggle_head_crop_faces():
 @admin_required
 def toggle_person_boxes():
     return _toggle_setting("person_boxes", "Person boxes are shown on the live view.", "Person boxes are hidden.")
+
+
+@app.route("/admin/face-boxes/toggle", methods=["POST"])
+@admin_required
+def toggle_face_boxes():
+    return _toggle_setting("face_boxes", "Face boxes are shown on the live view.",
+                           "Face boxes are hidden - each person has ONE box (the body box carries the name).")
 
 
 @app.route("/admin/appearance/toggle", methods=["POST"])
