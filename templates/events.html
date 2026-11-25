@@ -53,7 +53,7 @@
   <section class="panel">
     <form class="filter-bar" id="filters" autocomplete="off">
       <label class="ctrl"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input id="search" type="search" placeholder="Search ID, name, camera, status or colour…" aria-label="Search events"></label>
-      <label class="ctrl"><select id="statusFilter" aria-label="Status"><option value="">All statuses</option><option value="authorized">Authorized</option><option value="blocked">Blocked</option><option value="unknown">Unknown</option></select></label>
+      <label class="ctrl"><select id="statusFilter" aria-label="Status"><option value="">All statuses</option><option value="authorized">Authorized</option><option value="blocked">Blocked</option><option value="unknown">Unknown</option><option value="candidate">Candidate (clothes only)</option></select></label>
       <label class="ctrl"><select id="genderFilter" aria-label="Gender"><option value="">All genders</option><option value="male">Male</option><option value="female">Female</option></select></label>
       <label class="ctrl"><select id="cameraFilter" aria-label="Camera"><option value="">All cameras</option>{% for c in camera_names %}<option value="{{ c }}">{{ c }}</option>{% endfor %}</select></label>
       <label class="ctrl dates" title="Date range"><input id="dateFrom" type="date" aria-label="From date"><span>—</span><input id="dateTo" type="date" aria-label="To date"></label>
@@ -100,6 +100,7 @@
     const s=String(status||'').toLowerCase();
     if(s==='authorized') return 'authorized';
     if(s.includes('blocked')||s.includes('denied')||s.includes('unauthorized')) return 'blocked';
+    if(s==='candidate') return 'candidate';
     if(s.includes('unknown')||!s) return 'unknown';
     return 'other';
   }

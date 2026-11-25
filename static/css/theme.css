@@ -127,6 +127,7 @@ body{margin:0;font-family:"Segoe UI",Arial,sans-serif}
 .ss .chip.authorized,.ss .chip.live,.ss .chip.ok{background:var(--chip-green-bg);color:var(--chip-green)}
 .ss .chip.unknown,.ss .chip.blocked,.ss .chip.denied,.ss .chip.unauthorized,.ss .chip.spoof{background:var(--chip-red-bg);color:var(--chip-red)}
 .ss .chip.other{background:var(--chip-gray-bg);color:var(--chip-gray)}
+.ss .chip.candidate{background:var(--chip-amber-bg);color:var(--chip-amber)}
 .ss .toggle{position:relative;width:50px;height:28px;display:inline-block;flex-shrink:0}
 .ss .toggle input{opacity:0;width:0;height:0}
 .ss .slider{position:absolute;inset:0;background:#94a3b8;border-radius:28px;cursor:pointer;transition:.2s}

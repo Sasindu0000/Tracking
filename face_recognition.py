@@ -110,5 +110,13 @@ def recognize_embedding(embedding, threshold=0.42):
         return None
 
     best = compatible[best_index]
+    # Runner-up = the best score of any OTHER registered person (a person has several
+    # photos; their own other photos are not a rival). app.py rejects a match that does
+    # not beat the runner-up clearly - two similar faces must not be told apart by luck.
+    second_score, second_id = -1.0, ""
+    for idx, person in enumerate(compatible):
+        if person["person_id"] != best["person_id"] and float(scores[idx]) > second_score:
+            second_score, second_id = float(scores[idx]), person["person_id"]
     return {"person_id":best["person_id"], "name":best["name"], "department":best["department"],
-            "status":best["status"], "similarity":best_score}
+            "status":best["status"], "similarity":best_score,
+            "second_similarity":second_score, "second_id":second_id}

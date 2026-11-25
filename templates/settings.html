@@ -415,6 +415,10 @@ tbody tr:hover td{background:var(--row-hover)}
         </select></div>
       <div class="row"><div><b>Re-ID Diagnostics in Console</b><small id="reidDiagnosticsMessage">Prints a line to the server console every few seconds per camera: whether OSNet is loaded, how many faceless people were seen, how many got an appearance vector, the best match similarity found, and whether it crossed the threshold above. Turn this on if tracking isn't behaving as expected, read the console/terminal running app.py, then turn it off again. {{ 'ON.' if settings.reid_diagnostics|default('0')=='1' else 'OFF.' }}</small></div>
         <label class="toggle"><input type="checkbox" id="reidDiagnosticsToggle" {% if settings.reid_diagnostics|default('0')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
+      <div class="row"><div><b>Clothing Recognition Model</b><small id="osnetModelMessage">OSNet model that turns a body into a clothing vector. "Re-ID trained" separates different people far better (tested on this site: 0.95 vs 0.68). Changing it takes effect after restarting app.py - saved clothing profiles are then recomputed from the saved front/back crops (database backed up first). In use now: <b>{{ osnet_models.get(osnet_active, osnet_active) }}</b>.</small></div>
+        <select id="osnetModelSelect" aria-label="Clothing recognition model">{% for k, label in osnet_models.items() %}<option value="{{ k }}" {% if settings.osnet_model|default(osnet_active)==k %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
+      <div class="row"><div><b>Collect Re-ID Training Data</b><small id="trainingDataMessage">Saves labelled body samples (clothing vector, body shape, pose keypoints, view, distance) of REGISTERED people only, and only while their FACE confirms who they are - for testing and, later, training a better clothes/body model. Unknown people are never saved. Turn on only for people who agreed. <a href="{{ url_for('reid_dataset_report') }}" target="_blank">Data readiness report</a>. {{ 'ON.' if settings.training_data_collection|default('0')=='1' else 'OFF.' }}</small></div>
+        <label class="toggle"><input type="checkbox" id="trainingDataToggle" {% if settings.training_data_collection|default('0')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
     </div>
     <div class="panel-head" style="margin-top:20px"><div><h2>Hybrid Re-ID (Experimental)</h2><p>Two signals alongside the OSNet clothing match above - body SHAPE (silhouette ratios from the person mask) and POSE (skeleton proportions). The toggles below learn each registered person's stored profile. The Feature Weights decide how much clothing, shape and pose count when (1) a tracked box decides which body it may move to, and (2) a registered person is confirmed from their body alone.</p></div></div>
     <div class="box">
@@ -838,6 +842,16 @@ tbody tr:hover td{background:var(--row-hover)}
       finally{ sel.disabled=false; }
     });
   })();
+  (function(){ const sel=document.getElementById('osnetModelSelect'), msg=document.getElementById('osnetModelMessage');
+    if(!sel) return;
+    sel.addEventListener('change', async ()=>{
+      sel.disabled=true;
+      try{ const d=await postJSON('{{ url_for("set_osnet_model") }}',{model:sel.value}); msg.textContent=d.message||'Saved.'; }
+      catch(e){ msg.textContent='Could not save: '+e.message; }
+      finally{ sel.disabled=false; }
+    });
+  })();
+  bindEventSwitch('trainingDataToggle','{{ url_for("toggle_training_data_collection") }}','trainingDataMessage','Collecting labelled Re-ID samples of registered people while their face confirms them. ON.','Training-data collection stopped (samples already saved are kept). OFF.');
   bindEventSwitch('reidDiagnosticsToggle','{{ url_for("toggle_reid_diagnostics") }}','reidDiagnosticsMessage','Printing Re-ID diagnostics to the server console every few seconds per camera (extraction counts, best similarity seen, threshold, bridge result) - look at the console/terminal running app.py. ON.','Printing Re-ID diagnostics to the server console every few seconds per camera (extraction counts, best similarity seen, threshold, bridge result) - look at the console/terminal running app.py. OFF.');
   bindEventSwitch('bodyShapeReidToggle','{{ url_for("toggle_body_shape_reid") }}','bodyShapeReidMessage','ON: building shape profiles in the background.','OFF.');
   bindEventSwitch('bodyReidDirectEntryToggle','{{ url_for("toggle_body_reid_direct_entry") }}','bodyReidDirectEntryMessage','ON: registered people entering with their face covered are recognised from their saved clothing profile (strict check).','OFF: faceless people not seen by face this visit stay Unknown.');

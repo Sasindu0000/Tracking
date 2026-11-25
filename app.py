@@ -220,6 +220,13 @@ except Exception as _fusion_exc:
     print(f"[FeatureFusion] feature_fusion.py not available: {_fusion_exc}")
 
 try:
+    import reid_dataset   # labelled Re-ID samples for evaluation / future training (off by default)
+    _reid_collector = reid_dataset.Collector()
+except Exception as _rds_exc:
+    reid_dataset = _reid_collector = None
+    print(f"[ReIDDataset] reid_dataset.py not available: {_rds_exc}")
+
+try:
     import identity_state_manager
 except Exception as _ism_exc:
     identity_state_manager = None
@@ -723,7 +730,7 @@ def init_db():
         "line_counting":"0", "access_history":"0",
         "access_user_view":"1", "access_pair_hours":"24", "unknown_memory_days":"30",
         "cross_cam_reid":"1", "cross_cam_reid_weight":"0.25", "body_tracking":"0",
-        "body_match_threshold":"0.55", "reid_diagnostics":"0",
+        "body_match_threshold":"0.55", "reid_diagnostics":"0", "training_data_collection":"0",
         "authorized_body_reid":"1", "authorized_body_reid_threshold":"0.65",
         "authorized_profile_refresh_days":"1", "tracking_area":"Full Area",
         # Hybrid Re-ID Branch B (body-shape). Off by default: a new, experimental
@@ -864,6 +871,8 @@ def init_db():
         saved_at TEXT DEFAULT CURRENT_TIMESTAMP,
         last_seen_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_authorized_outfits_person ON authorized_outfits(person_id)")
+    if reid_dataset is not None:
+        reid_dataset.init_tables(db)
     # Distance-band profiles of the CURRENT outfit, from the walk-through enrollment: the
     # same clothes look different close to the camera and far away in the tracking area,
     # so a live body is compared with the NEAR or FAR front/back vectors that match its
@@ -3151,6 +3160,7 @@ def _box_is_partial(box, frame):
     h = frame.shape[0]
     return float(box.get("y1", 0)) <= 3 or float(box.get("y2", h)) >= h - 3
 NO_COLOUR_EXTRA_THRESHOLD = 0.05  # colours unreadable this frame: OSNet must be this much surer
+CANDIDATE_STATUS = "Candidate"      # faceless match: "probably <name>" - shown/logged, never trusted as a registered identity
 BODY_ONLY_MIN_SCORE = 0.80          # faceless (clothes/colour/shape) match: never below this, whatever the setting
 BODY_ONLY_BLOCKED_MIN_SCORE = 0.88  # ...and for a BLOCKED person (raises alarms) even stricter
 FEATURE_MARGIN = 0.05           # winner must beat the next registered person's score by this
@@ -3475,7 +3485,11 @@ def identify_by_features(appearance, threshold, frame, person_box, settings, cam
     floor_ = BODY_ONLY_BLOCKED_MIN_SCORE if str(row[1] or "").strip().lower() == "blocked" else BODY_ONLY_MIN_SCORE
     if best["fused"] < floor_:
         return None
-    return {"person_id": best["pid"], "name": row[0], "status": row[1], "similarity": best["fused"],
+    # CANDIDATE, never Authorized / Blocked: clothes, colour, shape and pose can't prove WHO
+    # someone is (identity_state_manager.can_promote_to_authorized - only a face can). The
+    # registered status is kept alongside for display / diagnostics only.
+    return {"person_id": best["pid"], "name": row[0], "status": CANDIDATE_STATUS, "registered_status": row[1],
+            "similarity": best["fused"],
             "direct_entry": not best["in_visit"], "fresh_visit": best["in_visit"] and best["pid"] in fresh}
 
 
@@ -4381,6 +4395,28 @@ def _face_pitch_ok(det):
         return True
 
 
+FACE_ID_MARGIN = 0.10        # best person must beat the runner-up registered person by this (genuine matches here led by >= 0.156)
+FACE_POOR_VIEW_MARGIN = 0.15  # head down / turned: the runner-up gap must be at least this
+
+
+def _face_match_doubt(face, best, threshold):
+    """("known", "") when a face match above the threshold can be trusted, else
+    ("uncertain", reason). Uncertain never NAMES a new track (it only keeps a name
+    the track already has), so a doubtful frame can't turn Blocked into Authorized.
+      - another registered person scores almost as high (two similar faces)
+      - the head is down / turned and the runner-up is not FAR behind (tested on this
+        site's events: wrong head-down match led by 0.03, genuine ones by 0.16-0.33)
+    """
+    sim = float(best.get("similarity") or 0.0)
+    second = float(best.get("second_similarity", -1.0) or -1.0)
+    if second > 0 and sim - second < FACE_ID_MARGIN:
+        return "uncertain", f"too close to {best.get('second_id')} ({second:.2f})"
+    poor = _frontal_score(face) < UNKNOWN_FACE_MIN_FRONTAL or not _face_pitch_ok(face)
+    if poor and second > 0 and sim - second < FACE_POOR_VIEW_MARGIN:
+        return "uncertain", f"head down / turned and {best.get('second_id')} close behind ({second:.2f})"
+    return "known", ""
+
+
 def _face_readable(det):
     """True when a face is a GOOD enough reading for "not registered" to be believed
     (see UNKNOWN_FACE_MIN_PX). Faces failing this are treated as not visible."""
@@ -4463,11 +4499,16 @@ def _pose_shoulders(frame, person):
         return None, None
 
 
+AUTO_BACK_VIEW_SAVE = False   # True = also learn the back view automatically while walking (no colours saved)
+
+
 def _maybe_save_back_view(tr, person, appearance, frame, camera_id, camera_name="", settings=None):
     """Save the BACK clothing view of a face-confirmed authorized person to their
     current saved outfit (see BACK_VIEW_FACE_RECENT_SECONDS). Throttled per person."""
     import numpy as np
     global _authorized_appearance_gallery
+    if not AUTO_BACK_VIEW_SAVE:
+        return   # back views come only from the "Capture Back View" button (it also saves the back colours)
     if cross_cam_reid is None or appearance is None or frame is None or person is None:
         return
     pid = str(tr.get("recognized_id") or "").strip()
@@ -5088,7 +5129,8 @@ def record_recognition_event(camera_id, camera_name, face, frame=None, frame_his
             event_status = str(face.get("recognized_status") or "Unknown").strip().lower()
             is_unknown = event_name.lower() in ("unknown", "", "none", "null") or event_status in ("unknown", "not found", "")
             is_blocked = event_status in ("blocked", "unauthorized", "denied")
-            if video_enabled and (is_unknown or is_blocked) and frame is not None and cv2 is not None:
+            is_candidate = event_status == "candidate"   # not verified: record it like an Unknown
+            if video_enabled and (is_unknown or is_blocked or is_candidate) and frame is not None and cv2 is not None:
                 try:
                     video_filename = _start_event_video(camera_id, frame, event_dir, clip_seconds, clip_fps)
                 except Exception as clip_exc:
@@ -5280,6 +5322,39 @@ def _link_identity_to_bodies(identity_boxes, body_view):
     return links
 
 
+def _collect_reid_sample(camera_id, track_id, raw_frame, b, appearance, upper_hex, lower_hex, person_id, face_sim):
+    """Labelled Re-ID sample (face = label) for evaluation / training - see reid_dataset.py.
+    Only called for a face-confirmed REGISTERED person on a fresh, uncrowded body track."""
+    if _reid_collector is None or not person_id or raw_frame is None:
+        return
+    if not _reid_collector.due(camera_id, track_id):
+        return
+    try:
+        det = b.get("det_box") or [b["x1"], b["y1"], b["x2"], b["y2"]]
+        box = {"x1": float(det[0]), "y1": float(det[1]), "x2": float(det[2]), "y2": float(det[3])}
+        fh, fw = raw_frame.shape[:2]
+        if box["x1"] <= 2 or box["y1"] <= 2 or box["x2"] >= fw - 3 or box["y2"] >= fh - 3:
+            return   # body cut by the frame edge: shape / pose / view would be wrong
+        shape = None
+        if body_shape_extractor is not None and b.get("mask") is not None:
+            v_, q_ = body_shape_extractor.extract_shape_vector(dict(box, mask=b["mask"]))
+            shape = (v_, q_) if v_ is not None else None
+        pose = None
+        if pose_estimator is not None:
+            pr = pose_estimator.estimate_pose_from_box(raw_frame, box)
+            if pr is not None:
+                vec, q = (pose_feature_extractor.extract_pose_vector(pr["keypoints"], pr["box_h"])
+                          if pose_feature_extractor is not None else (None, None))
+                pose = {"keypoints": pr["keypoints"], "vector": vec, "quality": q}   # box-relative px
+        with sqlite3.connect(DB_PATH, timeout=2) as db_:
+            _reid_collector.collect(db_, person_id=person_id, camera_id=camera_id, track_id=track_id,
+                                    frame=raw_frame, box=box, appearance=appearance, shape=shape, pose=pose,
+                                    upper_hex=upper_hex, lower_hex=lower_hex,
+                                    face_similarity=float(face_sim) if face_sim is not None else None)
+    except Exception as exc:
+        print(f"[ReIDDataset] sample not saved: {exc}")
+
+
 def _body_clothes_emb(raw_frame, b):
     """OSNet clothing embedding of a tracked body box (full-res raw frame), or None."""
     if cross_cam_reid is None or raw_frame is None:
@@ -5337,6 +5412,8 @@ def _identity_color_label(box, recognition_on):
         return (0, 0, 255), "Blocked"
     if name.lower() == "unknown" or status in ("unknown", "not found", ""):
         return (0, 165, 255), "Unknown"
+    if status == "candidate":
+        return (0, 215, 255), f"Candidate: {name}?"   # yellow - clothes say so, no face has confirmed it
     pid = str(box.get("recognized_id", "")).strip()
     return (0, 200, 0), (f"{name} ({pid})" if pid else name)
 
@@ -7108,6 +7185,7 @@ def _camera_worker_loop(worker):
                                         person but not clearly; it does not vote as a stranger
                             unknown   = clearly not anyone registered
                             """
+                            why_ = ""
                             try:
                                 if recognize_best_match is not None:
                                     best = recognize_best_match(face.get("embedding"))
@@ -7116,6 +7194,10 @@ def _camera_worker_loop(worker):
                                         band = distant_faces.classify_band(similarity, recognition_threshold, uncertain_margin)
                                     else:
                                         band = "known" if best and similarity >= recognition_threshold else "unknown"
+                                    if band == "known" and best:
+                                        band, why_ = _face_match_doubt(face, best, recognition_threshold)
+                                        if why_ and current_settings.get("reid_diagnostics", "0") == "1":
+                                            print(f"[FaceID] cam {camera_id}: {best.get('name')} {similarity:.2f} not accepted - {why_}")
                                     match = best if band == "known" else None
                                 else:
                                     match = recognize_embedding(face.get("embedding"), threshold=recognition_threshold)
@@ -7131,7 +7213,10 @@ def _camera_worker_loop(worker):
                                     # Closest registered person even when NOT a match - lets
                                     # distant_faces.holds_identity() check that an "uncertain"
                                     # face actually resembles the track's own identity.
-                                    "candidate_id": (best or {}).get("person_id", "") if recognize_best_match is not None else "",
+                                    # (empty for a DOUBTFUL match: it must not count as evidence for that person -
+                                    #  the track's own face continuity decides whether its name is kept)
+                                    "candidate_id": ((best or {}).get("person_id", "") if recognize_best_match is not None
+                                                     and not why_ else ""),
                                 })
                             except Exception as exc:
                                 print(f"[FaceRecognition] Match failed: {exc}")
@@ -7351,13 +7436,21 @@ def _camera_worker_loop(worker):
                                         old_u, old_l = ent.get("cols") or ([], [])
                                         ent["cols"] = ((old_u + [cu_])[-8:] if cu_ else old_u,
                                                        (old_l + [cl_])[-8:] if cl_ else old_l)
+                                        if (kind_now in ("authorized", "blocked") and e_ is not None
+                                                and current_settings.get("training_data_collection", "0") == "1"):
+                                            _collect_reid_sample(camera_id, tid, captured_frame, b, e_, cu_, cl_,
+                                                                 pid_now, ident.get("recognized_similarity"))
                                 body_identity[tid] = ent
                             if ent is not None:
                                 ent["seen"] = now_id
                             kept = ent if rec_on else None
                             if kept is not None and kept["kind"] == "blocked" and ident_blk:
                                 kept = None   # the face itself says Blocked: nothing to carry
-                            if kept is not None and (ident is None or ident_label in ("", "Unknown")):
+                            ident_cand = (ident is not None and rec_on
+                                          and str(ident.get("recognized_status") or "").strip().lower() == "candidate")
+                            if kept is not None and (ident is None or ident_label in ("", "Unknown")
+                                                     or (ident_cand and kept["kind"] in ("authorized", "blocked"))):
+                                # (a clothes-only "Candidate" reading never overrides a name the FACE gave this body)
                                 # The face is gone (turned, covered, too small) but the body track - and its ID - goes on:
                                 # keep the box coloured as before. Clothes only VETO (two clear mismatches in a row = a
                                 # different person walked into this track); they are not required, so losing the face
@@ -7417,7 +7510,8 @@ def _camera_worker_loop(worker):
                                     if kept["bad"] >= 2:
                                         body_identity.pop(tid, None)   # a different person - forget the old identity
                                     kept = None
-                            elif (kept is not None and kept["kind"] == "unknown" and ident_auth and not face_fresh
+                            elif (kept is not None and kept["kind"] == "unknown" and not face_fresh
+                                  and (ident_auth or ident_cand)
                                   and now_id - kept["verified_t"] <= COVERED_FACE_HOLD_SECONDS and kept.get("bad", 0) < 2):
                                 # This very body track's FACE said "stranger"; clothing alone (back turned)
                                 # now says a registered person. The face wins: two people in similar
@@ -7545,6 +7639,9 @@ def _camera_worker_loop(worker):
                             elif name.lower() == "unknown" or status in ("unknown", "not found", ""):
                                 box_color = (0, 165, 255)     # orange
                                 top_left_label = "Unknown"
+                            elif status == "candidate":
+                                box_color = (0, 215, 255)     # yellow: clothes-only match, not verified
+                                top_left_label = f"Candidate: {name}?"
                             else:
                                 box_color = (0, 200, 0)       # green
                                 pid = str(face.get("recognized_id", "")).strip()
@@ -7826,6 +7923,7 @@ def stop_camera_worker(camera_id):
 def start_all_camera_workers():
     """Start a worker for every enabled camera (safe to call more than once)."""
     global _workers_started
+    apply_osnet_model_choice()   # before any camera computes a clothing vector
     if cv2 is None:
         print("[CameraWorker] OpenCV missing; camera workers not started.")
         return
@@ -8025,6 +8123,8 @@ def admin_settings():
     people = db.execute("SELECT * FROM people ORDER BY id DESC").fetchall()
     return render_template("settings.html", user=g.user, settings=get_settings(), cameras=cameras,
                            users=users, people=people, esp32=_esp32_status(),
+                           osnet_models={k: v[0] for k, v in OSNET_MODELS.items() if v[1].is_file()},
+                           osnet_active=osnet_model_key(),
                            person_info=get_person_info() if get_person_info else {"model_available": False, "error": "person_detection.py not available"},
                            ai_providers=(ai_agent.PROVIDERS if ai_agent else {}),
                            ai_key=(ai_agent.masked_key(get_settings().get("ai_provider", "gemini")) if ai_agent else ""),
@@ -9544,6 +9644,39 @@ def toggle_reid_diagnostics():
         "Re-ID diagnostics stopped.")
 
 
+@app.route("/admin/tracking/osnet-model", methods=["POST"])
+@admin_required
+def set_osnet_model():
+    key = str((request.get_json(silent=True) or {}).get("model", ""))
+    if key not in OSNET_MODELS:
+        return jsonify(ok=False, message="Unknown model."), 400
+    if not OSNET_MODELS[key][1].is_file():
+        return jsonify(ok=False, message=f"Model file {OSNET_MODELS[key][1].name} not found."), 400
+    save_settings({"osnet_model": key})
+    if key == osnet_model_key():
+        return jsonify(ok=True, message=f"{OSNET_MODELS[key][0]} is in use.")
+    return jsonify(ok=True, restart=True,
+                   message=f"Saved. RESTART app.py to switch to {OSNET_MODELS[key][0]}: saved clothing "
+                           "profiles are then recomputed from the saved crops (database backed up first).")
+
+
+@app.route("/admin/tracking/training-data/toggle", methods=["POST"])
+@admin_required
+def toggle_training_data_collection():
+    return _toggle_setting(
+        "training_data_collection",
+        "Collecting labelled Re-ID samples of registered people while their face confirms them.",
+        "Training-data collection stopped (samples already saved are kept).")
+
+
+@app.route("/admin/tracking/reid-dataset/report")
+@admin_required
+def reid_dataset_report():
+    if reid_dataset is None:
+        return jsonify(ok=False, message="reid_dataset.py not available"), 500
+    return jsonify(ok=True, **reid_dataset.readiness(reid_dataset.load_samples(DB_PATH)))
+
+
 @app.route("/admin/tracking/body-shape-reid/toggle", methods=["POST"])
 @admin_required
 def toggle_body_shape_reid():
@@ -10127,6 +10260,136 @@ VIDEO_ENROLL_MIN_BOX_H = 60      # px; smaller boxes are too far away to be usef
 VIDEO_ENROLL_MAX_DATASET = 40    # crop images kept per view in the dataset folder
 VIDEO_ENROLL_SNAPSHOT_STALE = 3.0   # s; older track snapshot = the body tracker isn't running
 WALK_DATASET_DIR = BASE_DIR / "static" / "uploads" / "body_dataset"
+
+
+# ---- OSNet backbone choice (Settings > Tracking > Clothing Recognition Model) -------
+# Clothing vectors from two OSNet models can't be compared with each other, so the
+# model is applied ONCE at startup, before the cameras start, and every SAVED clothing
+# vector is then recomputed with it from the saved crops (rollback = choose the other
+# model and restart: the crops are kept, so it is re-embedded the same way). The DB
+# file is backed up first. Measured on this site's crops (fusion/compare_backbones.py):
+# separation AUC 0.68 (imagenet) -> 0.95 (msmt17); thresholds unchanged - the new
+# model passes as many genuine pairs at every threshold and far fewer strangers.
+OSNET_MODELS = {
+    "imagenet": ("ImageNet backbone (original)", BASE_DIR / "models" / "osnet_x0_25.onnx"),
+    "msmt17": ("Re-ID trained, MSMT17 (recommended)",
+               BASE_DIR / "models" / "reid_candidates" / "osnet_x0_25_msmt17_combineall.onnx"),
+}
+OSNET_DEFAULT = "imagenet"
+_osnet_applied = None
+
+
+def osnet_model_key():
+    return _osnet_applied or OSNET_DEFAULT
+
+
+def _embed_crop_files(paths):
+    """Mean L2-normalised OSNet vector of whole-crop images (None if none usable)."""
+    import numpy as np
+    vecs = []
+    for f in paths:
+        img = cv2.imread(str(f))
+        if img is None:
+            continue
+        h, w = img.shape[:2]
+        e = cross_cam_reid.extract_embedding_from_box(img, {"x1": 0, "y1": 0, "x2": w - 1, "y2": h - 1})
+        if e is not None:
+            vecs.append(_norm_vec(np.asarray(e, dtype=np.float32)))
+    return _norm_vec(np.mean(np.stack(vecs), axis=0)).astype(np.float32) if vecs else None
+
+
+def _embed_jpeg_blob(blob):
+    import numpy as np
+    if not blob:
+        return None
+    img = cv2.imdecode(np.frombuffer(blob, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        return None
+    h, w = img.shape[:2]
+    e = cross_cam_reid.extract_embedding_from_box(img, {"x1": 0, "y1": 0, "x2": w - 1, "y2": h - 1})
+    return None if e is None else _norm_vec(np.asarray(e, dtype=np.float32)).astype(np.float32)
+
+
+def _view_crops(person_id, view):
+    """Saved crops of one view: the Capture-button set first, else the 20 s walk set."""
+    base = _walk_dataset_path(person_id)
+    for sub in (f"{view}_capture", view):
+        files = sorted((base / sub).glob("*.jpg")) if (base / sub).is_dir() else []
+        if files:
+            return files, sub
+    return [], None
+
+
+def reembed_saved_profiles(db):
+    """Recompute every saved clothing vector with the CURRENT OSNet model. Returns a report."""
+    rep = {"current": [], "outfits": 0, "dropped": [], "back_cleared": []}
+    for pid, snap in db.execute("SELECT person_id, snapshot FROM authorized_appearance").fetchall():
+        files, src = _view_crops(pid, "front")
+        front = _embed_crop_files(files) if files else _embed_jpeg_blob(snap)
+        if front is None:
+            db.execute("DELETE FROM authorized_appearance WHERE person_id=?", (pid,))
+            rep["dropped"].append(pid)
+            continue
+        bfiles, bsrc = _view_crops(pid, "back")
+        back = _embed_crop_files(bfiles) if bfiles else None
+        db.execute("UPDATE authorized_appearance SET appearance_embedding=?, appearance_embedding_alt=? "
+                   "WHERE person_id=?", (front.tobytes(), back.tobytes() if back is not None else None, pid))
+        if back is None:
+            db.execute("UPDATE authorized_appearance SET back_upper=NULL, back_lower=NULL WHERE person_id=?", (pid,))
+            rep["back_cleared"].append(pid)
+        rep["current"].append(f"{pid} (front from {src or 'photo'}, back from {bsrc or '-'})")
+    for oid, snap in db.execute("SELECT id, snapshot FROM authorized_outfits").fetchall():
+        v = _embed_jpeg_blob(snap)
+        if v is None:
+            db.execute("DELETE FROM authorized_outfits WHERE id=?", (oid,))
+        else:
+            db.execute("UPDATE authorized_outfits SET appearance_embedding=?, appearance_embedding_alt=NULL WHERE id=?",
+                       (v.tobytes(), oid))
+            rep["outfits"] += 1
+    # Near/far band vectors come from the walk enrollment - re-done by the next enrollment.
+    db.execute("DELETE FROM authorized_band_profiles")
+    # Short-lived anonymous data of Unknown people: just forget the old-model vectors.
+    db.execute("DELETE FROM body_persons")
+    db.execute("UPDATE unknown_faces SET appearance_embedding=NULL")
+    return rep
+
+
+def apply_osnet_model_choice():
+    """Load the chosen OSNet model; if the saved vectors belong to another model, back up
+    the DB and re-embed them. Runs once per process, before camera workers start."""
+    global _osnet_applied, _authorized_appearance_gallery
+    if _osnet_applied is not None or cross_cam_reid is None:
+        return
+    try:
+        with sqlite3.connect(DB_PATH, timeout=10) as db:
+            row = dict(db.execute("SELECT setting_key, setting_value FROM app_settings WHERE setting_key IN "
+                                  "('osnet_model','osnet_model_active')").fetchall())
+            want = row.get("osnet_model", OSNET_DEFAULT)
+            active = row.get("osnet_model_active", OSNET_DEFAULT)
+            if want not in OSNET_MODELS or not OSNET_MODELS[want][1].is_file():
+                print(f"[CrossCamReID] OSNet model '{want}' not available - using '{active}'")
+                want = active if active in OSNET_MODELS else OSNET_DEFAULT
+            cross_cam_reid.MODEL_PATH = OSNET_MODELS[want][1]
+            cross_cam_reid._onnx_session, cross_cam_reid._onnx_tried = None, False
+            _osnet_applied = want
+            if want != active:
+                backup = BASE_DIR / "backups" / f"security_before_osnet_{want}_{datetime.now():%Y%m%d_%H%M%S}.db"
+                backup.parent.mkdir(exist_ok=True)
+                with sqlite3.connect(backup) as bdb:
+                    db.backup(bdb)
+                print(f"[CrossCamReID] Switching clothing model {active} -> {want}; DB backed up to {backup.name}")
+                rep = reembed_saved_profiles(db)
+                db.execute("INSERT INTO app_settings(setting_key, setting_value) VALUES('osnet_model_active', ?) "
+                           "ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value", (want,))
+                db.commit()
+                print(f"[CrossCamReID] Re-embedded: {rep}")
+            print(f"[CrossCamReID] Clothing model: {OSNET_MODELS[want][0]} ({OSNET_MODELS[want][1].name})")
+    except Exception as exc:
+        print(f"[CrossCamReID] OSNet model choice not applied: {exc}")
+        _osnet_applied = _osnet_applied or OSNET_DEFAULT
+    with AUTHORIZED_APPEARANCE_LOCK:
+        _authorized_appearance_gallery = None
+    _authorized_session_profiles.clear()
 _VIDEO_ENROLL_ACTIVE = ("waiting_face", "recording", "analyzing")
 _VIDEO_ENROLL_JOBS = {}          # person_pk -> job dict (see _video_enroll_public)
 _VIDEO_ENROLL_LOCK = _threading.Lock()
@@ -11562,6 +11825,8 @@ def api_events_page():
         where.append("lower(e.status) IN ('blocked','denied','unauthorized')")
     elif status == "unknown":
         where.append("(lower(e.status) IN ('unknown','not found','') OR e.status IS NULL)")
+    elif status == "candidate":
+        where.append("lower(e.status)='candidate'")
     camera = (request.args.get("camera") or "").strip()
     if camera:
         where.append("e.camera_name=?")
