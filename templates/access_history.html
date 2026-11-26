@@ -64,6 +64,8 @@ tbody tr:last-child td{border-bottom:0}
 .chip{display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:7px;font-size:13px;font-weight:600}
 .chip.authorized,.chip.inside,.chip.completed-auth{background:var(--chip-green-bg);color:var(--chip-green)}
 .chip.unknown,.chip.blocked{background:var(--chip-red-bg);color:var(--chip-red)}
+.chip.candidate{background:#fef3c7;color:#92400e}
+.cand-tag{display:inline-block;margin-top:2px;font-size:10.5px;font-weight:600;padding:1px 6px;border-radius:999px;background:#fef3c7;color:#92400e;white-space:nowrap}
 .chip.completed-unknown{background:var(--chip-amber-bg);color:var(--chip-amber)}
 .chip.no-exit,.chip.exit-only{background:var(--chip-gray-bg);color:var(--chip-gray)}
 .chip .dot{width:8px;height:8px;border-radius:50%;background:currentColor}
@@ -172,7 +174,7 @@ tr.selected td{background:var(--blue-soft)!important}
       </label>
       <label class="ctrl"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input type="search" id="fQuery" placeholder="Search by name or ID…" aria-label="Search by name or ID"></label>
       <label class="ctrl"><select id="fStatus" aria-label="Status"><option value="">All Statuses</option><option value="inside">Inside</option><option value="completed">Completed</option><option value="no_exit">No Exit</option><option value="exit_only">Exit Only</option></select></label>
-      <label class="ctrl"><select id="fType" aria-label="Person type"><option value="">All Persons</option><option value="authorized">Authorized</option><option value="unknown">Unknown</option><option value="blocked">Blocked</option></select></label>
+      <label class="ctrl"><select id="fType" aria-label="Person type"><option value="">All Persons</option><option value="authorized">Authorized</option><option value="unknown">Unknown</option><option value="blocked">Blocked</option><option value="candidate">Candidate (not face-confirmed)</option></select></label>
       <label class="ctrl"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="7" width="13" height="10" rx="2"/><path d="M16 11l5-3v8l-5-3"/></svg><select id="fCamera" aria-label="Camera"><option value="">All Cameras</option>{% for c in cameras %}<option value="{{ c['id'] }}">{{ c['name'] }}</option>{% endfor %}</select></label>
       <button class="btn" type="submit" id="applyBtn"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 4v5h-5"/></svg>Apply</button>
     </form>
@@ -271,7 +273,7 @@ tr.selected td{background:var(--blue-soft)!important}
   const ICON_IN = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/><path d="M3 12h11M10 8l4 4-4 4"/></svg>';
   const ICON_OUT = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4"/><path d="M21 12H10M17 8l4 4-4 4"/></svg>';
 
-  function timeCell(text, kind, showDate){
+  function timeCell(text, kind, showDate, asCandidate){
     const td = el('td');
     const t = fmtTime(text);
     if (!t) { td.appendChild(el('span','dash','—')); return td; }
@@ -279,13 +281,20 @@ tr.selected td{background:var(--blue-soft)!important}
     const icon = el('span','ti ' + kind); icon.innerHTML = kind === 'in' ? ICON_IN : ICON_OUT;
     const txt = el('div'); txt.appendChild(el('span', null, t.time));
     if (showDate) txt.appendChild(el('small', null, t.date));
+    if (asCandidate) {   // this side was recognised only by clothes/body - the face did not confirm it
+      txt.appendChild(document.createElement('br'));
+      const tag = el('span','cand-tag', (kind === 'in' ? 'IN' : 'OUT') + ' as Candidate');
+      tag.title = 'Recognised only by clothes/body (face not confirmed) at this ' + (kind === 'in' ? 'entry' : 'exit');
+      txt.appendChild(tag);
+    }
     wrap.append(icon, txt); td.appendChild(wrap); return td;
   }
 
   function typeChip(type){
     const k = String(type || 'Unknown').toLowerCase();
     const c = el('span','chip ' + k);
-    c.textContent = (k === 'authorized' ? '✓ ' : k === 'blocked' ? '⛔ ' : '? ') + type;
+    c.textContent = (k === 'authorized' ? '✓ ' : k === 'blocked' ? '⛔ ' : k === 'candidate' ? '◐ ' : '? ') + type;
+    if (k === 'candidate') c.title = 'Only clothes/body suggested this person - the face never confirmed them on this visit';
     return c;
   }
   function statusChip(row){
@@ -337,8 +346,8 @@ tr.selected td{background:var(--blue-soft)!important}
       person.appendChild(name); pTd.appendChild(person); tr.appendChild(pTd);
       const tTd = el('td'); tTd.appendChild(typeChip(row.person_type)); tr.appendChild(tTd);
       tr.appendChild(el('td', null, row.camera));
-      tr.appendChild(timeCell(row.in_time, 'in', showDate));
-      tr.appendChild(timeCell(row.out_time, 'out', showDate));
+      tr.appendChild(timeCell(row.in_time, 'in', showDate, row.in_candidate));
+      tr.appendChild(timeCell(row.out_time, 'out', showDate, row.out_candidate));
       const dTd = el('td'); if (row.duration) dTd.textContent = row.duration; else dTd.appendChild(el('span','dash','—')); tr.appendChild(dTd);
       const sTd = el('td'); sTd.appendChild(statusChip(row)); tr.appendChild(sTd);
       const snTd = el('td');

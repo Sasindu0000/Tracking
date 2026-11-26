@@ -150,11 +150,59 @@ def _run(tensor):
     return preds, protos
 
 
-def decode(preds, protos, ratio, pad_x, pad_y, frame_w, frame_h, score_threshold=SCORE_THRESHOLD):
+MASK_NMS_PREFILTER = 0.80   # mask-aware NMS: near-identical anchor boxes are merged first (box IoU)
+MASK_NMS_OVERLAP = 0.50     # ...then two overlapping boxes are ONE person only if their masks overlap this much
+
+
+def _mask_aware_keep(xywh, scores, coeffs, protos, order):
+    """Greedy NMS that keeps two overlapping boxes when their SEGMENTATION masks barely overlap -
+    two people crossing (boxes overlap > NMS_THRESHOLD, bodies do not). Plain box NMS can never
+    output two people whose boxes overlap more than NMS_THRESHOLD: the one behind was deleted."""
+    c, mh, mw = protos.shape
+    scale = mh / float(INPUT_SIZE)
+    flat = protos.reshape(c, -1)
+    masks = {}
+
+    def mask_of(i):
+        if i not in masks:
+            m = (coeffs[i] @ flat).reshape(mh, mw) > 0.0          # sigmoid(x) >= 0.5  <=>  x >= 0
+            x, y, w, h = xywh[i]
+            x1, y1 = max(0, int(x * scale)), max(0, int(y * scale))
+            x2, y2 = min(mw, int(np.ceil((x + w) * scale))), min(mh, int(np.ceil((y + h) * scale)))
+            box_only = np.zeros_like(m)
+            box_only[y1:y2, x1:x2] = m[y1:y2, x1:x2]
+            masks[i] = box_only
+        return masks[i]
+
+    def box_iou(i, j):
+        ax, ay, aw, ah = xywh[i]; bx, by, bw, bh = xywh[j]
+        iw = max(0.0, min(ax + aw, bx + bw) - max(ax, bx)); ih = max(0.0, min(ay + ah, by + bh) - max(ay, by))
+        inter = iw * ih
+        return inter / max(1e-9, aw * ah + bw * bh - inter)
+
+    keep = []
+    for i in order:
+        same = False
+        for k in keep:
+            if box_iou(i, k) < NMS_THRESHOLD:
+                continue
+            mi, mk = mask_of(i), mask_of(k)
+            small = min(int(mi.sum()), int(mk.sum()))
+            if small == 0 or np.logical_and(mi, mk).sum() / small >= MASK_NMS_OVERLAP:
+                same = True   # the same body (or no mask to tell): suppressed as usual
+                break
+        if not same:
+            keep.append(i)
+    return keep
+
+
+def decode(preds, protos, ratio, pad_x, pad_y, frame_w, frame_h, score_threshold=SCORE_THRESHOLD, mask_nms=False):
     """Turn raw YOLO output into person boxes (+ masks) in frame coordinates.
 
     preds:  [4+80(+32), 8400] (Ultralytics layout) or the transposed [8400, ...].
     protos: [32, 160, 160] or None.
+    mask_nms: keep two overlapping boxes whose segmentation masks are different bodies
+              (people crossing); off = plain box NMS (previous behaviour).
     Each result: {x1, y1, x2, y2, score, mask?} where mask is a uint8 0/255
     array the size of the box (mask[y - y1, x - x1]).
     """
@@ -173,8 +221,14 @@ def decode(preds, protos, ratio, pad_x, pad_y, frame_w, frame_h, score_threshold
     coeffs = preds[keep, 4 + n_class:4 + n_class + n_mask] if n_mask else None
     # cx, cy, w, h (letterbox pixels) -> x, y, w, h for NMS
     xywh = np.stack([boxes[:, 0] - boxes[:, 2] / 2, boxes[:, 1] - boxes[:, 3] / 2, boxes[:, 2], boxes[:, 3]], axis=1)
-    indices = cv2.dnn.NMSBoxes(xywh.tolist(), scores.tolist(), score_threshold, NMS_THRESHOLD)
-    indices = np.array(indices).reshape(-1) if len(indices) else []
+    if mask_nms and coeffs is not None and protos is not None:
+        pre = cv2.dnn.NMSBoxes(xywh.tolist(), scores.tolist(), score_threshold, MASK_NMS_PREFILTER)
+        pre = np.array(pre).reshape(-1) if len(pre) else np.array([], dtype=int)
+        order = sorted(pre.tolist(), key=lambda i: -scores[i])
+        indices = _mask_aware_keep(xywh, scores, coeffs, protos, order)
+    else:
+        indices = cv2.dnn.NMSBoxes(xywh.tolist(), scores.tolist(), score_threshold, NMS_THRESHOLD)
+        indices = np.array(indices).reshape(-1) if len(indices) else []
     results = []
     for i in indices:
         lx1, ly1, lw, lh = xywh[i]
@@ -210,8 +264,9 @@ def _box_mask(coeff, protos, letter_box, ratio, pad_x, pad_y, frame_box):
     return ((crop >= MASK_THRESHOLD) * 255).astype(np.uint8)
 
 
-def detect_people(frame_bgr, score_threshold=SCORE_THRESHOLD):
-    """Detect people in a BGR frame. Returns [] when the model is missing."""
+def detect_people(frame_bgr, score_threshold=SCORE_THRESHOLD, mask_nms=False):
+    """Detect people in a BGR frame. Returns [] when the model is missing.
+    mask_nms=True keeps two crossing people whose boxes overlap (see decode)."""
     if frame_bgr is None or cv2 is None or _load() is None:
         return []
     try:
@@ -219,7 +274,7 @@ def detect_people(frame_bgr, score_threshold=SCORE_THRESHOLD):
         h, w = frame_bgr.shape[:2]
         tensor, ratio, pad_x, pad_y = _letterbox(frame_bgr)
         preds, protos = _run(tensor)
-        people = decode(preds, protos, ratio, pad_x, pad_y, w, h, score_threshold)
+        people = decode(preds, protos, ratio, pad_x, pad_y, w, h, score_threshold, mask_nms=mask_nms)
         elapsed = (time.perf_counter() - started) * 1000.0
         _timing["calls"] += 1
         _timing["avg_ms"] = elapsed if _timing["calls"] == 1 else _timing["avg_ms"] * 0.9 + elapsed * 0.1

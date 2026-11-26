@@ -92,3 +92,57 @@ def known_global_ids():
     """The global IDs this manager currently has a last-seen camera for -
     mainly for tests/diagnostics."""
     return list(_last_seen.keys())
+
+
+# ---------------------------------------------------------------------------
+# Time-aware hand-off between cameras (used to judge a FACELESS body)
+#
+# note_sighting() above only logs a camera A -> B move after it happened. The part
+# below answers the question a faceless body on camera B needs: "was this registered
+# person just seen on ANOTHER camera, and does the time since then fit a real walk?"
+#   hand_off       seen on another camera min_transit..max_transit seconds ago - expected here
+#   elsewhere_now  seen on another camera LESS than min_transit seconds ago (and not on this
+#                  one): they cannot be here too, so this body is more likely someone else
+#   here           seen on this very camera within max_transit seconds
+#   unseen         not seen anywhere within max_transit seconds
+# Only people whose NAME is carried by a face (face-proven or held from a face) are noted -
+# a clothes-only Candidate is never noted, or a wrong match would vouch for itself.
+# ---------------------------------------------------------------------------
+import threading
+
+_presence = {}                 # {global_id: {camera_id: monotonic time last present}}
+_presence_lock = threading.Lock()
+PRESENCE_KEEP_SECONDS = 3600.0
+
+
+def note_presence(global_id, camera_id, now=None):
+    """This person is visible on this camera right now (face-proven or face-named)."""
+    if not global_id or camera_id is None:
+        return
+    now = time.monotonic() if now is None else now
+    with _presence_lock:
+        _presence.setdefault(str(global_id), {})[int(camera_id)] = now
+        if len(_presence) > 500:   # tiny housekeeping; a home has a handful of people
+            for gid in [g for g, cams in _presence.items() if all(now - t > PRESENCE_KEEP_SECONDS for t in cams.values())]:
+                _presence.pop(gid, None)
+
+
+def handoff_context(global_id, camera_id, now=None, min_transit=3.0, max_transit=180.0):
+    """{"state": "hand_off"|"elsewhere_now"|"here"|"unseen", "from_camera_id", "gap"} for this
+    person about to be matched on `camera_id`. gap = seconds since they were last present on
+    from_camera_id (or on this camera for "here")."""
+    now = time.monotonic() if now is None else now
+    with _presence_lock:
+        seen = dict(_presence.get(str(global_id), {}))
+    here_gap = (now - seen[int(camera_id)]) if camera_id is not None and int(camera_id) in seen else None
+    others = sorted((now - t, cam) for cam, t in seen.items() if camera_id is None or cam != int(camera_id))
+    if others:
+        gap, cam = others[0]
+        if gap < min_transit and (here_gap is None or here_gap >= min_transit):
+            return {"state": "elsewhere_now", "from_camera_id": cam, "gap": gap}
+    if here_gap is not None and here_gap <= max_transit:
+        return {"state": "here", "from_camera_id": int(camera_id), "gap": here_gap}
+    for gap, cam in others:
+        if min_transit <= gap <= max_transit:
+            return {"state": "hand_off", "from_camera_id": cam, "gap": gap}
+    return {"state": "unseen", "from_camera_id": None, "gap": None}

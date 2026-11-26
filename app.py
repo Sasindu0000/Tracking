@@ -538,6 +538,13 @@ try:
 except Exception as _bt_exc:
     body_tracker_mod = None
     print(f"[BodyTracker] body_tracker.py not available: {_bt_exc}")
+# "kalman2": occlusion-aware, appearance-assisted tracker (tracking/ package) - same interface;
+# switching back to "kalman" in Settings is the rollback.
+try:
+    import tracking as tracking_v2
+except Exception as _tv2_exc:
+    tracking_v2 = None
+    print(f"[BodyTracker] tracking/ (kalman2) not available: {_tv2_exc}")
 
 # Phase 1 appearance analysis (age / gender / clothes colour), local only.
 try:
@@ -581,7 +588,7 @@ PER_CAMERA_SETTINGS = {
     "uncertain_margin":    ("enum", ("0", "0.08", "0.12", "0.16")),
     "head_crop_faces":     ("bool", None),
     # Person box tracker (body_tracker.py)
-    "tracker_engine":      ("enum", ("legacy", "kalman")),
+    "tracker_engine":      ("enum", ("legacy", "kalman", "kalman2")),
     "trk_max_predict_seconds": ("enum", ("0.5", "1.0", "1.5", "2.0")),
     "trk_max_lost_seconds":    ("enum", ("2", "3", "5", "8")),
     "trk_min_hits":            ("enum", ("1", "2", "3")),
@@ -968,6 +975,8 @@ def init_db():
         "access_user_view":"1", "access_pair_hours":"24", "unknown_memory_days":"30",
         "cross_cam_reid":"1", "cross_cam_reid_weight":"0.25", "body_tracking":"0",
         "body_match_threshold":"0.55", "reid_diagnostics":"0", "training_data_collection":"0",
+        "auto_walk_capture":"1", "cross_cam_time_check":"1", "faceless_authorized":"1",
+        "cross_cam_min_transit":"3", "cross_cam_max_transit":"180",
         "authorized_body_reid":"1", "authorized_body_reid_threshold":"0.65",
         "authorized_profile_refresh_days":"1", "tracking_area":"Full Area",
         # Hybrid Re-ID Branch B (body-shape). Off by default: a new, experimental
@@ -1031,6 +1040,9 @@ def init_db():
         status_note TEXT NOT NULL DEFAULT '',
         created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_access_history_key ON access_history(person_key, out_time)")
+    # 1 = that side (IN / OUT) was recognised only as a Candidate (clothes/body, face not confirmed).
+    ensure_column(db, "access_history", "in_candidate", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column(db, "access_history", "out_candidate", "INTEGER NOT NULL DEFAULT 0")
     db.execute("CREATE INDEX IF NOT EXISTS idx_access_history_time ON access_history(in_time, out_time)")
     # Unknown visitors get a temporary ID (U001, U002, ...) so their IN and OUT can be paired.
     db.execute("""CREATE TABLE IF NOT EXISTS unknown_faces (
@@ -2654,6 +2666,8 @@ def _learn_profile_continuously(camera_id, det, person_box, polygon, appearance,
         if saved:
             _log_profile_saved_event(camera_id, camera_name, person_id, det.get("recognized_name", person_name),
                                       db=own_db, label=PROFILE_SAVE_LABELS.get(saved, "Profile Saved"))
+        # New / incomplete outfit: record a 20 s walk (front + back, near + far).
+        maybe_start_auto_walk(camera_id, person_id, det.get("recognized_name", person_name), saved, own_db)
         # Hybrid Re-ID Branch B - entirely optional, off by default (see the
         # "body_shape_reid" setting), and never allowed to affect the existing
         # appearance-profile save above even if it fails.
@@ -3542,6 +3556,60 @@ def _colour_similarity(live_upper, live_lower, stored_upper, stored_lower):
 
 _feature_diag_last = {}
 
+# Camera-to-camera TIME check for a faceless body (see global_id_manager.handoff_context):
+# a registered person last seen (by face) on ANOTHER camera a plausible walk ago is expected
+# here, so the match needs a little less; one seen there only a moment ago cannot be here too,
+# so this body is more likely someone else dressed alike - it is not named at all.
+# FACELESS -> AUTHORIZED: a clothes-only match is shown as "Authorized <name>" (instead of Candidate) only
+# when EVERY one of these holds - otherwise it stays Candidate. Never for a Blocked person.
+FACELESS_PROMOTE_MIN_SCORE = 0.90   # fused clothing+colour(+shape+pose) score
+FACELESS_PROMOTE_MARGIN = 0.10      # ...and this far ahead of the next registered person
+CROSS_CAM_HANDOFF_BONUS = 0.05
+CROSS_CAM_MIN_TRANSIT_DEFAULT = 3.0     # s: faster than this between two cameras = not the same person
+CROSS_CAM_MAX_TRANSIT_DEFAULT = 180.0   # s: longer than this = no longer "just came from there"
+
+
+def _cross_cam_time_params(settings):
+    """(min_transit, max_transit) in seconds, or None when the time check is switched off."""
+    if str((settings or {}).get("cross_cam_time_check", "1")) != "1":
+        return None
+    def num(key, default, lo, hi):
+        try:
+            return max(lo, min(hi, float((settings or {}).get(key, default))))
+        except (TypeError, ValueError):
+            return default
+    mn = num("cross_cam_min_transit", CROSS_CAM_MIN_TRANSIT_DEFAULT, 0.0, 60.0)
+    mx = max(mn + 1.0, num("cross_cam_max_transit", CROSS_CAM_MAX_TRANSIT_DEFAULT, 10.0, 1800.0))
+    return mn, mx
+
+
+def _faceless_authorized_ok(settings, registered_status, best, results, time_check_on):
+    """True when a faceless match may be shown as AUTHORIZED. All of: the setting is ON; the person is
+    registered as Authorized (Blocked never); score >= FACELESS_PROMOTE_MIN_SCORE and clear of the next
+    person by FACELESS_PROMOTE_MARGIN; the colours of the garments were read and agree; and a FACE vouched
+    for this person recently - on this camera, or on another one a plausible walk ago (needs the
+    walking-time check ON)."""
+    if str((settings or {}).get("faceless_authorized", "1")) != "1" or not time_check_on:
+        return False
+    if str(registered_status or "").strip().lower() != "authorized":
+        return False
+    if best["fused"] < FACELESS_PROMOTE_MIN_SCORE or best.get("colour") is None:
+        return False
+    if len(results) > 1 and best["fused"] - results[1]["fused"] < FACELESS_PROMOTE_MARGIN:
+        return False
+    return (best.get("ctx") or {}).get("state") in ("here", "hand_off")
+
+
+def _apply_time_context(need, ctx):
+    """(need, veto_reason, note) for a match whose person has this hand-off context."""
+    state = (ctx or {}).get("state")
+    if state == "elsewhere_now":
+        return need, f"was seen on camera {ctx['from_camera_id']} only {ctx['gap']:.0f}s ago - can't be here too", ""
+    if state == "hand_off":
+        return (need - CROSS_CAM_HANDOFF_BONUS, "",
+                f"seen on camera {ctx['from_camera_id']} {ctx['gap']:.0f}s ago")
+    return need, "", ""
+
 
 def identify_by_features(appearance, threshold, frame, person_box, settings, camera_id=None):
     """Best registered person for a FACELESS body, scored on clothing + colour +
@@ -3680,9 +3748,27 @@ def identify_by_features(appearance, threshold, frame, person_box, settings, cam
             results.append(best_r)
     if not results:
         return None
+    time_params = _cross_cam_time_params(settings) if global_id_manager is not None else None
+    if time_params is not None:
+        kept_results = []
+        for r in results:
+            r["ctx"] = global_id_manager.handoff_context(r["pid"], camera_id, min_transit=time_params[0],
+                                                          max_transit=time_params[1])
+            _, veto, _ = _apply_time_context(0.0, r["ctx"])
+            if veto:
+                if settings.get("reid_diagnostics", "0") == "1":
+                    print(f"[BodyID] cam {camera_id}: {r['pid']} not considered - {veto}")
+                continue
+            kept_results.append(r)
+        results = kept_results
+        if not results:
+            return None
     results.sort(key=lambda r: r["fused"], reverse=True)
     best = results[0]
     need = float(threshold) + (0.0 if best["in_visit"] else DIRECT_ENTRY_EXTRA_THRESHOLD)
+    hand_note = ""
+    if time_params is not None:
+        need, _, hand_note = _apply_time_context(need, best.get("ctx"))
     if best["colour"] is None and live_upper is None and live_lower is None:
         need += NO_COLOUR_EXTRA_THRESHOLD   # clothing shape alone: two men in dark clothes look alike
     reason = ""
@@ -3711,6 +3797,7 @@ def identify_by_features(appearance, threshold, frame, person_box, settings, cam
             print(f"[BodyID] cam {camera_id}: best {best['pid']} ({'this visit' if best['in_visit'] else 'saved profile'}) "
                   f"clothing={f(best['app'])} colour={f(best['colour'])} shape={f(best['shape'])} pose={f(best['pose'])} "
                   f"-> score {best['fused']:.2f} / need {need:.2f}  {'OK' if not reason else 'NO: ' + reason}"
+                  + (f"  [{hand_note}]" if hand_note else "") +
                   f"  (live colours {live_upper or '?'}/{live_lower or '?'})")
     if reason:
         return None
@@ -3728,11 +3815,13 @@ def identify_by_features(appearance, threshold, frame, person_box, settings, cam
     floor_ = BODY_ONLY_BLOCKED_MIN_SCORE if str(row[1] or "").strip().lower() == "blocked" else BODY_ONLY_MIN_SCORE
     if best["fused"] < floor_:
         return None
-    # CANDIDATE, never Authorized / Blocked: clothes, colour, shape and pose can't prove WHO
-    # someone is (identity_state_manager.can_promote_to_authorized - only a face can). The
-    # registered status is kept alongside for display / diagnostics only.
-    return {"person_id": best["pid"], "name": row[0], "status": CANDIDATE_STATUS, "registered_status": row[1],
-            "similarity": best["fused"],
+    # CANDIDATE by default: clothes, colour, shape and pose can't prove WHO someone is (only a
+    # face can). It becomes "Authorized" only with strong, independent evidence (see
+    # _faceless_authorized_ok) - never Blocked, which raises alarms.
+    promote = _faceless_authorized_ok(settings, row[1], best, results, time_params is not None)
+    return {"person_id": best["pid"], "name": row[0], "status": "Authorized" if promote else CANDIDATE_STATUS,
+            "promoted": promote, "registered_status": row[1],
+            "similarity": best["fused"], "hand_off": hand_note,
             "direct_entry": not best["in_visit"], "fresh_visit": best["in_visit"] and best["pid"] in fresh}
 
 
@@ -4174,15 +4263,26 @@ def _save_access_snapshot(camera_id, track, frame):
     return ""
 
 
-def record_access_history(camera_id, camera_name, direction, track, frame=None):
-    """IN opens a visit row for the person; OUT closes that person's latest open visit."""
+def record_access_history(camera_id, camera_name, direction, track, frame=None, at=None, snapshot=None):
+    """IN opens a visit row for the person; OUT closes that person's latest open visit.
+
+    A Candidate (clothes/body say "probably Sasindu", face not confirmed) is recorded under that
+    person's ID, so IN as Candidate + OUT as Authorized (or the other way round) is ONE visit,
+    and the side that was only a Candidate is marked (in_candidate / out_candidate). A visit with
+    no face-confirmed side at all has person_type "Candidate" - never "Authorized".
+
+    at / snapshot: re-recording an earlier crossing (see relabel_access_crossings) at its own
+    time with its own photo. Returns the row id written (truthy) or False. The row is also
+    remembered on the track as track["_access_last"]."""
     direction = "IN" if direction == "IN" else "OUT"
     person_id = str(track.get("recognized_id") or "").strip()
     person_name = str(track.get("recognized_name") or "").strip()
     status = str(track.get("recognized_status") or "").strip().lower()
     known = bool(person_id) and person_name.lower() not in ("", "unknown", "none", "null")
-    now_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    snapshot = _save_access_snapshot(camera_id, track, frame)
+    candidate = known and status == "candidate"
+    now_text = at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if snapshot is None:
+        snapshot = _save_access_snapshot(camera_id, track, frame)
     db = None
     try:
         db = sqlite3.connect(DB_PATH, timeout=3)
@@ -4191,6 +4291,8 @@ def record_access_history(camera_id, camera_name, direction, track, frame=None):
                 person_type = "Blocked"
             elif status == "authorized":
                 person_type = "Authorized"
+            elif candidate:
+                person_type = "Candidate"
             else:
                 person_type = "Unknown"
             person_key = "P:" + person_id
@@ -4203,40 +4305,95 @@ def record_access_history(camera_id, camera_name, direction, track, frame=None):
         with ACCESS_HISTORY_LOCK:
             if direction == "IN":
                 # An older visit with no OUT means the exit was missed; stop showing it as "Inside".
+                # A Candidate IN never closes a FACE-CONFIRMED open visit: it may be someone else who
+                # only looks like that person, and the real person's visit must stay as it is.
                 db.execute("""UPDATE access_history SET status_note='no_exit'
-                              WHERE person_key=? AND in_time IS NOT NULL AND out_time IS NULL AND status_note=''""",
+                              WHERE person_key=? AND in_time IS NOT NULL AND out_time IS NULL AND status_note=''"""
+                           + (" AND person_type='Candidate'" if candidate else ""),
                            (person_key,))
-                db.execute("""INSERT INTO access_history(person_key,person_id,person_name,person_type,
-                              in_camera_id,in_camera_name,in_time,in_snapshot)
-                              VALUES(?,?,?,?,?,?,?,?)""",
+                row_id = db.execute("""INSERT INTO access_history(person_key,person_id,person_name,person_type,
+                              in_camera_id,in_camera_name,in_time,in_snapshot,in_candidate)
+                              VALUES(?,?,?,?,?,?,?,?,?)""",
                            (person_key, person_id, person_name, person_type,
-                            int(camera_id), camera_name or "", now_text, snapshot))
+                            int(camera_id), camera_name or "", now_text, snapshot, 1 if candidate else 0)).lastrowid
+                inserted = True
             else:
                 open_row = db.execute(
-                    """SELECT id FROM access_history
+                    """SELECT id, person_type FROM access_history
                        WHERE person_key=? AND in_time IS NOT NULL AND out_time IS NULL AND status_note=''
-                         AND in_time >= datetime(?, ?)
+                         AND in_time >= datetime(?, ?) AND in_time <= ?
                        ORDER BY in_time DESC, id DESC LIMIT 1""",
-                    (person_key, now_text, f"-{_access_setting_int(db, 'access_pair_hours', ACCESS_PAIR_WINDOW_HOURS, 1, 168)} hours")).fetchone()
+                    (person_key, now_text, f"-{_access_setting_int(db, 'access_pair_hours', ACCESS_PAIR_WINDOW_HOURS, 1, 168)} hours", now_text)).fetchone()
                 if open_row:
-                    db.execute("""UPDATE access_history SET out_camera_id=?, out_camera_name=?, out_time=?, out_snapshot=?
-                                  WHERE id=?""", (int(camera_id), camera_name or "", now_text, snapshot, open_row[0]))
+                    row_id, inserted = open_row[0], False
+                    # The face confirmed them on the way OUT after a Candidate IN: the visit becomes theirs
+                    # (Authorized / Blocked). A Candidate OUT never downgrades a face-confirmed IN.
+                    new_type = open_row[1] if (candidate or open_row[1] != "Candidate") else person_type
+                    db.execute("""UPDATE access_history SET out_camera_id=?, out_camera_name=?, out_time=?, out_snapshot=?,
+                                  out_candidate=?, person_type=? WHERE id=?""",
+                               (int(camera_id), camera_name or "", now_text, snapshot, 1 if candidate else 0,
+                                new_type, open_row[0]))
                 else:
                     # OUT with no matching IN (e.g. entered before the system started).
-                    db.execute("""INSERT INTO access_history(person_key,person_id,person_name,person_type,
-                                  out_camera_id,out_camera_name,out_time,out_snapshot)
-                                  VALUES(?,?,?,?,?,?,?,?)""",
+                    row_id = db.execute("""INSERT INTO access_history(person_key,person_id,person_name,person_type,
+                                  out_camera_id,out_camera_name,out_time,out_snapshot,out_candidate)
+                                  VALUES(?,?,?,?,?,?,?,?,?)""",
                                (person_key, person_id, person_name, person_type,
-                                int(camera_id), camera_name or "", now_text, snapshot))
+                                int(camera_id), camera_name or "", now_text, snapshot, 1 if candidate else 0)).lastrowid
+                    inserted = True
             db.commit()
-        print(f"[AccessHistory] Camera {camera_id}: {direction} {person_name} ({person_id})")
-        return True
+        print(f"[AccessHistory] Camera {camera_id}: {direction} {person_name} ({person_id})"
+              + (" as Candidate (face not confirmed)" if candidate else ""))
+        track["_access_last"] = {"id": row_id, "inserted": inserted, "direction": direction, "time": now_text,
+                                 "snapshot": snapshot, "key": person_key, "known": known}
+        return row_id
     except sqlite3.Error as exc:
         print(f"[AccessHistory] Database error: {exc}")
         return False
     finally:
         if db is not None:
             db.close()
+
+
+# A body track that crossed the IN / OUT line as Unknown and is named (face, or clothes =
+# Candidate) on the SAME track within this many seconds: that crossing is moved to the person.
+ACCESS_LATE_NAME_SECONDS = 25.0
+# A track named a moment ago that reads Unknown on the crossing frame (name flickered for a
+# frame or two): the crossing is still that person's - as Candidate.
+ACCESS_NAME_HOLD_SECONDS = 5.0
+
+
+def relabel_access_crossings(camera_id, camera_name, crossings, person_id, person_name):
+    """crossings: [{"id","direction","time","snapshot","key"}] that one body track wrote as Unknown.
+    The same track is now named, so they are re-recorded under that person at their own time and
+    with their own photo - always as CANDIDATE, because the name was not proven at the moment of
+    crossing (an Authorized visit still needs a face-confirmed IN or OUT). A row that was changed
+    since (e.g. an Unknown IN that this visitor's Unknown OUT already closed) is left alone.
+    Returns how many were moved."""
+    moved = 0
+    track = {"recognized_id": person_id, "recognized_name": person_name, "recognized_status": "Candidate"}
+    with ACCESS_HISTORY_LOCK:
+        for c in sorted(crossings, key=lambda c_: c_["time"]):
+            db = sqlite3.connect(DB_PATH, timeout=3)
+            try:
+                col, other = ("in_time", "out_time") if c["direction"] == "IN" else ("out_time", "in_time")
+                row = db.execute(f"SELECT person_key, {col}, {other} FROM access_history WHERE id=?",
+                                 (c["id"],)).fetchone()
+                if row is None or row[0] != c["key"] or row[1] != c["time"] or row[2] is not None:
+                    continue
+                db.execute("DELETE FROM access_history WHERE id=?", (c["id"],))
+                db.commit()
+            except sqlite3.Error as exc:
+                print(f"[AccessHistory] Could not move crossing {c.get('id')}: {exc}")
+                continue
+            finally:
+                db.close()
+            if record_access_history(camera_id, camera_name, c["direction"], track, at=c["time"], snapshot=c["snapshot"]):
+                moved += 1
+    if moved:
+        print(f"[AccessHistory] Camera {camera_id}: {moved} Unknown crossing(s) of one body track "
+              f"moved to {person_name} ({person_id}) as Candidate")
+    return moved
 
 
 def _timestamp_frame(frame):
@@ -5479,6 +5636,8 @@ def record_recognition_event(camera_id, camera_name, face, frame=None, frame_his
                                 if saved:
                                     _log_profile_saved_event(camera_id, camera_name, person_id, person_name, db=db,
                                                               label=PROFILE_SAVE_LABELS.get(saved, "Profile Saved"))
+                                # New / incomplete outfit: record a 20 s walk (front + back, near + far).
+                                maybe_start_auto_walk(camera_id, person_id, person_name, saved, db)
                 except Exception as ap_exc:
                     print(f"[AuthorizedReID] Could not update appearance profile for {person_id}: {ap_exc}")
             return event_id
@@ -5669,6 +5828,31 @@ def _one_box_per_person(items):
                 [bl["x1"], bl["y1"], bl["x2"], bl["y2"]], [bw["x1"], bw["y1"], bw["x2"], bw["y2"]]))
         out.append((it, "duplicate" if same else "other", w_))
     return out
+
+
+_TRACK_STATE_COLOURS = {   # BGR, debug overlay only
+    "confirmed": (60, 200, 60), "uncertain": (0, 215, 255), "occluded": (0, 140, 255),
+    "lost": (150, 150, 150), "recovered": (230, 200, 40)}
+
+
+def _draw_track_debug(frame, b, origin):
+    """Tracker debug overlay (Settings: Tracker Debug Overlay): state badge + match scores."""
+    d = b.get("dbg") or {}
+    state = str(b.get("track_state") or "")
+    parts = [state.upper()]
+    if d.get("conf"):
+        parts.append(f"c:{d['conf']}")
+    for key, name in (("iou", "iou"), ("md", "md"), ("sim", "sim")):
+        if d.get(key) is not None:
+            parts.append(f"{name}:{d[key]}")
+    parts.append(f"s:{b.get('score', 0):.2f}")
+    if d.get("lost_s"):
+        parts.append(f"lost:{d['lost_s']}s")
+    text = " ".join(parts)
+    x, y = int(origin[0]), int(origin[1])
+    (tw, th), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.4, 1)
+    cv2.rectangle(frame, (x, y), (x + tw + 6, y + th + base + 4), _TRACK_STATE_COLOURS.get(state, (90, 90, 90)), -1)
+    cv2.putText(frame, text, (x + 3, y + th + 1), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 0), 1, cv2.LINE_AA)
 
 
 def _draw_dashed_rect(frame, p1, p2, color, dash=8):
@@ -6314,6 +6498,9 @@ def _camera_worker_loop(worker):
                             if has_id:
                                 if matched_auth["person_id"] == tr.get("recognized_id"):
                                     fpairs.append((max(sim, matched_auth["similarity"]), ti, pi))
+                                    if (matched_auth.get("promoted")
+                                            and str(tr.get("recognized_status") or "").strip().lower() == "candidate"):
+                                        tr["recognized_status"] = "Authorized"   # strong evidence has built up since it was named
                             elif (matched_auth["person_id"] not in _cycle_claimed_ids
                                   and matched_auth["person_id"] not in tr.get("coexisted_with", ())):
                                 # BODY_REID_RETRY_SECONDS multi-frame consistency check: this
@@ -7376,18 +7563,28 @@ def _camera_worker_loop(worker):
                                 person_fps = 3.0
                             if now - last_people_at >= 1.0 / person_fps:
                                 last_people_at = now
-                                kalman_on = (body_tracker_mod is not None
-                                             and current_settings.get("tracker_engine", "legacy") == "kalman")
+                                engine = current_settings.get("tracker_engine", "legacy")
+                                if engine == "kalman2" and tracking_v2 is None:
+                                    engine = "kalman"   # tracking/ missing: fall back to the previous tracker
+                                kalman_on = body_tracker_mod is not None and engine in ("kalman", "kalman2")
                                 inv = 1.0 / scale
                                 if kalman_on:
-                                    trk_cfg = body_tracker_mod.TrackerConfig.from_settings(current_settings.get)
-                                    if body_trk is None:
-                                        body_trk = body_tracker_mod.BodyTracker(trk_cfg)
+                                    if engine == "kalman2":
+                                        trk_cfg = tracking_v2.TrackerV2Config.from_settings(current_settings.get)
+                                        trk_cls = tracking_v2.BodyTrackerV2
+                                    else:
+                                        trk_cfg = body_tracker_mod.TrackerConfig.from_settings(current_settings.get)
+                                        trk_cls = body_tracker_mod.BodyTracker
+                                    if body_trk is None or type(body_trk) is not trk_cls:
+                                        body_trk = trk_cls(trk_cfg)   # engine switched in Settings: start fresh
                                     else:
                                         body_trk.set_config(trk_cfg)
                                     # The tracker also gets LOW-score boxes (half-hidden people keep
                                     # their track); everything else still sees only the normal ones.
-                                    raw = detect_people(infer_frame, score_threshold=min(trk_cfg.low_thresh, PERSON_SCORE_THRESHOLD))
+                                    # kalman2 + "Crossing Detection": two people whose boxes overlap but
+                                    # whose segmentation masks do not are both kept (mask-aware NMS).
+                                    raw = detect_people(infer_frame, score_threshold=min(trk_cfg.low_thresh, PERSON_SCORE_THRESHOLD),
+                                                        mask_nms=(engine == "kalman2" and current_settings.get("trk_mask_nms", "0") == "1"))
                                     all_scaled = [_scale_person_box(p, inv) for p in raw]
                                     # Clothing embeddings (lazy, ~1 per person per second) let the
                                     # tracker keep a fast mover's ID and give a returning person
@@ -7704,19 +7901,45 @@ def _camera_worker_loop(worker):
 
                     def _body_line_crossing(it, mode):
                         """IN/OUT from the BODY box: counted whether or not the face is visible
-                        (back turned, head down). Identity = this box's final name; only a FACE-proven
-                        Authorized / Blocked name counts - a Candidate (clothes only) is Unknown here."""
+                        (back turned, head down). Identity = this box's final name: a FACE-proven Authorized /
+                        Blocked name, or a Candidate (clothes only) - recorded under the suggested person
+                        but marked as Candidate, and never counted as an Authorized visit on its own."""
                         b_ = it["b"]
                         if b_["predicted"] or not line_counting_active():
                             return
                         bc = body_cross.get(b_["track_id"])
                         if bc is None or bc.get("_trk") is not body_trk:
                             bc = body_cross[b_["track_id"]] = {"_trk": body_trk}
-                        named = mode == "keep" and it["pid"] and it["status"] in ("authorized", "blocked")
-                        bc.update(recognized_id=it["pid"] if named else "",
-                                  recognized_name=it["name"] if named else "Unknown",
-                                  recognized_status=it["status"].capitalize() if named else "Unknown",
-                                  x1=b_["x1"], y1=b_["y1"], x2=b_["x2"], y2=b_["y2"], _seen=time.monotonic())
+                        # A Candidate (clothes only) crosses under the suggested person's ID with status
+                        # "Candidate": Access History pairs it with their face-confirmed IN / OUT and marks it.
+                        named = mode == "keep" and it["pid"] and it["status"] in ("authorized", "blocked", "candidate")
+                        now_bc = time.monotonic()
+                        n_id, n_name, n_status = ((it["pid"], it["name"], it["status"].capitalize()) if named
+                                                  else ("", "Unknown", "Unknown"))
+                        if not named and mode == "keep" and (it.get("ucode") or it.get("face_emb") is not None):
+                            # A FACE on this track said "stranger": its Unknown crossings stay Unknown, even
+                            # if clothes later suggest a registered person (two people can dress alike).
+                            bc["_stranger"] = True
+                            bc.pop("_late_rows", None)
+                            bc.pop("_named", None)
+                        if named and bc.get("_stranger"):
+                            bc.pop("_late_rows", None)
+                        if named:
+                            bc["_named"] = (it["pid"], it["name"], now_bc)
+                            # This same track crossed as Unknown a moment ago (the name came late):
+                            # that crossing is this person's - moved to them as Candidate.
+                            late_ = [c_ for c_ in bc.pop("_late_rows", []) if now_bc - c_["t"] <= ACCESS_LATE_NAME_SECONDS]
+                            if late_ and current_settings.get("access_history", "0") == "1":
+                                try:
+                                    relabel_access_crossings(camera_id, camera["name"], late_, it["pid"], it["name"])
+                                except Exception as rl_exc:
+                                    print(f"[AccessHistory] Late naming failed: {rl_exc}")
+                        elif mode == "keep" and bc.get("_named") and now_bc - bc["_named"][2] <= ACCESS_NAME_HOLD_SECONDS:
+                            # Named a moment ago, Unknown on this frame only: still them - but as Candidate.
+                            n_id, n_name, n_status = bc["_named"][0], bc["_named"][1], "Candidate"
+                            named = True
+                        bc.update(recognized_id=n_id, recognized_name=n_name, recognized_status=n_status,
+                                  x1=b_["x1"], y1=b_["y1"], x2=b_["x2"], y2=b_["y2"], _seen=now_bc)
                         if not named:
                             # Unknown: keep the U-code / face vector the FACE gave this person (when seen), so
                             # Access History pairs IN and OUT to one visitor; else the body track keeps its own code.
@@ -7729,15 +7952,23 @@ def _camera_worker_loop(worker):
                         pt = ((b_["x1"] + b_["x2"]) / 2.0, (b_["y1"] + b_["y2"]) / 2.0)
                         prev, bc["_pt"] = bc.get("_pt"), pt
                         if prev is not None:
+                            last_before = bc.get("_access_last")
                             try:
                                 process_line_crossing(bc, prev, pt)
                             except Exception as line_exc:
                                 print(f"[LineCount] Body crossing check failed: {line_exc}")
+                            acc_ = bc.get("_access_last")
+                            if (acc_ is not None and acc_ is not last_before and acc_["inserted"] and not acc_["known"]
+                                    and not bc.get("_stranger")):
+                                # Crossed as Unknown: kept so a name that arrives later on this
+                                # same track can still claim it (see relabel_access_crossings).
+                                bc.setdefault("_late_rows", []).append(dict(acc_, t=now_bc))
 
                     if body_trk is not None and current_settings.get("person_boxes", "1") == "1":
                         body_view = body_trk.boxes_at(time.monotonic())
                         rec_on = current_settings.get("face_recognition", "1") == "1"
                         settings_diag_on = current_settings.get("reid_diagnostics", "0") == "1"
+                        trk_debug_on = current_settings.get("trk_debug", "0") == "1"
                         links = _link_identity_to_bodies(smoothed_faces, body_view)
                         linked_body = {j: i for i, j in links.items()}
                         fh_, fw_ = frame.shape[:2]
@@ -7903,6 +8134,12 @@ def _camera_worker_loop(worker):
                             st_ = str((src_ or {}).get("recognized_status") or "").strip().lower()
                             if st_ in ("", "unknown", "not found"):
                                 pid_ = ""
+                            if (pid_ and st_ in ("authorized", "blocked") and not b["predicted"]
+                                    and global_id_manager is not None
+                                    and ((i is not None and face_fresh) or kept is not None)):
+                                # Present HERE now with a name a FACE gave (fresh or held). Never a Candidate:
+                                # a clothes-only match must not vouch for itself on the next camera.
+                                global_id_manager.note_presence(pid_, camera_id)
                             prio_ = ((3 if (i is not None and face_fresh and st_ != "candidate") else
                                       2 if kept is not None else 1),
                                      float(kept.get("verified_t", 0.0)) if kept is not None else now_id,
@@ -7933,14 +8170,16 @@ def _camera_worker_loop(worker):
                             _faceless_body_event(it, mode)
                             b, p1, p2, color = it["b"], it["p1"], it["p2"], it["color"]
                             label = f"{it['label']}  #{b['track_id']}" if it["label"] else f"#{b['track_id']}"
-                            if b["predicted"] and b["since_update"] > 0.5:
-                                _draw_dashed_rect(frame, p1, p2, color)   # detector hasn't seen them for a while
+                            if b["predicted"] and (b["since_update"] > 0.5 or b.get("track_state") == "occluded"):
+                                _draw_dashed_rect(frame, p1, p2, color)   # hidden behind someone / not seen for a while
                             else:
                                 cv2.rectangle(frame, p1, p2, color, it["thick"], cv2.LINE_AA)
                             (tw, th), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
                             cv2.rectangle(frame, p1, (p1[0] + tw + 8, p1[1] + th + base + 6), color, -1)
                             cv2.putText(frame, label, (p1[0] + 4, p1[1] + th + 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                                         (255, 255, 255), 1, cv2.LINE_AA)
+                            if trk_debug_on and b.get("track_state"):
+                                _draw_track_debug(frame, b, (p1[0], p1[1] + th + base + 8))
                         live_ids = {b_["track_id"] for b_ in body_view}
                         cross_state["body"] = True
                         for k_ in [k_ for k_, v_ in body_cross.items()
@@ -8802,6 +9041,8 @@ def update_settings():
     "trk_max_lost_seconds": request.form.get("trk_max_lost_seconds", "3"),
     "trk_min_hits": request.form.get("trk_min_hits", "2"),
     "trk_smooth_tau": request.form.get("trk_smooth_tau", "0.06"),
+    "trk_debug": "1" if request.form.get("trk_debug") == "1" else "0",
+    "trk_mask_nms": "1" if request.form.get("trk_mask_nms") == "1" else "0",
 }
 
 # Alarm setting එක මේ form එකෙන් වෙනස් නොකරන්න.
@@ -9490,7 +9731,7 @@ def _access_filters(args=None):
         params += [int(camera), int(camera)]
     base_where, base_params = list(where), list(params)   # stats ignore status/type filters
     ptype = (args.get("ptype") or "").strip().lower()
-    if ptype in ("authorized", "blocked", "unknown"):
+    if ptype in ("authorized", "blocked", "unknown", "candidate"):
         where.append("lower(a.person_type)=?")
         params.append(ptype)
     status = (args.get("status") or "").strip().lower()
@@ -9542,6 +9783,9 @@ def _access_row_dict(r):
         "id": r["id"], "person_id": r["person_id"], "person_name": r["person_name"],
         "person_type": r["person_type"], "camera": camera or "—",
         "in_time": r["in_time"] or "", "out_time": r["out_time"] or "",
+        # The side recognised only as a Candidate (clothes/body, face not confirmed) - shown on the page.
+        "in_candidate": bool(r["in_candidate"]) if "in_candidate" in r.keys() else False,
+        "out_candidate": bool(r["out_candidate"]) if "out_candidate" in r.keys() else False,
         "duration_seconds": duration, "duration": _format_duration(duration),
         "status": status,
         "snapshot_url": url_for("static", filename=snapshot) if snapshot else None,
@@ -9579,6 +9823,92 @@ def global_persons_page():
         LIMIT 200
     """).fetchall()
     return render_template("global_persons.html", user=g.user, rows=[dict(r) for r in rows])
+
+
+CROSS_CAMERA_PERIODS = {"1": 1, "6": 6, "24": 24, "168": 168}   # hours offered on the page
+
+
+def _cross_camera_moves(db, hours=24, kind="", limit=300, settings=None, include_later=False):
+    """Camera-to-camera moves, newest first: every time an identity (registered / U-code / B-code)
+    was seen on a DIFFERENT camera than its previous sighting, built from global_person_sightings.
+    verdict: "too_fast" (less than the minimum walk between cameras - suspicious), "hand_off" (a
+    plausible walk) or "later" (longer than the 'just came from there' window - hidden unless
+    include_later, because it is usually a new visit, not a walk between two cameras)."""
+    mn, mx = _cross_cam_time_params(settings or {}) or (CROSS_CAM_MIN_TRANSIT_DEFAULT, CROSS_CAM_MAX_TRANSIT_DEFAULT)
+    hours = hours if hours in CROSS_CAMERA_PERIODS.values() else 24
+    rows = db.execute("""
+        WITH s AS (
+          SELECT id, global_id, kind, label, camera_id, camera_name, seen_at,
+                 LAG(camera_id)   OVER w AS prev_cam,
+                 LAG(camera_name) OVER w AS prev_name,
+                 LAG(seen_at)     OVER w AS prev_at
+          FROM global_person_sightings
+          WHERE seen_at >= datetime('now', ?)
+          WINDOW w AS (PARTITION BY global_id ORDER BY seen_at, id))
+        SELECT s.*, p.name AS reg_name, p.status AS reg_status, c1.name AS cam_to, c0.name AS cam_from,
+               CAST(strftime('%s', s.seen_at) AS INTEGER) - CAST(strftime('%s', s.prev_at) AS INTEGER) AS gap,
+               datetime(s.seen_at, 'localtime') AS local_time
+        FROM s
+        LEFT JOIN people p ON p.person_id = s.global_id
+        LEFT JOIN cameras c1 ON c1.id = s.camera_id
+        LEFT JOIN cameras c0 ON c0.id = s.prev_cam
+        WHERE s.prev_cam IS NOT NULL AND s.camera_id IS NOT NULL AND s.prev_cam != s.camera_id
+        ORDER BY s.seen_at DESC, s.id DESC""", (f"-{int(hours)} hours",)).fetchall()
+    out = []
+    for r in rows:
+        gap = int(r["gap"] or 0)
+        if gap > 3600:
+            continue   # a new visit, not a walk between two cameras
+        k = str(r["kind"] or "unknown").lower()
+        if kind and k != kind:
+            continue
+        if gap > mx and not include_later:
+            continue
+        if k == "known":
+            status = str(r["reg_status"] or "Registered")
+            name = r["reg_name"] or r["label"] or r["global_id"]
+        else:
+            status = "Unknown"
+            name = "Unknown visitor" if k == "unknown" else "Unknown (no face seen)"
+        out.append({
+            "time": r["local_time"], "person_id": r["global_id"], "name": name, "kind": k, "status": status,
+            "from_camera": r["cam_from"] or r["prev_name"] or f"Camera {r['prev_cam']}",
+            "to_camera": r["cam_to"] or r["camera_name"] or f"Camera {r['camera_id']}",
+            "gap_seconds": gap, "gap": _format_duration(gap) if gap >= 1 else "< 1 s",
+            "verdict": "too_fast" if gap < mn else ("hand_off" if gap <= mx else "later")})
+        if len(out) >= limit:
+            break
+    return out
+
+
+@app.route("/cross-camera")
+@login_required
+def cross_camera_page():
+    """Cross-Camera page (left sidebar, admin and user): who moved between cameras and how long it took."""
+    return render_template("cross_camera.html", user=g.user, is_admin=acting_role() == "admin",
+                           settings=get_settings(), active="cross")
+
+
+@app.route("/api/cross-camera")
+@login_required
+def api_cross_camera():
+    period = request.args.get("hours", "24")
+    kind = request.args.get("type", "").lower()
+    kind = kind if kind in ("known", "unknown", "body") else ""
+    settings = get_settings()
+    moves = _cross_camera_moves(get_db(), CROSS_CAMERA_PERIODS.get(period, 24), kind, 300, settings,
+                                include_later=request.args.get("later") == "1")
+    routes = {}
+    for m in moves:
+        key = f"{m['from_camera']} → {m['to_camera']}"
+        routes[key] = routes.get(key, 0) + 1
+    top = max(routes.items(), key=lambda kv: kv[1]) if routes else None
+    mn, mx = _cross_cam_time_params(settings) or (CROSS_CAM_MIN_TRANSIT_DEFAULT, CROSS_CAM_MAX_TRANSIT_DEFAULT)
+    return jsonify(ok=True, moves=moves, min_transit=mn, max_transit=mx,
+                   stats={"total": len(moves),
+                          "hand_offs": sum(1 for m in moves if m["verdict"] == "hand_off"),
+                          "too_fast": sum(1 for m in moves if m["verdict"] == "too_fast"),
+                          "top_route": top[0] if top else "", "top_route_count": top[1] if top else 0})
 
 
 @app.route("/admin/global-persons/clear", methods=["POST"])
@@ -9628,7 +9958,7 @@ def api_access_history():
     db = get_db()
     s = db.execute(f"""SELECT
             SUM(CASE WHEN a.person_type='Authorized' AND a.in_time IS NOT NULL THEN 1 ELSE 0 END),
-            SUM(CASE WHEN a.person_type='Unknown' AND a.in_time IS NOT NULL THEN 1 ELSE 0 END),
+            SUM(CASE WHEN a.person_type IN ('Unknown', 'Candidate') AND a.in_time IS NOT NULL THEN 1 ELSE 0 END),   -- not face-confirmed
             SUM(CASE WHEN a.person_type='Blocked' AND a.in_time IS NOT NULL THEN 1 ELSE 0 END),
             SUM(CASE WHEN a.in_time IS NOT NULL AND a.out_time IS NULL AND a.status_note='' THEN 1 ELSE 0 END),
             COUNT(*)
@@ -9893,11 +10223,13 @@ def export_access_history():
                             f["params"]).fetchall()
     out = io.StringIO()
     writer = csv.writer(out)
-    writer.writerow(["Person ID", "Name", "Person Type", "Camera", "IN Time", "OUT Time", "Duration", "Status"])
+    writer.writerow(["Person ID", "Name", "Person Type", "Camera", "IN Time", "OUT Time", "Duration", "Status",
+                     "IN as Candidate", "OUT as Candidate"])
     for r in rows:
         d = _access_row_dict(r)
         writer.writerow([d["person_id"], d["person_name"], d["person_type"], d["camera"],
-                         d["in_time"], d["out_time"], d["duration"], d["status"]])
+                         d["in_time"], d["out_time"], d["duration"], d["status"],
+                         "Yes" if d["in_candidate"] else "", "Yes" if d["out_candidate"] else ""])
     filename = f"access_history_{f['from']}_to_{f['to']}.csv"
     return Response("﻿" + out.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition": f'attachment; filename="{filename}"'})
@@ -10160,6 +10492,48 @@ def toggle_training_data_collection():
         "training_data_collection",
         "Collecting labelled Re-ID samples of registered people while their face confirms them.",
         "Training-data collection stopped (samples already saved are kept).")
+
+
+@app.route("/admin/tracking/cross-camera-time/toggle", methods=["POST"])
+@admin_required
+def toggle_cross_cam_time_check():
+    return _toggle_setting(
+        "cross_cam_time_check",
+        "Camera-to-camera walking time is now checked for faceless matches.",
+        "Camera-to-camera walking time is no longer checked.")
+
+
+@app.route("/admin/tracking/faceless-authorized/toggle", methods=["POST"])
+@admin_required
+def toggle_faceless_authorized():
+    return _toggle_setting(
+        "faceless_authorized",
+        "A registered Authorized person is shown as Authorized (not Candidate) when their face is hidden, "
+        "but only with very strong clothes/colour evidence AND a recent face sighting.",
+        "A person whose face is hidden is always shown as Candidate until their face confirms them.")
+
+
+@app.route("/admin/tracking/cross-camera-time", methods=["POST"])
+@admin_required
+def set_cross_cam_time():
+    """min = seconds below which a person can't have moved between two cameras (0 = the cameras
+    overlap); max = how long after leaving one camera they still count as 'just came from there'."""
+    payload = request.get_json(silent=True) or {}
+    key, value = str(payload.get("key", "")), str(payload.get("value", ""))
+    allowed = {"cross_cam_min_transit": ("0", "3", "10"), "cross_cam_max_transit": ("60", "180", "300", "600")}
+    if key not in allowed or value not in allowed[key]:
+        return jsonify(ok=False, message="Invalid value."), 400
+    save_settings({key: value})
+    return jsonify(ok=True, key=key, value=value, message="Saved.")
+
+
+@app.route("/admin/tracking/auto-walk/toggle", methods=["POST"])
+@admin_required
+def toggle_auto_walk_capture():
+    return _toggle_setting(
+        "auto_walk_capture",
+        "A new outfit is recorded automatically for 20 s (front + back, near + far).",
+        "Automatic outfit walk recording is OFF (outfits are still saved from single face-confirmed samples).")
 
 
 @app.route("/admin/tracking/reid-dataset/report")
@@ -11237,8 +11611,10 @@ def _save_walk_dataset(person_id, dataset, meta):
     return counts
 
 
-def _video_enroll_save(person_id, res):
-    """REPLACE each successful branch's row for person_id. Returns list of saved branch names."""
+def _video_enroll_save(person_id, res, keep_existing=False):
+    """REPLACE each successful branch's row for person_id. Returns list of saved branch names.
+    keep_existing (automatic walk): when this walk is the SAME outfit as the current one but
+    did not see the back, or did not cover near and far, the views already saved are kept."""
     saved = []
     db = sqlite3.connect(DB_PATH, timeout=5)
     try:
@@ -11250,21 +11626,34 @@ def _video_enroll_save(person_id, res):
             # BACK view is saved as the alt view; with no back view, no alt (the old
             # one belonged to another outfit).
             import numpy as np
-            cur = db.execute("SELECT appearance_embedding FROM authorized_appearance WHERE person_id=?",
-                             (person_id,)).fetchone()
+            cur = db.execute("SELECT appearance_embedding, appearance_embedding_alt, back_upper, back_lower "
+                             "FROM authorized_appearance WHERE person_id=?", (person_id,)).fetchone()
+            same_outfit = False
             if cur is not None and cur[0] and cross_cam_reid is not None:
                 cur_vec = _norm_vec(np.frombuffer(cur[0], dtype=np.float32))
                 if cur_vec is not None and cross_cam_reid.cosine(cur_vec, a["vector"]) < AUTHORIZED_PROFILE_SAME_OUTFIT_THRESHOLD:
                     _archive_current_outfit(db, person_id)
+                else:
+                    same_outfit = cur_vec is not None
             alt_bytes = a["alt"].tobytes() if a.get("alt") is not None else None
+            kept_back = keep_existing and same_outfit and alt_bytes is None and cur[1] is not None
+            if kept_back:
+                alt_bytes = cur[1]   # this walk saw no back view: keep the one this outfit already has
             _write_current_outfit(db, person_id, a["vector"].tobytes(), alt_bytes, a["upper"], a["lower"],
                                   a.get("snapshot"), samples=a["samples"],
                                   upper_hexes=a.get("upper_hexes"), lower_hexes=a.get("lower_hexes"))
-            if alt_bytes is not None:   # the walk's BACK view also gets its own colours
+            if kept_back:
+                db.execute("UPDATE authorized_appearance SET back_upper=?, back_lower=? WHERE person_id=?",
+                           (cur[2], cur[3], person_id))
+            elif alt_bytes is not None:   # the walk's BACK view also gets its own colours
                 db.execute("UPDATE authorized_appearance SET back_upper=?, back_lower=? WHERE person_id=?",
                            (a.get("back_upper"), a.get("back_lower"), person_id))
             bands = a.get("bands")
-            if bands:
+            if not bands and keep_existing and same_outfit:
+                bands = "keep"   # no near/far split this time: the outfit's saved near/far views stay
+            if bands == "keep":
+                pass
+            elif bands:
                 blob = lambda v: v.astype(np.float32).tobytes() if v is not None else None
                 db.execute(
                     """INSERT INTO authorized_band_profiles(person_id, split, near_front, near_back, far_front,
@@ -11366,7 +11755,10 @@ def _wait_face_lock(job, worker, person_id):
     return track_id
 
 
-def _video_enroll_run(job, worker, person_id, camera_id):
+def _video_enroll_run(job, worker, person_id, camera_id, auto=False, person_name="", camera_name=""):
+    """auto=True: started by the system itself for a new / incomplete outfit (see
+    maybe_start_auto_walk) - saved only with enough clean samples, keeps the outfit's
+    existing back / near-far views when this walk missed them, and logs an event."""
     samples = []
     try:
         # ---- 1. wait for the face in the detection area --------------------------
@@ -11438,6 +11830,9 @@ def _video_enroll_run(job, worker, person_id, camera_id):
             job["frames"] = len(samples)
             job["views"] = dict(views)
         job["elapsed"] = VIDEO_ENROLL_SECONDS
+        if auto and len(samples) < AUTO_WALK_MIN_SAMPLES:
+            raise RuntimeError(f"only {len(samples)} clean samples in {VIDEO_ENROLL_SECONDS}s (need "
+                               f"{AUTO_WALK_MIN_SAMPLES}) - the saved outfit is left as it is")
         if not samples:
             raise RuntimeError("lost the tracked person for the whole 20s - stay inside the camera view "
                                "and away from other people while walking")
@@ -11447,7 +11842,7 @@ def _video_enroll_run(job, worker, person_id, camera_id):
         res = _video_enroll_analyze(samples, camera_id)
         samples.clear()  # release memory before the DB work
         job["views"] = res["views"]
-        saved = _video_enroll_save(person_id, res)
+        saved = _video_enroll_save(person_id, res, keep_existing=auto)
         dataset_counts = {}
         if saved:
             try:
@@ -11487,8 +11882,14 @@ def _video_enroll_run(job, worker, person_id, camera_id):
         else:
             job["state"] = "error"
             job["message"] = "Nothing saved - every branch was skipped."
+        if auto and "appearance" in saved:
+            a_ = res["appearance"]
+            label_ = ("Outfit Walk Saved (front + back" if a_.get("alt") is not None else "Outfit Walk Saved (front only")
+            label_ += ", near + far)" if a_.get("bands") else ")"
+            _log_profile_saved_event(camera_id, camera_name, person_id, person_name or person_id,
+                                     label=label_, match_source="profile_saved")
         try:  # logging must never turn a successful save into "Failed"
-            print(f"[WalkEnroll] {person_id} camera {camera_id}: {job['summary']}")
+            print(f"[WalkEnroll] {'AUTO ' if auto else ''}{person_id} camera {camera_id}: {job['summary']}")
         except Exception:
             pass
     except Exception as exc:
@@ -11498,6 +11899,88 @@ def _video_enroll_run(job, worker, person_id, camera_id):
     finally:
         samples.clear()
         job["finished_at"] = time.time()
+
+
+# ---- Automatic outfit walk (Settings -> Tracking -> "Record New Outfit Automatically") ----
+# A face-confirmed, full-body sample of a registered person who is in a NEW outfit - or whose
+# current outfit was saved from one sample only (no back view / no near-far views) - starts
+# the same 20 s walk recording as "Record & Save Profile": the face-locked body track is
+# followed and the outfit is saved from front + back and near + far, so the person is still
+# matched with their back turned or far away (going in and out through the door).
+AUTO_WALK_MIN_SAMPLES = 12        # clean samples (of ~80 in 20 s) needed to save anything
+AUTO_WALK_RETRY_SECONDS = 300     # the same person: at most one automatic walk per 5 minutes...
+AUTO_WALK_NEW_OUTFIT_RETRY = 60   # ...or per minute when the outfit just changed
+AUTO_WALK_MAX_TRIES = 4           # per outfit when views are still missing; a new outfit resets it
+_AUTO_WALK_STATE = {}             # person_id -> {"t": monotonic of last start, "tries": n}
+_AUTO_WALK_LOCK = _threading.Lock()
+
+
+def _outfit_missing_views(db, person_id):
+    """Views the person's CURRENT saved outfit lacks (["back view", "near/far views"]),
+    or None when nothing is saved yet."""
+    row = db.execute("SELECT appearance_embedding, appearance_embedding_alt FROM authorized_appearance "
+                     "WHERE person_id=?", (person_id,)).fetchone()
+    if row is None or not row[0]:
+        return None
+    missing = []
+    if row[1] is None:
+        missing.append("back view")
+    if db.execute("SELECT 1 FROM authorized_band_profiles WHERE person_id=?", (person_id,)).fetchone() is None:
+        missing.append("near/far views")
+    return missing
+
+
+def maybe_start_auto_walk(camera_id, person_id, person_name, saved_result, db):
+    """Called on a CLEAN face-confirmed sample (full body, not crowded, in the detection area).
+    Starts a background 20 s walk recording when the outfit is new or incomplete. Returns True
+    when one was started. Never raises."""
+    try:
+        person_id = str(person_id or "").strip()
+        if not person_id or effective_setting(db, camera_id, "auto_walk_capture", "1") != "1":
+            return False
+        new_outfit = saved_result in ("first", "new_outfit", "switched")
+        now = time.monotonic()
+        with _AUTO_WALK_LOCK:
+            st = _AUTO_WALK_STATE.get(person_id)
+            if st is not None:
+                if new_outfit:
+                    st["tries"] = 0
+                wait = AUTO_WALK_NEW_OUTFIT_RETRY if new_outfit else AUTO_WALK_RETRY_SECONDS
+                if now - st["t"] < wait or st["tries"] >= AUTO_WALK_MAX_TRIES:
+                    return False
+        missing = _outfit_missing_views(db, person_id)
+        if not new_outfit and not missing:
+            return False   # this outfit already has its back and near/far views
+        with CAMERA_WORKERS_LOCK:
+            worker = CAMERA_WORKERS.get(int(camera_id))
+        if worker is None or worker.stop_event.is_set() or _fresh_track_snapshot(worker) is None:
+            return False   # no live body tracks on this camera (body tracker off)
+        row = db.execute("SELECT id FROM people WHERE person_id=?", (person_id,)).fetchone()
+        if row is None:
+            return False
+        pk = int(row[0])
+        with _VIDEO_ENROLL_LOCK:
+            if any(j["state"] in _VIDEO_ENROLL_ACTIVE for j in _VIDEO_ENROLL_JOBS.values()):
+                return False   # one recording at a time (manual or automatic)
+            job = {"state": "waiting_face", "elapsed": 0, "duration": VIDEO_ENROLL_SECONDS, "frames": 0,
+                   "summary": "", "branches": {}, "message": "", "camera_id": int(camera_id),
+                   "wait_left": VIDEO_ENROLL_FACE_WAIT, "track_id": None,
+                   "views": {"front": 0, "back": 0, "side": 0}, "skipped": {},
+                   "started_at": time.time(), "auto": True}
+            _VIDEO_ENROLL_JOBS[pk] = job
+        with _AUTO_WALK_LOCK:
+            st = _AUTO_WALK_STATE.setdefault(person_id, {"t": 0.0, "tries": 0})
+            st["t"], st["tries"] = now, st["tries"] + 1
+        why = "new outfit" if new_outfit else "outfit has no " + " / ".join(missing)
+        print(f"[WalkEnroll] AUTO {person_id} camera {camera_id}: recording 20 s walk ({why})")
+        _threading.Thread(target=_video_enroll_run,
+                          args=(job, worker, person_id, int(camera_id)),
+                          kwargs={"auto": True, "person_name": person_name or "", "camera_name": worker.name},
+                          name=f"AutoWalk-{pk}", daemon=True).start()
+        return True
+    except Exception as exc:
+        print(f"[WalkEnroll] Automatic walk not started for {person_id}: {exc}")
+        return False
 
 
 # ---- Capture Front View / Capture Back View (buttons next to Record & Save Profile) ----

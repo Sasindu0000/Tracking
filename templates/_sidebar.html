@@ -1,4 +1,4 @@
-{# Shared left sidebar. Context: active = dashboard|live|people|events|videos|access|ai|settings|profile; optional nav_role. #}
+{# Shared left sidebar. Context: active = dashboard|live|people|events|videos|access|cross|ai|settings|profile; optional nav_role. #}
 {% set _role = nav_role if nav_role is defined else (view_role if view_role is defined else 'user') %}
 {% set _active = active if active is defined else '' %}
 {% macro icon(name) -%}
@@ -10,6 +10,7 @@
 {%- elif name == 'access' -%}<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1"/><path d="M9 10h6M9 14h6M9 18h4"/>
 {%- elif name == 'settings' -%}<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>
 {%- elif name == 'live' -%}<rect x="3" y="6.5" width="13" height="11" rx="2"/><path d="M16 11l5-3v8l-5-3z"/>
+{%- elif name == 'cross' -%}<path d="M4 8h13"/><path d="M13 4l4 4-4 4"/><path d="M20 16H7"/><path d="M11 12l-4 4 4 4"/>
 {%- elif name == 'outfit' -%}<path d="M8 3L3 6l2 4 3-1v12h8V9l3 1 2-4-5-3c-.6 1.5-2.1 2.5-4 2.5S8.6 4.5 8 3z"/>
 {%- elif name == 'profile' -%}<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7"/>
 {%- elif name == 'ai' -%}<path d="M12 3l1.8 4.6L18 9.4l-4.2 1.8L12 16l-1.8-4.8L6 9.4l4.2-1.8z"/><path d="M19 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/><path d="M5 16l.6 1.4L7 18l-1.4.6L5 20l-.6-1.4L3 18l1.4-.6z"/>
@@ -24,6 +25,7 @@
   <a class="ss-nav {{ 'active' if _active == 'events' }}" href="{{ url_for('events') }}">{{ icon('logs') }}<span class="ss-nav-label">Event Logs</span></a>
   <a class="ss-nav {{ 'active' if _active == 'videos' }}" href="{{ url_for('event_videos') }}">{{ icon('video') }}<span class="ss-nav-label">Event Videos</span></a>
   <a class="ss-nav {{ 'active' if _active == 'access' }}" href="{{ url_for('access_history_page') }}">{{ icon('access') }}<span class="ss-nav-label">Access History</span></a>
+  <a class="ss-nav {{ 'active' if _active == 'cross' }}" href="{{ url_for('cross_camera_page') }}">{{ icon('cross') }}<span class="ss-nav-label">Cross-Camera</span></a>
   <div class="ss-nav-group">System</div>
   <a class="ss-nav {{ 'active' if _active == 'profiles' }}" href="{{ url_for('saved_profiles_page') }}">{{ icon('outfit') }}<span class="ss-nav-label">Saved Profiles</span></a>
   <a class="ss-nav {{ 'active' if _active == 'settings' }}" data-nav="settings" href="{{ url_for('admin_settings') }}#cameras">{{ icon('settings') }}<span class="ss-nav-label">System Settings</span></a>
@@ -36,6 +38,7 @@
   <a class="ss-nav {{ 'active' if _active == 'events' }}" href="{{ url_for('events') }}">{{ icon('logs') }}<span class="ss-nav-label">Events</span></a>
   <a class="ss-nav {{ 'active' if _active == 'videos' }}" href="{{ url_for('event_videos') }}">{{ icon('video') }}<span class="ss-nav-label">Event Videos</span></a>
   <a class="ss-nav {{ 'active' if _active == 'access' }}" href="{{ url_for('access_history_page') }}">{{ icon('access') }}<span class="ss-nav-label">Access History</span></a>
+  <a class="ss-nav {{ 'active' if _active == 'cross' }}" href="{{ url_for('cross_camera_page') }}">{{ icon('cross') }}<span class="ss-nav-label">Cross-Camera</span></a>
   <div class="ss-nav-group">Account</div>
   <a class="ss-nav {{ 'active' if _active == 'profile' }}" href="{{ url_for('profile') }}">{{ icon('profile') }}<span class="ss-nav-label">My Profile</span></a>
   {% endif %}

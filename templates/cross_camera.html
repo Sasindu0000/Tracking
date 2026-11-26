@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ initial_theme|default('light') }}">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Security | Cross-Camera</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<style>
+.page-head{display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap;margin-bottom:18px}
+.page-head h1{margin:0;font-size:28px;letter-spacing:-.01em}
+.page-head p{margin:5px 0 0;color:var(--muted);font-size:15px;max-width:760px}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin-bottom:18px}
+.stat{padding:16px 18px;border-radius:14px;background:var(--surface);border:1.5px solid var(--line);min-width:0}
+.stat small{display:block;font-size:14px;font-weight:600;color:var(--muted)}
+.stat b{display:block;font-size:30px;line-height:1.15;margin-top:4px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.stat b.route{font-size:18px;line-height:1.3}
+.stat.green b{color:var(--green)}.stat.red b{color:var(--red)}.stat.blue b{color:var(--blue)}.stat.purple b{color:var(--purple)}
+.filters{display:grid;grid-template-columns:minmax(220px,1.4fr) repeat(2,minmax(150px,.7fr)) auto;gap:12px;margin-bottom:16px}
+.filters select,.filters input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--text);font:inherit}
+.note{padding:11px 14px;border-radius:10px;font-size:13px;margin-bottom:14px;border:1px solid var(--line);background:var(--surface);color:var(--muted)}
+.table-wrap{overflow-x:auto}
+table.cc{width:100%;border-collapse:collapse;font-size:14px}
+table.cc th,table.cc td{padding:11px 12px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+table.cc th{color:var(--muted);font-weight:600;font-size:13px}
+table.cc tbody tr:hover{background:var(--row-hover)}
+.who b{display:block}.who small{color:var(--muted)}
+.mv{display:inline-flex;align-items:center;gap:8px}
+.mv .arrow{color:var(--muted)}
+.chip{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;background:var(--chip-gray-bg);color:var(--chip-gray)}
+.chip.authorized,.chip.hand_off{background:var(--green-soft);color:var(--green)}
+.chip.blocked,.chip.too_fast{background:var(--red-soft);color:var(--red)}
+.chip.unknown{background:var(--amber-soft);color:var(--amber)}
+.chip.later{background:var(--chip-gray-bg);color:var(--chip-gray)}
+.empty{padding:50px 20px;text-align:center;color:var(--muted)}
+@media(max-width:1100px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.filters{grid-template-columns:1fr 1fr}}
+@media(max-width:640px){.stats,.filters{grid-template-columns:1fr}}
+</style>
+<link rel="icon" type="image/png" href="{{ url_for('static', filename='img/app-icon.png') }}"><link rel="apple-touch-icon" href="{{ url_for('static', filename='img/app-icon.png') }}">
+</head>
+<body class="ss">
+{% include '_topbar.html' %}
+<div class="ss-layout">
+{% include '_sidebar.html' %}
+<main class="ss-main">
+  <div class="page-head">
+    <div>
+      <h1>Cross-Camera</h1>
+      <p>Every time a person was seen on a different camera than before - who, which way they went, and how long it took. A faceless body is only matched to someone who was seen on another camera a plausible walk ago.</p>
+    </div>
+  </div>
+
+  <section class="stats">
+    <div class="stat blue"><small>Camera-to-camera moves</small><b id="stTotal">0</b></div>
+    <div class="stat green"><small>Plausible hand-offs</small><b id="stHand">0</b></div>
+    <div class="stat red"><small>Too fast (suspicious)</small><b id="stFast">0</b></div>
+    <div class="stat purple"><small>Busiest route</small><b class="route" id="stRoute">—</b></div>
+  </section>
+
+  <div class="note" id="ccNote">Loading…</div>
+
+  <form class="filters" id="filters" autocomplete="off" onsubmit="return false">
+    <input id="fSearch" type="search" placeholder="Search person, ID or camera" aria-label="Search">
+    <select id="fHours" aria-label="Period">
+      <option value="1">Last hour</option><option value="6">Last 6 hours</option>
+      <option value="24" selected>Last 24 hours</option><option value="168">Last 7 days</option>
+    </select>
+    <select id="fType" aria-label="Person type">
+      <option value="">All people</option><option value="known">Registered</option>
+      <option value="unknown">Unknown (face seen)</option><option value="body">Unknown (no face)</option>
+    </select>
+    <button class="btn secondary" type="button" id="fRefresh">Refresh</button>
+  </form>
+  <label class="note" style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="fLater"> Also show long gaps (more than the walking window - usually a new visit, not a walk between cameras)</label>
+
+  <section class="panel">
+    <div class="table-wrap">
+      <table class="cc">
+        <thead><tr><th>Time</th><th>Person</th><th>Status</th><th>Camera move</th><th>Time between</th><th>Walk</th></tr></thead>
+        <tbody id="ccBody"></tbody>
+      </table>
+    </div>
+    <div class="empty" id="ccEmpty" hidden>No camera-to-camera moves in this period.</div>
+  </section>
+</main>
+</div>
+{% include '_ai_widget.html' %}
+<script>
+(function(){
+  var $=function(id){return document.getElementById(id);};
+  var VERDICT={hand_off:'Plausible',too_fast:'Too fast',later:'Later'};
+  var rows=[], busy=false;
+  function el(tag,cls,text){var e=document.createElement(tag); if(cls) e.className=cls; if(text!==undefined) e.textContent=text; return e;}
+  function chip(text,cls){return el('span','chip '+String(cls||'').toLowerCase().replace(/[^a-z_]/g,''),text);}
+  function render(){
+    var q=$('fSearch').value.trim().toLowerCase(), body=$('ccBody'); body.textContent='';
+    var shown=rows.filter(function(m){
+      return !q || [m.name,m.person_id,m.from_camera,m.to_camera,m.status].join(' ').toLowerCase().indexOf(q)>=0;
+    });
+    shown.forEach(function(m){
+      var tr=el('tr'), who=el('td','who'); who.appendChild(el('b',null,m.name)); who.appendChild(el('small',null,m.person_id));
+      var route=el('td'), r=el('span','mv'); r.appendChild(el('span',null,m.from_camera)); r.appendChild(el('span','arrow','→')); r.appendChild(el('span',null,m.to_camera)); route.appendChild(r);
+      var st=el('td'); st.appendChild(chip(m.status,m.status));
+      var wk=el('td'); wk.appendChild(chip(VERDICT[m.verdict]||m.verdict,m.verdict));
+      tr.appendChild(el('td',null,m.time)); tr.appendChild(who); tr.appendChild(st); tr.appendChild(route);
+      tr.appendChild(el('td',null,m.gap)); tr.appendChild(wk); body.appendChild(tr);
+    });
+    $('ccEmpty').hidden=shown.length>0;
+  }
+  function load(){
+    if(busy) return; busy=true;
+    fetch('/api/cross-camera?hours='+encodeURIComponent($('fHours').value)+'&type='+encodeURIComponent($('fType').value)+($('fLater').checked?'&later=1':''),{cache:'no-store',credentials:'same-origin'})
+      .then(function(r){return r.json();}).then(function(d){
+        if(!d||!d.ok) return;
+        rows=d.moves||[];
+        $('stTotal').textContent=d.stats.total; $('stHand').textContent=d.stats.hand_offs; $('stFast').textContent=d.stats.too_fast;
+        $('stRoute').textContent=d.stats.top_route?(d.stats.top_route+' ('+d.stats.top_route_count+')'):'—';
+        $('ccNote').textContent='Plausible = between '+Math.round(d.min_transit)+' s and '+Math.round(d.max_transit/60*10)/10+' min after the previous camera. Less than '+Math.round(d.min_transit)+' s is "too fast" (probably two different people); longer gaps are hidden unless you tick the box. Updates every 10 seconds.';
+        render();
+      }).catch(function(){ $('ccNote').textContent='Could not load camera moves.'; })
+      .finally(function(){busy=false;});
+  }
+  ['fHours','fType','fLater'].forEach(function(id){$(id).addEventListener('change',load);});
+  $('fSearch').addEventListener('input',render);
+  $('fRefresh').addEventListener('click',load);
+  load(); setInterval(function(){ if(!document.hidden) load(); },10000);
+})();
+</script>
+</body></html>

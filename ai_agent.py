@@ -435,11 +435,13 @@ def tool_visit_history(con, people, mask, args):
             where.append(clause)
             params += p
     ptype = str(args.get("person_type") or "").capitalize()
-    if ptype in ("Authorized", "Blocked", "Unknown"):
+    if ptype in ("Authorized", "Blocked", "Unknown", "Candidate"):
         where.append("person_type=?")
         params.append(ptype)
     sql_where = (" WHERE " + " AND ".join(where)) if where else ""
+    cand_cols = {r[1] for r in con.execute("PRAGMA table_info(access_history)")} >= {"in_candidate", "out_candidate"}
     rows = con.execute(f"""SELECT id, person_id, person_name, person_type, in_time, out_time, in_camera_name, out_camera_name, status_note,
+                                  {"in_candidate, out_candidate," if cand_cols else "0 AS in_candidate, 0 AS out_candidate,"}
                                   (COALESCE(in_snapshot,'') <> '' OR COALESCE(out_snapshot,'') <> '') AS has_photo
                            FROM access_history{sql_where} ORDER BY COALESCE(in_time, out_time) DESC LIMIT ?""",
                        params + [MAX_ROWS * 4]).fetchall()
@@ -460,7 +462,8 @@ def tool_visit_history(con, people, mask, args):
                        "person": _who(r["person_id"], r["person_name"], people, mask), "type": r["person_type"],
                        "in": r["in_time"], "out": r["out_time"], "minutes": minutes,
                        "duration": _duration_text(r["in_time"], r["out_time"]) if r["in_time"] else None, "state": state,
-                       "in_camera": r["in_camera_name"] or None, "out_camera": r["out_camera_name"] or None})
+                       "in_camera": r["in_camera_name"] or None, "out_camera": r["out_camera_name"] or None,
+                       "in_as_candidate": bool(r["in_candidate"]), "out_as_candidate": bool(r["out_candidate"])})
         if len(visits) >= _limit(args.get("limit")):
             break
     return {"returned": len(visits), "visits": visits}
@@ -720,7 +723,8 @@ If a camera shows Disconnected: check its power and Wi-Fi/network cable, check t
 - ROI (detection area): click "Draw ROI", click 3 or more points on the video, then "Save ROI". Faces are checked inside it.
 - IN/OUT lines: "Draw IN Line" and "Draw OUT Line" (2 clicks each on the video), then "Save Lines". Walking IN line -> OUT line counts as IN; OUT line -> IN line counts as OUT. "Clear Lines" / "Clear ROI" remove them.
 - Turn counting on in System Settings -> Access Settings -> "IN / OUT Line Counting" and "Access History".""",
-    "access_history": """Access History pairs each person's IN crossing with their next OUT crossing into a visit (IN time, OUT time, duration), within the IN/OUT pairing window (hours) set in Access Settings. Someone who left without crossing the OUT line stays listed as inside until the window ends. Works with or without a visible face (the body is tracked). Old visits are deleted after "Keep Access History For".""",
+    "access_history": """Access History pairs each person's IN crossing with their next OUT crossing into a visit (IN time, OUT time, duration), within the IN/OUT pairing window (hours) set in Access Settings. Someone who left without crossing the OUT line stays listed as inside until the window ends. Works with or without a visible face (the body is tracked). Old visits are deleted after "Keep Access History For".
+A crossing recognised only as a Candidate (clothes/body, face not confirmed) is recorded under the suggested person and marked "IN as Candidate" / "OUT as Candidate", so e.g. IN as Candidate and OUT as Authorized is one visit. If the face never confirmed the person on that visit, its type is Candidate (counted with Unknown, never as Authorized).""",
     "alarm_esp32": """Alarm and lights (System Settings -> Alarm Settings):
 - "Alarm System" switch arms or disarms the alarm. When OFF, both LEDs stay off.
 - ESP32 board on USB (usually COM3, 115200 baud). Green LED (GPIO 25) blinks for 2 seconds when an Authorized event is saved; Red LED (GPIO 26) blinks for 2 seconds when a Blocked event is saved, and a Blocked person also triggers the alarm. Unknown events do not light an LED.
@@ -787,10 +791,12 @@ TOOLS = [
      "description": "Who is inside the house right now (crossed IN, not yet OUT): person, type, entry time, minutes inside.",
      "parameters": {"type": "object", "properties": {}}},
     {"name": "visit_history", "fn": tool_visit_history,
-     "description": "Visits from Access History: IN time, OUT time and duration in minutes ('how long did X stay').",
+     "description": "Visits from Access History: IN time, OUT time and duration in minutes ('how long did X stay'). "
+                    "in_as_candidate / out_as_candidate = that side was recognised only by clothes (face not confirmed); "
+                    "type Candidate = the face never confirmed the person on that visit.",
      "parameters": {"type": "object", "properties": {
          "person": _PERSON, "date_from": _DATE, "date_to": _DATE,
-         "person_type": {"type": "string", "enum": ["Authorized", "Blocked", "Unknown"]},
+         "person_type": {"type": "string", "enum": ["Authorized", "Blocked", "Unknown", "Candidate"]},
          "min_minutes": {"type": "integer", "description": "Only visits at least this long."}, "limit": _LIMIT}}},
     {"name": "person_summary", "fn": tool_person_summary,
      "description": "Everything about ONE person (registered ID/name or visitor code U007): registered status "
