@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "training"))   # the fusion training package
 from fusion import features as FT  # noqa: E402
 from fusion.model import FusionConfig, HybridFusionNet, load_checkpoint, save_checkpoint  # noqa: E402
 

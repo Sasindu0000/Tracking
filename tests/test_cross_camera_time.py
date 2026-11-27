@@ -13,8 +13,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 with contextlib.redirect_stdout(io.StringIO()):
-    import app as A  # noqa: E402
-import global_id_manager as G  # noqa: E402
+    from smart_security import app as A  # noqa: E402
+from smart_security.reid import global_id_manager as G  # noqa: E402
 
 
 class HandoffContext(unittest.TestCase):
@@ -87,11 +87,11 @@ class FacelessMatch(unittest.TestCase):
     """A body that looks 0.92 like P001 - just short of the bar on its own."""
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.old_db, self.old_gallery = A.DB_PATH, A._authorized_appearance_gallery
-        A.DB_PATH = os.path.join(self.tmp.name, "t.db")
+        self.old_db, self.old_gallery = A.database.DB_PATH, A._authorized_appearance_gallery
+        A.database.DB_PATH = os.path.join(self.tmp.name, "t.db")
         with A.app.app_context(), contextlib.redirect_stdout(io.StringIO()):
             A.init_db()
-        with sqlite3.connect(A.DB_PATH) as db:
+        with sqlite3.connect(A.database.DB_PATH) as db:
             db.execute("INSERT INTO people(person_id, name, status) VALUES('P001','Sasindu','Authorized')")
         e0, e1 = np.zeros(512, np.float32), np.zeros(512, np.float32)
         e0[0], e1[1] = 1.0, 1.0
@@ -103,7 +103,7 @@ class FacelessMatch(unittest.TestCase):
         self.settings = {"body_reid_direct_entry": "1", "body_reid_session_only": "1"}
 
     def tearDown(self):
-        A.DB_PATH, A._authorized_appearance_gallery = self.old_db, self.old_gallery
+        A.database.DB_PATH, A._authorized_appearance_gallery = self.old_db, self.old_gallery
         G._presence.clear()
         self.tmp.cleanup()
 

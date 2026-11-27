@@ -11,17 +11,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 with contextlib.redirect_stdout(io.StringIO()):
-    import app as A  # noqa: E402
+    from smart_security import app as A  # noqa: E402
 
 
 class CrossCameraPage(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.old_db = A.DB_PATH
-        A.DB_PATH = os.path.join(self.tmp.name, "t.db")
+        self.old_db = A.database.DB_PATH
+        A.database.DB_PATH = os.path.join(self.tmp.name, "t.db")
         with A.app.app_context(), contextlib.redirect_stdout(io.StringIO()):
             A.init_db()
-        self.db = sqlite3.connect(A.DB_PATH)
+        self.db = sqlite3.connect(A.database.DB_PATH)
         self.db.executescript("""
             INSERT INTO cameras(id, name, rtsp_url, enabled) VALUES (72,'Main','x',0),(73,'back','x',0);
             INSERT INTO people(person_id, name, status) VALUES ('P001','Sasindu','Authorized');
@@ -42,7 +42,7 @@ class CrossCameraPage(unittest.TestCase):
 
     def tearDown(self):
         self.db.close()
-        A.DB_PATH = self.old_db
+        A.database.DB_PATH = self.old_db
         self.tmp.cleanup()
 
     def moves(self, **kw):

@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 with contextlib.redirect_stdout(io.StringIO()):
-    import app as A  # noqa: E402
+    from smart_security.hardware import esp32 as A  # noqa: E402
 
 
 class Esp32Decision(unittest.TestCase):

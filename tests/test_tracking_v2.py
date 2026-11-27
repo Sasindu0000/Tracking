@@ -7,11 +7,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-import body_tracker  # noqa: E402
-import person_detection  # noqa: E402
-from tracking import BodyTrackerV2, TrackerV2Config  # noqa: E402
-from tracking.appearance import Gallery, unit  # noqa: E402
-from tracking.metrics import evaluate  # noqa: E402
+from smart_security.tracking import body_tracker  # noqa: E402
+from smart_security.vision import person_detection  # noqa: E402
+from smart_security.tracking import BodyTrackerV2, TrackerV2Config  # noqa: E402
+from smart_security.tracking.appearance import Gallery, unit  # noqa: E402
+from smart_security.tracking.metrics import evaluate  # noqa: E402
 import mot_eval  # noqa: E402
 
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 with contextlib.redirect_stdout(io.StringIO()):
-    import app as A  # noqa: E402
+    from smart_security import app as A  # noqa: E402
 
 
 def item(tid, box, pid, prio):

@@ -5,15 +5,18 @@
     "**/.venv/**": true,
     "**/yolo_export_env/**": true,
     "**/models/**": true,
+    "**/instance/**": true,
     "**/static/uploads/**": true,
     "**/backups/**": true,
     "**/__pycache__/**": true,
-    "**/security.db*": true
+    "**/security.db*": true,
+    "**/training/**/runs/**": true
   },
   "search.exclude": {
     "**/.venv": true,
     "**/yolo_export_env": true,
     "**/models": true,
+    "**/instance": true,
     "**/static/uploads": true,
     "**/backups": true
   },
@@ -24,7 +27,8 @@
     "**/.venv",
     "**/yolo_export_env",
     "**/models",
-    "**/static",
+    "**/instance",
+    "**/smart_security/static",
     "**/backups",
     "**/__pycache__"
   ],

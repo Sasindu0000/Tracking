@@ -13,10 +13,10 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import body_tracker  # noqa: E402
-from tracking import BodyTrackerV2, TrackerV2Config  # noqa: E402
-from tracking.metrics import evaluate  # noqa: E402
-from tracking.scenarios import SCENARIOS, embed_fn, run_scenario, W, H  # noqa: E402
+from smart_security.tracking import body_tracker  # noqa: E402
+from smart_security.tracking import BodyTrackerV2, TrackerV2Config  # noqa: E402
+from smart_security.tracking.metrics import evaluate  # noqa: E402
+from smart_security.tracking.scenarios import SCENARIOS, embed_fn, run_scenario, W, H  # noqa: E402
 
 ENGINES = {
     "kalman": lambda: body_tracker.BodyTracker(body_tracker.TrackerConfig()),

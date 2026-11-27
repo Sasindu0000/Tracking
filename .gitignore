@@ -1,12 +1,29 @@
 # Smart Security - never commit these (passwords, keys, biometric data)
+
+# Runtime data: database, secret keys, face / body photos, event videos, backups
+instance/
+
+# Models are downloaded / exported by the scripts in scripts/
+models/
+*.onnx
+*.pt
+
+# Environments
+.venv/
+yolo_export_env/
+.env
+
+# Old layout - kept so nothing leaks if an old copy is ever restored into this folder
 secret_key.txt
 data_key.txt
 ai_api_key.txt
 security.db
 security.db-*
+security.db.bak*
 static/uploads/
-models/
-yolo_export_env/
-.venv/
+backups/
+
+# Python / tools
 __pycache__/
 *.pyc
+.pytest_cache/

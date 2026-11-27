@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import ai_agent as A  # noqa: E402
+from smart_security.ai import ai_agent as A  # noqa: E402
 
 NOW = datetime.now()
 TODAY = NOW.strftime("%Y-%m-%d")

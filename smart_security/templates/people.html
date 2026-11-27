@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ initial_theme|default('light') }}">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>People Management | Smart Security</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<style>
+#peopleTable{min-width:640px}
+.face{width:46px;height:46px;border-radius:8px;object-fit:cover;border:1px solid var(--line);display:block}
+.search{max-width:280px}
+</style>
+<link rel="icon" type="image/png" href="{{ url_for('static', filename='img/app-icon.png') }}"><link rel="apple-touch-icon" href="{{ url_for('static', filename='img/app-icon.png') }}">
+</head>
+<body class="ss">
+{% set active = 'people' %}
+{% include '_topbar.html' %}
+<div class="ss-layout">
+{% include '_sidebar.html' %}
+<main class="ss-main">
+  <div class="page-head">
+    <div class="title-wrap">
+      <div class="title-icon"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.3 2.7-5.6 6-5.6s6 2.3 6 5.6"/><circle cx="17" cy="9" r="2.4"/><path d="M15.6 14.6c3 0 5.4 2 5.4 5.4"/></svg></div>
+      <div><h1>People Management</h1><p>Registered people used for face recognition ({{ people|length }} registered).</p></div>
+    </div>
+    <input class="input search" id="peopleSearch" type="search" placeholder="Search people…" aria-label="Search people">
+  </div>
+  <section class="panel">
+    <div class="table-wrap"><table id="peopleTable">
+      <thead><tr><th>ID</th><th>Name</th><th>Face</th><th>Status</th><th>Department</th></tr></thead>
+      <tbody>
+      {% for p in people %}
+      <tr>
+        <td>{{ p['person_id'] }}</td>
+        <td><b>{{ p['name'] }}</b></td>
+        <td>{% if p['photo_filename'] %}<img class="face" src="{{ media_url('uploads/people/' ~ p['photo_filename']) }}" alt="{{ p['name'] }}" loading="lazy">{% else %}—{% endif %}</td>
+        <td><span class="chip {{ 'authorized' if p['status']=='Authorized' else ('blocked' if p['status']=='Blocked' else 'unknown') }}">{{ p['status'] }}</span></td>
+        <td>{{ p['department'] or '—' }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="empty">No registered people.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+  </section>
+</main>
+</div>
+<script>
+(function(){
+  const s=document.getElementById('peopleSearch');
+  s.addEventListener('input',()=>{ const q=s.value.toLowerCase(); document.querySelectorAll('#peopleTable tbody tr').forEach(r=>{ if(!r.querySelector('.empty')) r.hidden=!r.innerText.toLowerCase().includes(q); }); });
+})();
+</script>
+</body>
+</html>

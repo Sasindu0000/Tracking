@@ -15,7 +15,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 with contextlib.redirect_stdout(io.StringIO()):
-    import app as A  # noqa: E402
+    from smart_security import app as A  # noqa: E402
 
 
 def unit(v):
@@ -26,17 +26,17 @@ def unit(v):
 class TempDb(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.old_db = A.DB_PATH
-        A.DB_PATH = os.path.join(self.tmp.name, "t.db")
+        self.old_db = A.database.DB_PATH
+        A.database.DB_PATH = os.path.join(self.tmp.name, "t.db")
         with A.app.app_context(), contextlib.redirect_stdout(io.StringIO()):
             A.init_db()
-        self.db = sqlite3.connect(A.DB_PATH)
+        self.db = sqlite3.connect(A.database.DB_PATH)
         self.db.execute("INSERT INTO people(person_id, name, status) VALUES('P003','Tharindu','Blocked')")
         self.db.commit()
 
     def tearDown(self):
         self.db.close()
-        A.DB_PATH = self.old_db
+        A.database.DB_PATH = self.old_db
         self.tmp.cleanup()
 
     def q(self, sql, *a):
