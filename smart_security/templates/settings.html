@@ -90,6 +90,11 @@ td{padding:11px 12px;border-bottom:1px solid var(--line);vertical-align:middle}
 tbody tr:last-child td{border-bottom:0}
 tbody tr:hover td{background:var(--row-hover)}
 .you{font-size:11px;color:var(--muted);margin-left:6px}
+.setup-key-box{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;border:1px solid var(--line);border-radius:10px;background:var(--surface-2);padding:12px 14px;margin:0 0 14px}
+.setup-key-text{display:flex;flex-direction:column;gap:3px;flex:1 1 280px;min-width:0}
+.setup-key-text span{color:var(--muted);font-size:13px;line-height:1.45}
+.setup-key-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.setup-key-actions code{font:600 15px Consolas,"Courier New",monospace;letter-spacing:1px;padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--input);color:var(--text);white-space:nowrap}
 .face{width:42px;height:42px;border-radius:8px;object-fit:cover;border:1px solid var(--line);display:block}
 [hidden]{display:none !important}
 /* Modal */
@@ -207,9 +212,10 @@ tbody tr:hover td{background:var(--row-hover)}
           <p class="hint">Higher = faster reaction but more CPU. Face detection rate is not changed.</p></div>
         {% set _te = settings.tracker_engine|default('legacy') %}
         <div><label class="f" for="tracker_engine">Person Box Tracker</label>
-          <select class="input" id="tracker_engine" name="tracker_engine"><option value="legacy" {% if _te=='legacy' %}selected{% endif %}>Legacy (previous behaviour)</option><option value="kalman" {% if _te=='kalman' %}selected{% endif %}>Kalman tracker (one moving box per person)</option><option value="kalman2" {% if _te=='kalman2' %}selected{% endif %}>Kalman v2 - crossing-safe (clothes-checked, keeps hidden people)</option></select>
+          <select class="input" id="tracker_engine" name="tracker_engine"><option value="legacy" {% if _te=='legacy' %}selected{% endif %}>Legacy (previous behaviour)</option><option value="kalman" {% if _te=='kalman' %}selected{% endif %}>Kalman tracker (one moving box per person)</option><option value="kalman2" {% if _te=='kalman2' %}selected{% endif %}>Kalman v2 - crossing-safe (clothes-checked, keeps hidden people)</option><option value="bytetrack" {% if _te=='bytetrack' %}selected{% endif %}>ByteTrack (original, motion only - lightest)</option></select>
           <p class="hint">Kalman: every person keeps ONE box with a track number (#id) that moves smoothly between detector runs. A dashed box = predicted (detector has not seen them for a moment). Names still come only from face / clothing evidence, never from the track number.<br>
-          Kalman v2: also checks every person's clothes when people cross, never guesses when two people could be swapped, and keeps a person hidden behind someone (dashed box) instead of giving them a new number. Switch back to "Kalman tracker" at any time.</p></div>
+          Kalman v2: also checks every person's clothes when people cross, never guesses when two people could be swapped, and keeps a person hidden behind someone (dashed box) instead of giving them a new number. Switch back to "Kalman tracker" at any time.<br>
+          ByteTrack: the original ByteTrack algorithm (Ultralytics). Follows people by movement and box overlap only, no clothes check - uses the least CPU, but two people crossing can swap numbers more easily than with Kalman v2. "Keep Box When Missed" and "Same Number If Back Within" below still apply.</p></div>
         {% set _tdbg = settings.trk_debug|default('0') %}
         <div><label class="f" for="trk_debug">Tracker Debug Overlay (Kalman v2)</label>
           <select class="input" id="trk_debug" name="trk_debug"><option value="0" {% if _tdbg!='1' %}selected{% endif %}>Off (normal display)</option><option value="1" {% if _tdbg=='1' %}selected{% endif %}>On - show state and match scores</option></select>
@@ -425,18 +431,19 @@ tbody tr:hover td{background:var(--row-hover)}
         <label class="toggle"><input type="checkbox" id="autoViewToggle" {% if settings.auto_view_capture|default('1')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
       <div class="row"><div><b>Record New Outfit Automatically (20 s walk)</b><small id="autoWalkMessage">When a registered person's face confirms them in a new outfit (or their saved outfit has no back view or no near/far views yet), their body is followed for 20 seconds and the outfit is saved from front AND back, near AND far - the same as "Record &amp; Save Profile", without pressing anything. Then they can be matched coming in and going out with their back turned. Only the face-locked person is recorded; crowded frames are skipped. {{ 'ON.' if settings.auto_walk_capture|default('1')=='1' else 'OFF.' }}</small></div>
         <label class="toggle"><input type="checkbox" id="autoWalkToggle" {% if settings.auto_walk_capture|default('1')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
-      {% set _cct = settings.cross_cam_min_transit|default('3') %}{% set _ccm = settings.cross_cam_max_transit|default('180') %}
+      {% set _cct = settings.cross_cam_min_transit|default('3') %}
       <div class="row"><div><b>Check Walking Time Between Cameras</b><small id="crossCamTimeMessage">When a person's face is not visible on one camera, the system looks at where and WHEN that person was last seen by face on another camera. Someone who left another camera a plausible walk ago is expected here, so a clothing match needs a little less proof. Someone seen on another camera only seconds ago cannot also be here, so a look-alike body is not given their name. Either way a faceless match stays a Candidate - only a face confirms Authorized or Blocked. {{ 'ON.' if settings.cross_cam_time_check|default('1')=='1' else 'OFF.' }}</small></div>
         <label class="toggle"><input type="checkbox" id="crossCamTimeToggle" {% if settings.cross_cam_time_check|default('1')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
+      {% set _mm = settings.cross_cam_max_move|default('300') %}
+      <div class="row"><div><b>Maximum Time Between Cameras</b><small id="maxMoveMessage">Cross-Camera counts a move only when the person reached the next camera within this time after leaving the previous one. Longer = a new visit: not shown on the Cross-Camera page, never linked by clothes, and a faceless match needs the normal amount of proof again.</small></div>
+        <select id="crossCamMaxMove" aria-label="Maximum time between cameras">{% for v, label in [('30','30 seconds'),('60','1 minute'),('120','2 minutes'),('300','5 minutes'),('600','10 minutes'),('1800','30 minutes')] %}<option value="{{ v }}" {% if _mm == v %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
       <div class="row"><div><b>Show Authorized (not Candidate) When Face Is Hidden</b><small id="facelessAuthMessage">A registered AUTHORIZED person whose face is turned away or covered is shown as "Authorized &lt;name&gt;" instead of "Candidate &lt;name&gt;" - but ONLY when all of these hold: the clothes + colours match very strongly (score 0.90 or more, clearly ahead of anyone else), and their face was seen recently on this camera or on another camera a plausible walk ago (needs "Check Walking Time Between Cameras" ON). Anything weaker stays Candidate. A Blocked person is always shown as Candidate, never promoted. {{ 'ON.' if settings.faceless_authorized|default('1')=='1' else 'OFF: always Candidate until the face confirms.' }}</small></div>
         <label class="toggle"><input type="checkbox" id="facelessAuthToggle" {% if settings.faceless_authorized|default('1')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
+      <div class="row"><div><b>Link Faceless People Between Cameras by Clothes</b><small id="bodyHandoffMessage">When a person's face is never seen, let them keep the same Unknown ID on the next camera from their clothes alone. Less accurate: different cameras see the same clothes in different light and angle, so two different people can be joined into one ID on the Cross-Camera page. OFF (recommended): people are linked between cameras by their face; a person whose face is never seen gets a new ID on each camera. {{ 'ON.' if settings.cross_cam_body_handoff|default('0')=='1' else 'OFF.' }}</small></div>
+        <label class="toggle"><input type="checkbox" id="bodyHandoffToggle" {% if settings.cross_cam_body_handoff|default('0')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
       <div class="row"><div><b>Cameras Overlap?</b><small>Shortest time it takes to walk from one camera's view to another's. If two cameras can see the same spot at the same time choose "Overlapping" (a person may legitimately be on both); otherwise a person seen on another camera less than this many seconds ago is not matched here.</small></div>
         <select class="input" id="crossCamMinTransit" style="width:auto;min-width:170px" aria-label="Shortest walk between cameras">
           {% for v, label in [('0','Overlapping cameras (no limit)'),('3','Separate views - 3 s'),('10','Far apart - 10 s')] %}<option value="{{ v }}" {% if _cct==v %}selected{% endif %}>{{ label }}</option>{% endfor %}
-        </select></div>
-      <div class="row"><div><b>Longest Walk Between Cameras</b><small>How long after leaving one camera a person still counts as "just came from there". After this the faceless match needs the normal amount of proof again.</small></div>
-        <select class="input" id="crossCamMaxTransit" style="width:auto;min-width:170px" aria-label="Longest walk between cameras">
-          {% for v, label in [('60','1 minute'),('180','3 minutes (recommended)'),('300','5 minutes'),('600','10 minutes')] %}<option value="{{ v }}" {% if _ccm==v %}selected{% endif %}>{{ label }}</option>{% endfor %}
         </select></div>
       <div class="row"><div><b>Track People Without Faces (OSNet)</b><small id="bodyTrackingMessage">Gives every OTHER person the camera sees but can't see a face for (back turned, mask, far away) - i.e. anyone the setting above did not already recognise as a registered person - their own numbered, colour-coded box, using body/clothing shape alone (OSNet). The same number and colour follow that person from camera to camera. Weaker than a face match, so two people dressed alike can occasionally be shown as the same box; this never writes to Access History. Needs "Person Detection" (Detection tab), the toggle above, and "Show Person Boxes on Live View" (Detection tab) all ON so the box is actually drawn and coloured. {{ 'ON.' if settings.body_tracking|default('0')=='1' else 'OFF.' }}</small></div>
         <label class="toggle"><input type="checkbox" id="bodyTrackingToggle" {% if settings.body_tracking|default('0')=='1' %}checked{% endif %}><span class="slider"></span></label></div>
@@ -557,10 +564,53 @@ tbody tr:hover td{background:var(--row-hover)}
     <div class="panel-head">
       <div><h2>User Management</h2><p>Login accounts. Admin accounts open the Admin Dashboard; user accounts open the User Dashboard.</p></div>
       <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <button class="btn secondary" type="button" id="inviteBtn">✉ Invite by Email</button>
         <button class="btn secondary" type="button" id="addUserBtn">＋ Create User Account</button>
         <button class="btn" type="button" id="addAdminBtn">＋ Create Admin Account</button>
       </div>
     </div>
+    <div class="setup-key-box">
+      <div class="setup-key-text">
+        <b>Admin Setup Key</b>
+        <span>Needed to create an admin account from the Admin Login page ("Create Admin Account"). Give it only to people who should be administrators. Each key creates one admin account and then changes automatically.</span>
+      </div>
+      <div class="setup-key-actions">
+        <code id="setupKeyValue" data-key="{{ admin_setup_key }}">••••-••••-••••-••••</code>
+        <button class="btn secondary small" type="button" id="setupKeyShow">Show</button>
+        <button class="btn secondary small" type="button" id="setupKeyCopy">Copy</button>
+        <button class="btn secondary small" type="button" id="setupKeyNew">New Key</button>
+      </div>
+    </div>
+    {% if invites %}
+    <div class="setup-key-box" style="display:block">
+      <b>Pending invitations</b>
+      <div class="table-wrap" style="margin-top:8px"><table>
+        <thead><tr><th>Email</th><th>Role</th><th>Invited by</th><th>Expires</th><th></th></tr></thead>
+        <tbody>{% for i in invites %}<tr>
+          <td>{{ i['email'] }}</td><td><span class="pill {{ i['role'] }}">{{ 'Admin' if i['role']=='admin' else 'User' }}</span></td>
+          <td>{{ i['created_by'] }}</td><td class="utc-time" data-utc="{{ i['expires_at'] }}">{{ i['expires_at'] }} UTC</td>
+          <td><form method="post" action="{{ url_for('revoke_invite', invite_id=i['id']) }}" onsubmit="return confirm('Cancel this invitation? Its link will stop working.')"><button class="btn danger small" type="submit">Cancel</button></form></td>
+        </tr>{% endfor %}</tbody></table></div>
+    </div>
+    {% endif %}
+    <details class="setup-key-box" style="display:block">
+      <summary><b>Email sending (optional)</b> &nbsp;<span class="muted">{{ 'Ready.' if smtp.ready else 'Not set up - invitations still work: you copy the link and send it yourself.' }}</span></summary>
+      <p class="hint" style="margin:10px 0">Needs an email account that can send mail (for example Gmail with an app password, or your company mail server). Leave the server empty to turn email sending off.</p>
+      <div class="form-grid">
+        <div><label class="f" for="smHost">Mail server</label><input class="input" id="smHost" value="{{ smtp.host }}" placeholder="smtp.gmail.com"></div>
+        <div><label class="f" for="smPort">Port</label><input class="input" id="smPort" type="number" min="1" max="65535" value="{{ smtp.port }}"></div>
+        <div><label class="f" for="smSec">Security</label><select class="input" id="smSec"><option value="starttls" {% if smtp.security=='starttls' %}selected{% endif %}>STARTTLS (port 587)</option><option value="ssl" {% if smtp.security=='ssl' %}selected{% endif %}>SSL/TLS (port 465)</option><option value="none" {% if smtp.security=='none' %}selected{% endif %}>None (not recommended)</option></select></div>
+        <div><label class="f" for="smFrom">Send from (email)</label><input class="input" id="smFrom" type="email" value="{{ smtp.from }}" placeholder="security@yourcompany.com"></div>
+        <div><label class="f" for="smUser">Username</label><input class="input" id="smUser" value="{{ smtp.user }}" autocomplete="off"></div>
+        <div><label class="f" for="smPass">Password</label><input class="input" id="smPass" type="password" autocomplete="new-password" placeholder="{{ 'Saved - leave empty to keep' if smtp.has_password else '' }}"></div>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;align-items:center">
+        <button class="btn" type="button" id="smSave">Save</button>
+        <input class="input" id="smTo" type="email" placeholder="Send a test to..." value="{{ user['email'] }}" style="max-width:260px">
+        <button class="btn secondary" type="button" id="smTest">Send test email</button>
+        <span class="hint" id="smMsg"></span>
+      </div>
+    </details>
     <div class="table-wrap"><table>
       <thead><tr><th>Username</th><th>Full Name</th><th>Email</th><th>Department</th><th>Role</th><th>Actions</th></tr></thead>
       <tbody>
@@ -584,6 +634,34 @@ tbody tr:hover td{background:var(--row-hover)}
     </table></div>
   </section>
 </main>
+</div>
+
+<!-- Invite by email modal -->
+<div class="modal" id="inviteModal" role="dialog" aria-modal="true" aria-labelledby="inviteTitle">
+  <div class="modal-card" style="max-width:520px">
+    <h3 id="inviteTitle">Invite by Email</h3>
+    <div id="inviteForm">
+      <div class="form-grid">
+        <div><label class="f" for="ivEmail">Their email *</label><input class="input" id="ivEmail" type="email" autocomplete="off"></div>
+        <div><label class="f" for="ivRole">Account type *</label><select class="input" id="ivRole"><option value="user">User</option><option value="admin">Admin</option></select></div>
+        <div><label class="f" for="ivHours">Link valid for</label><select class="input" id="ivHours"><option value="24">1 day</option><option value="48" selected>2 days</option><option value="168">7 days</option></select></div>
+        <div><label class="f" for="ivBase">Address people open</label><input class="input" id="ivBase" value="{{ smtp.base_url }}" placeholder="http://100.109.24.111:5000"></div>
+      </div>
+      <p class="hint" id="ivNote">They get a link that works once. They choose their own username and password.</p>
+      <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="ivSend" {% if smtp.ready %}checked{% else %}disabled{% endif %}> Email the link to them {% if not smtp.ready %}<span class="hint">(set up Email sending first - or copy the link below)</span>{% endif %}</label>
+      <div class="modal-actions"><button class="btn secondary" type="button" id="ivCancel">Cancel</button><button class="btn" type="button" id="ivCreate">Create invitation</button></div>
+    </div>
+    <div id="inviteResult" hidden>
+      <p id="ivStatus" style="margin:0 0 12px"></p>
+      <label class="f">Invitation link <span class="hint">(works once)</span></label>
+      <div class="setup-key-actions"><code id="ivLink" style="white-space:normal;overflow-wrap:anywhere;flex:1"></code><button class="btn secondary small" type="button" id="ivCopyLink">Copy</button></div>
+      <div id="ivKeyWrap" hidden style="margin-top:14px">
+        <label class="f">Invite key <span class="hint">- send this to them by phone or chat, NOT in the same email. Shown only now.</span></label>
+        <div class="setup-key-actions"><code id="ivKey"></code><button class="btn secondary small" type="button" id="ivCopyKey">Copy</button></div>
+      </div>
+      <div class="modal-actions"><button class="btn" type="button" id="ivDone">Done</button></div>
+    </div>
+  </div>
 </div>
 
 <!-- Add / Edit user modal -->
@@ -916,8 +994,9 @@ tbody tr:hover td{background:var(--row-hover)}
     });
   })();
   bindEventSwitch('facelessAuthToggle','{{ url_for("toggle_faceless_authorized") }}','facelessAuthMessage','Authorized shown (instead of Candidate) for a hidden face only with very strong evidence and a recent face sighting. ON.','A person whose face is hidden is always Candidate until the face confirms. OFF.');
+  bindEventSwitch('bodyHandoffToggle','{{ url_for("toggle_cross_cam_body_handoff") }}','bodyHandoffMessage','Faceless people may keep their ID on the next camera by clothes alone (less accurate). ON.','Faceless people are linked between cameras only by face (recommended). OFF.');
   bindEventSwitch('crossCamTimeToggle','{{ url_for("toggle_cross_cam_time_check") }}','crossCamTimeMessage','Camera-to-camera walking time is checked for faceless matches. ON.','Camera-to-camera walking time is not checked. OFF.');
-  [['crossCamMinTransit','cross_cam_min_transit'],['crossCamMaxTransit','cross_cam_max_transit']].forEach(function(p){
+  [['crossCamMinTransit','cross_cam_min_transit'],['crossCamMaxMove','cross_cam_max_move']].forEach(function(p){
     const sel=$(p[0]); if(!sel) return; let previous=sel.value;
     sel.addEventListener('change',async()=>{
       const v=sel.value; sel.disabled=true;
@@ -979,6 +1058,60 @@ tbody tr:hover td{background:var(--row-hover)}
   $('uRole').addEventListener('change',()=>{ $('uPasswordHint').textContent=pwHint($('uRole').value); });
   $('addUserBtn').addEventListener('click',()=>openUserModal(null,'user'));
   $('addAdminBtn').addEventListener('click',()=>openUserModal(null,'admin'));
+
+  /* Admin Setup Key: hidden until "Show"; "New Key" makes the old key stop working */
+  (function(){
+    const box=$('setupKeyValue'), show=$('setupKeyShow'), copy=$('setupKeyCopy'), renew=$('setupKeyNew');
+    if(!box) return;
+    let visible=false;
+    const paint=()=>{ box.textContent=visible?box.dataset.key:'••••-••••-••••-••••'; show.textContent=visible?'Hide':'Show'; };
+    show.addEventListener('click',()=>{ visible=!visible; paint(); });
+    copy.addEventListener('click',async()=>{
+      try{ await navigator.clipboard.writeText(box.dataset.key); copy.textContent='Copied'; }
+      catch(_){ visible=true; paint(); copy.textContent='Select & copy'; }
+      setTimeout(()=>{ copy.textContent='Copy'; },1500);
+    });
+    renew.addEventListener('click',async()=>{
+      if(!confirm('Create a new Admin Setup Key? The current key will stop working immediately.')) return;
+      renew.disabled=true;
+      try{
+        const r=await fetch('/admin/users/setup-key/regenerate',{method:'POST',credentials:'same-origin'}); const d=await r.json();
+        if(!r.ok||!d.ok) throw new Error(d.message||('HTTP '+r.status));
+        box.dataset.key=d.key; visible=true; paint();
+      }catch(e){ alert('New key was not created: '+e.message); }
+      finally{ renew.disabled=false; }
+    });
+  })();
+  /* Invite by email + email sending */
+  (function(){
+    const modal=$('inviteModal'); if(!modal) return;
+    const copy=async(btn,text)=>{ try{ await navigator.clipboard.writeText(text); btn.textContent='Copied'; }catch(_){ btn.textContent='Select & copy'; } setTimeout(()=>{ btn.textContent='Copy'; },1500); };
+    $('inviteBtn').addEventListener('click',()=>{
+      $('inviteForm').hidden=false; $('inviteResult').hidden=true; $('ivEmail').value='';
+      if(!$('ivBase').value && !/^https?:\/\/(localhost|127\.|0\.0\.0\.0|\[::1\])/i.test(location.origin)) $('ivBase').value=location.origin;
+      modal.classList.add('open'); $('ivEmail').focus();
+    });
+    $('ivRole').addEventListener('change',()=>{ $('ivNote').textContent=$('ivRole').value==='admin'
+      ? 'Admin: they get a link AND need an invite key, which you send them separately (phone or chat). They choose their own username and password.'
+      : 'They get a link that works once. They choose their own username and password.'; });
+    $('ivCancel').addEventListener('click',()=>modal.classList.remove('open'));
+    $('ivDone').addEventListener('click',()=>location.reload());
+    $('ivCreate').addEventListener('click',async()=>{
+      const b=$('ivCreate'); b.disabled=true;
+      try{
+        const d=await postJSON('{{ url_for("create_invite") }}',{email:$('ivEmail').value.trim(),role:$('ivRole').value,hours:Number($('ivHours').value),base_url:$('ivBase').value.trim(),send_email:$('ivSend').checked});
+        $('inviteForm').hidden=true; $('inviteResult').hidden=false;
+        $('ivStatus').textContent=d.emailed?'Email sent. The link is also here, in case it is needed.'
+          :(d.email_error?('The email was not sent: '+d.email_error+' Copy the link and send it yourself.'):'Copy the link and send it to them yourself.');
+        $('ivLink').textContent=d.link; $('ivKey').textContent=d.key||''; $('ivKeyWrap').hidden=!d.key;
+        $('ivCopyLink').onclick=()=>copy($('ivCopyLink'),d.link); $('ivCopyKey').onclick=()=>copy($('ivCopyKey'),d.key);
+      }catch(e){ alert('Invitation not created: '+e.message); }
+      finally{ b.disabled=false; }
+    });
+    const sm=()=>({host:$('smHost').value.trim(),port:Number($('smPort').value)||587,security:$('smSec').value,from:$('smFrom').value.trim(),user:$('smUser').value.trim(),password:$('smPass').value});
+    $('smSave').addEventListener('click',async()=>{ try{ const d=await postJSON('{{ url_for("save_smtp_settings") }}',sm()); $('smMsg').textContent=d.message; $('smPass').value=''; }catch(e){ $('smMsg').textContent=e.message; } });
+    $('smTest').addEventListener('click',async()=>{ $('smMsg').textContent='Sending...'; try{ const d=await postJSON('{{ url_for("test_smtp_settings") }}',{to:$('smTo').value.trim()}); $('smMsg').textContent=d.message; }catch(e){ $('smMsg').textContent=e.message; } });
+  })();
   document.querySelectorAll('.edit-user').forEach(b=>b.addEventListener('click',()=>openUserModal(b.dataset)));
   $('userCancel').addEventListener('click',()=>modal.classList.remove('open'));
   form.addEventListener('submit',e=>{

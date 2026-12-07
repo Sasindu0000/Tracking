@@ -23,6 +23,8 @@ class MasterSwitch(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.old_db = A.database.DB_PATH
         A.database.DB_PATH = os.path.join(self.tmp.name, "t.db")
+        self.old_keys = A._paths.KEYS_DIR
+        A._paths.KEYS_DIR = Path(self.tmp.name) / "keys"   # the Settings page reads the Admin Setup Key
         A._AUTO_SAVE_CACHE["t"] = -1e9
         with A.app.app_context(), contextlib.redirect_stdout(io.StringIO()):
             A.init_db()
@@ -33,6 +35,7 @@ class MasterSwitch(unittest.TestCase):
 
     def tearDown(self):
         A.database.DB_PATH = self.old_db
+        A._paths.KEYS_DIR = self.old_keys
         A._AUTO_SAVE_CACHE["t"] = -1e9
         self.tmp.cleanup()
 

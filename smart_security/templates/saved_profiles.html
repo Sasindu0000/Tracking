@@ -96,8 +96,8 @@
         <div class="info">
           <span>Front view &mdash; Top: <b>{{ o.upper or '?' }}</b> · Bottom: <b>{{ o.lower or '?' }}</b></span>
           <span>Back view: <b>{{ 'saved ✓' if o.has_back else 'not yet' }}</b>{% if o.has_back %} &mdash; Top: <b>{{ o.back_upper or '?' }}</b> · Bottom: <b>{{ o.back_lower or '?' }}</b>{% if not o.back_upper %} <i class="muted">(saved before colours were recorded - capture the back view again)</i>{% endif %}{% endif %}</span>
-          {% if o.kind == 'current' %}
-          <span>Auto-saved images: <b>{{ o.views.front|length }} front</b> · <b>{{ o.views.back|length }} back</b></span>
+          {% if o.kind == 'current' or o.views.front or o.views.back %}
+          <span>Auto-saved images: <b>{{ o.views.front|length }} front</b> · <b>{{ o.views.back|length }} back</b>{% if o.kind != 'current' %} <i class="muted">(kept with this outfit, used for matching)</i>{% endif %}</span>
           {% for v in ('front', 'back') %}{% if o.views[v] %}
           <div class="views" aria-label="{{ v }} images">{% for u in o.views[v] %}<a href="{{ u }}" target="_blank" rel="noopener"><img loading="lazy" src="{{ u }}" alt="{{ v }} image of {{ p['name'] }}"></a>{% endfor %}<span class="views-tag">{{ v }}</span></div>
           {% endif %}{% endfor %}

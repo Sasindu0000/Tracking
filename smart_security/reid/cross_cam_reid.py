@@ -232,10 +232,9 @@ def cosine(a, b):
     return float(np.dot(a, b) / (na * nb))
 
 
-if MODEL_PATH.is_file():
-    print(f"[CrossCamReID] OSNet model file found ({MODEL_PATH.name}); "
-          f"it will load on the first detection.")
-else:
+if not MODEL_PATH.is_file():
+    # (When it exists, nothing is printed here: app.apply_osnet_model_choice() picks the model chosen in
+    # Settings and logs "Clothing model: ..." - this default file may not be the one in use.)
     print("[CrossCamReID] No OSNet model file yet (models/osnet_x0_25.onnx) - "
           "run export_osnet_onnx.py once. Until then, cross-camera appearance "
           "matching is off and matching is by face only.")

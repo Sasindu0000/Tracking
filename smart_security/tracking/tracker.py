@@ -204,6 +204,25 @@ class BodyTrackerV2:
         dist = math.hypot((b[0] + b[2] - o[0] - o[2]) / 2.0, (b[1] + b[3] - o[1] - o[3]) / 2.0)
         return dist > h * max(1.0, self.cfg.max_speed_h * max(0.0, t - tr.last_update))
 
+    def _size_ok(self, tr, d):
+        """Detection height plausible for this track: about its predicted box OR about the person's
+        real height (median of recent CLEAN boxes). A person half-hidden behind someone is seen as a
+        cut-off head-and-shoulders box for a while and the track shrinks with it; when they step out,
+        the full body is 2.5-4x taller and the predicted-size gate alone gave them a new ID
+        (Entrance camera replay: clothes 0.86, right position, rejected on size). That path is only for
+        a box TALLER than predicted whose clothes agree (often still overlapping the person they stepped
+        out from behind, so a "clean crop" condition would block exactly this case) - otherwise a box stretched
+        over a neighbour's arm could pass on the person's old height (Main camera replay)."""
+        dh = max(1.0, d["box"][3] - d["box"][1])
+        ph = max(1.0, tr.box()[3] - tr.box()[1])
+        if 0.5 <= dh / ph <= 2.0:
+            return True
+        if dh > ph and tr.clean_h:
+            real = float(np.median(tr.clean_h))
+            sim = self._app_sim(tr, d)
+            return 0.6 <= dh / max(1.0, real) <= 1.6 and sim is not None and sim >= self.cfg.recover_sim
+        return False
+
     def _app_sim(self, tr, d):
         return tr.gallery.similarity(d.get("emb")) if d.get("emb") is not None else None
 
@@ -216,10 +235,8 @@ class BodyTrackerV2:
             return cost
         iou = iou_matrix(np.array([tr.box() for tr in tracks]), np.array([d["box"] for d in dets]))
         for i, tr in enumerate(tracks):
-            ph = max(1.0, tr.box()[3] - tr.box()[1])
             for j, d in enumerate(dets):
-                dh = max(1.0, d["box"][3] - d["box"][1])
-                if not (0.5 <= dh / ph <= 2.0):
+                if not self._size_ok(tr, d):
                     continue
                 md = self._maha2(tr, d)
                 if md > cfg.gate_chi2 or self._too_far(tr, d, self._now):
@@ -335,8 +352,7 @@ class BodyTrackerV2:
             sims = {}
             for i, tr in enumerate(rec):
                 for j, d in enumerate(rest_high):
-                    dh = max(1.0, d["box"][3] - d["box"][1]); ph = max(1.0, tr.box()[3] - tr.box()[1])
-                    if (not (0.5 <= dh / ph <= 2.0) or self._maha2(tr, d) > cfg.gate_chi2 * 2.0
+                    if (not self._size_ok(tr, d) or self._maha2(tr, d) > cfg.gate_chi2 * 2.0
                             or self._too_far(tr, d, t)):
                         continue
                     sim = self._app_sim(tr, d)

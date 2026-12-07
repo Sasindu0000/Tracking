@@ -133,11 +133,62 @@ class OutfitViews(unittest.TestCase):
         sim, _ = A._best_outfit_match(entry, live_back)
         self.assertGreater(sim, 0.8)                                   # the back images do
 
-    def test_new_outfit_deletes_the_old_outfits_images(self):
-        for _ in range(3):
-            self.take("front", self.near_front())
+    def archive(self):
         with contextlib.closing(sqlite3.connect(A.database.DB_PATH)) as db:
             A._archive_current_outfit(db, "P001")
+            db.commit()
+            return db.execute("SELECT MAX(id) FROM authorized_outfits").fetchone()[0]
+
+    def outfit_ids(self):
+        with sqlite3.connect(A.database.DB_PATH) as db:
+            return [r[0] for r in db.execute("SELECT outfit_id FROM outfit_samples ORDER BY id")]
+
+    def gallery(self):
+        A.invalidate_authorized_appearance_gallery()
+        with contextlib.closing(sqlite3.connect(A.database.DB_PATH)) as db:
+            return A._load_authorized_appearance_gallery(db)["P001"]
+
+    def test_new_outfit_keeps_the_old_outfits_images_with_it(self):
+        for _ in range(3):
+            self.take("front", self.near_front())
+        oid = self.archive()
+        self.assertEqual(self.outfit_ids(), [oid] * 3)                 # moved to the earlier outfit, not deleted
+        self.assertEqual(len(list((A.AUTO_VIEW_DIR / "P001" / "front").glob("*.jpg"))), 3)
+        with sqlite3.connect(A.database.DB_PATH) as db:                 # a new current outfit collects its own
+            A._write_current_outfit(db, "P001", self.dirs[35].tobytes(), None, "red", "black", None)
+        entry = self.gallery()
+        self.assertNotIn("samples", entry)
+        self.assertEqual(len(entry["outfits"][0]["samples"]), 3)        # ...and the old images still match
+
+    def test_an_earlier_outfits_back_images_still_recognise_him(self):
+        A.pose_estimator = FakePose("back")
+        for i in range(3):                                              # his back in the OLD outfit
+            self.take("back", unit(self.dirs[20] + 0.4 * self.dirs[21 + i]), [self.near_front()])
+        self.archive()
+        with sqlite3.connect(A.database.DB_PATH) as db:                 # today he wears something else
+            A._write_current_outfit(db, "P001", self.dirs[35].tobytes(), None, "red", "black", None)
+        entry = self.gallery()
+        live_back = unit(self.dirs[20] + 0.4 * self.dirs[25])         # the old outfit again, from behind
+        self.assertLess(max(A.cross_cam_reid.cosine(v["appearance"], live_back)
+                            for v in A._gallery_variants(entry)), 0.2)   # no saved front photo matches it
+        sim, variant = A._best_outfit_match(entry, live_back)
+        self.assertGreater(sim, 0.8)                                    # the earlier outfit's back images do
+        self.assertIn("outfit_id", variant)                             # ...and it is the earlier outfit
+
+    def test_an_earlier_outfit_keeps_its_newest_ten_per_view(self):
+        for _ in range(12):
+            self.take("front", self.near_front())
+        self.archive()
+        self.assertEqual(len(self.rows("front")), A.ARCHIVED_VIEW_KEEP)
+        self.assertEqual(len(list((A.AUTO_VIEW_DIR / "P001" / "front").glob("*.jpg"))), A.ARCHIVED_VIEW_KEEP)
+
+    def test_deleting_the_outfit_deletes_its_images(self):
+        for _ in range(3):
+            self.take("front", self.near_front())
+        oid = self.archive()
+        with contextlib.closing(sqlite3.connect(A.database.DB_PATH)) as db:
+            db.execute("DELETE FROM authorized_outfits WHERE id=?", (oid,))
+            A._drop_orphan_outfit_samples(db)
             db.commit()
         self.assertEqual(self.rows(), [])
         self.assertEqual(list((A.AUTO_VIEW_DIR / "P001" / "front").glob("*.jpg")), [])

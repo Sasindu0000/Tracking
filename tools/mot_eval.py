@@ -21,6 +21,8 @@ from smart_security.tracking.scenarios import SCENARIOS, embed_fn, run_scenario,
 ENGINES = {
     "kalman": lambda: body_tracker.BodyTracker(body_tracker.TrackerConfig()),
     "kalman2": lambda: BodyTrackerV2(TrackerV2Config()),
+    "bytetrack": lambda: __import__("smart_security.tracking.bytetrack", fromlist=["x"]).ByteTrackTracker(
+        body_tracker.TrackerConfig()),
 }
 
 

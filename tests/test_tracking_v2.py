@@ -104,5 +104,64 @@ class MaskAwareNms(unittest.TestCase):
         self.assertGreater(body_tracker.iou_matrix(np.array([[150, 80, 310, 560]]), np.array([[180, 80, 340, 560]]))[0, 0], 0.5)
 
 
+class RealFootageRegressions(unittest.TestCase):
+    """Two causes of IDs changing / vanishing when people come close, found by replaying
+    recorded Entrance-camera footage through the real detector + OSNet (2026-11-28)."""
+
+    def test_assignment_never_trades_good_matches_for_more_matches(self):
+        # Frame 5145: track #2's own box cost 0.04, a neighbour track could only reach that box at 0.69.
+        # rows = tracks (#2, #23, #27), cols = detections; INF = gated out.
+        INF = float("inf")
+        cost = np.array([[0.04, 0.64, INF],
+                         [0.69, INF, INF],
+                         [0.67, 0.15, 0.38]])
+        matches, _, unmatched_cols = body_tracker._assign(np.where(np.isfinite(cost), cost, 1e6), 0.70)
+        self.assertIn((0, 0), matches)       # #2 keeps its own box
+        self.assertIn((2, 1), matches)       # #27 keeps its own box
+        self.assertNotIn((1, 0), matches)    # #23 does not steal it
+
+    def _track_with_cut_off_box(self):
+        rng = np.random.default_rng(3)
+        emb = unit(rng.normal(size=512))
+        trk = BodyTrackerV2(TrackerV2Config(min_hits=1))
+        t = 0.0
+        for k in range(6):                   # walking, fully visible, 470 px tall
+            trk.update([{"x1": 100 + 4 * k, "y1": 100, "x2": 280 + 4 * k, "y2": 570, "score": 0.9,
+                         "embedding": unit(emb + 0.02 * rng.normal(size=512))}], t, frame_wh=(1920, 1080))
+            t += 0.2
+        front = unit(rng.normal(size=512))  # someone walks in front: the box shrinks to head + shoulders
+        for bottom in (470, 380, 300, 240, 230, 230):
+            trk.update([{"x1": 124, "y1": 100, "x2": 304, "y2": bottom, "score": 0.6,
+                         "embedding": unit(emb + 0.02 * rng.normal(size=512))},
+                        {"x1": 150, "y1": 160, "x2": 330, "y2": 640, "score": 0.9, "embedding": front}],
+                       t, frame_wh=(1920, 1080))
+            t += 0.2
+        for _ in range(4):                   # then fully hidden for 0.8 s (only the front person detected)
+            trk.update([{"x1": 150, "y1": 160, "x2": 330, "y2": 640, "score": 0.9, "embedding": front}],
+                       t, frame_wh=(1920, 1080))
+            t += 0.2
+        self.front = front
+        return trk, emb, rng, t
+
+    def test_person_stepping_out_from_behind_keeps_id(self):
+        trk, emb, rng, t = self._track_with_cut_off_box()
+        tid = trk.tracks[0].track_id
+        trk.update([{"x1": 124, "y1": 100, "x2": 304, "y2": 570, "score": 0.9,   # full body again
+                     "embedding": unit(emb + 0.02 * rng.normal(size=512))},
+                    {"x1": 250, "y1": 160, "x2": 430, "y2": 640, "score": 0.9, "embedding": self.front}],
+                   t, frame_wh=(1920, 1080))
+        self.assertIn(tid, [tr.track_id for tr in trk.tracks if tr.matched_now])
+        self.assertEqual(len({tr.track_id for tr in trk.tracks}), 2)   # no third ID for the same person
+
+    def test_taller_box_with_other_clothes_is_not_taken(self):
+        trk, emb, rng, t = self._track_with_cut_off_box()
+        tid = trk.tracks[0].track_id
+        trk.update([{"x1": 124, "y1": 100, "x2": 304, "y2": 570, "score": 0.9,
+                     "embedding": unit(rng.normal(size=512))},
+                    {"x1": 250, "y1": 160, "x2": 430, "y2": 640, "score": 0.9, "embedding": self.front}],
+                   t, frame_wh=(1920, 1080))
+        self.assertNotIn(tid, [tr.track_id for tr in trk.tracks if tr.matched_now])
+
+
 if __name__ == "__main__":
     unittest.main()

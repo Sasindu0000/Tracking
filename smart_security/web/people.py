@@ -8,7 +8,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 from smart_security.auth import acting_role, admin_required, login_required
 from smart_security.database import get_db, get_settings
-from smart_security.app import (media_url, osnet_model_key, _clear_outfit_views, _admin_count, _appearance_embedding_from_upload,
+from smart_security.app import (media_url, osnet_model_key, _clear_outfit_views, _drop_orphan_outfit_samples, _admin_count, _appearance_embedding_from_upload,
     _authorized_session_profiles, _clear_walk_dataset, _direct_entry_max_age, _last_alt_persist,
     _last_authorized_persist, _last_continuous_profile_check, _outfit_validity, _password_problem,
     _pose_vector_from_upload, _shape_vector_from_upload, _USERNAME_RE, _utc_text_to_local,
@@ -324,6 +324,7 @@ def clear_person_appearance(person_pk):
     if person and person["person_id"]:
         get_db().execute("DELETE FROM authorized_appearance WHERE person_id=?", (person["person_id"],))
         get_db().execute("DELETE FROM authorized_outfits WHERE person_id=?", (person["person_id"],))
+        _drop_orphan_outfit_samples(get_db())   # those outfits' front / back images
         get_db().commit()
         invalidate_authorized_appearance_gallery()
         flash("Clothing/body profile cleared - ita passe real face confirmation ekakin aluthen hadenawa.", "success")
@@ -387,10 +388,11 @@ def saved_profiles_page():
     shape_at = {r[0]: r[1] for r in db.execute("SELECT person_id, updated_at FROM body_shape_features")}
     pose_at = {r[0]: r[1] for r in db.execute("SELECT person_id, updated_at FROM pose_features")}
     valid_hours = _direct_entry_max_age(get_settings())
-    views = {}   # person_id -> {"front": [url, ...], "back": [...]}: auto-saved images of the current outfit
-    for r in db.execute("SELECT person_id, view, image FROM outfit_samples WHERE model=? AND image<>'' "
+    views = {}   # (person_id, outfit_id or None) -> {"front": [url, ...], "back": [...]}: auto-saved images
+    for r in db.execute("SELECT person_id, outfit_id, view, image FROM outfit_samples WHERE model=? AND image<>'' "
                         "ORDER BY id DESC", (osnet_model_key(),)):
-        views.setdefault(r["person_id"], {"front": [], "back": []}).setdefault(r["view"], []).append(media_url(r["image"]))
+        views.setdefault((r["person_id"], r["outfit_id"]), {"front": [], "back": []}).setdefault(
+            r["view"], []).append(media_url(r["image"]))
     with_profiles, without = [], []
     for p in people:
         pid = p["person_id"]
@@ -401,13 +403,14 @@ def saved_profiles_page():
                             "back_upper": cur["back_upper"], "back_lower": cur["back_lower"],
                             "has_back": bool(cur["has_back"]), "has_photo": bool(cur["has_photo"]),
                             "saved": _utc_text_to_local(cur["updated_at"]), "seen": None,
-                            "views": views.get(pid, {"front": [], "back": []}),
+                            "views": views.get((pid, None), {"front": [], "back": []}),
                             **_outfit_validity(cur["updated_at"], valid_hours)})
         for o in older.get(pid, []):
             outfits.append({"kind": "outfit", "key": str(o["id"]), "upper": o["upper_color"], "lower": o["lower_color"],
                             "back_upper": o["back_upper"], "back_lower": o["back_lower"],
                             "has_back": bool(o["has_back"]), "has_photo": bool(o["has_photo"]),
                             "saved": _utc_text_to_local(o["saved_at"]), "seen": _utc_text_to_local(o["last_seen_at"]),
+                            "views": views.get((pid, o["id"]), {"front": [], "back": []}),
                             **_outfit_validity(o["last_seen_at"], valid_hours, OUTFIT_KEEP_DAYS)})
         item = {"person": p, "outfits": outfits,
                 "shape_at": _utc_text_to_local(shape_at[pid]) if pid in shape_at else None,
@@ -447,12 +450,13 @@ def saved_profile_delete():
         if row:
             pid = row[0]
             db.execute("DELETE FROM authorized_outfits WHERE id=?", (int(key),))
+            _drop_orphan_outfit_samples(db)   # its front / back images
             msg = "Saved outfit deleted."
     elif kind == "current" and key:
         pid = key
         db.execute("DELETE FROM authorized_appearance WHERE person_id=?", (pid,))
         db.execute("DELETE FROM authorized_band_profiles WHERE person_id=?", (pid,))
-        _clear_outfit_views(db, pid)   # its front / back images
+        _clear_outfit_views(db, pid, current_only=True)   # its front / back images (earlier outfits keep theirs)
         newest = db.execute(
             "SELECT id, appearance_embedding, appearance_embedding_alt, upper_color, lower_color, snapshot, last_seen_at "
             "FROM authorized_outfits WHERE person_id=? ORDER BY last_seen_at DESC, id DESC LIMIT 1", (pid,)).fetchone()
@@ -460,6 +464,7 @@ def saved_profile_delete():
             _write_current_outfit(db, pid, newest[1], newest[2], newest[3], newest[4], newest[5])
             # Keep its real age: a promoted old outfit must not look freshly confirmed.
             db.execute("UPDATE authorized_appearance SET updated_at=? WHERE person_id=?", (newest[6], pid))
+            db.execute("UPDATE outfit_samples SET outfit_id=NULL WHERE outfit_id=?", (newest[0],))   # its images too
             db.execute("DELETE FROM authorized_outfits WHERE id=?", (newest[0],))
             msg = "Current outfit deleted - the most recent earlier outfit is now the current one."
         else:

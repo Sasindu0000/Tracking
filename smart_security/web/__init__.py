@@ -14,4 +14,4 @@ URLs and endpoint names (url_for("events"), ...) are the same as before the spli
   settings   System Settings switches (detection, tracking, ESP32, alarm)
   ai         AI Assistant
 """
-from smart_security.web import access, account, ai, cameras, dashboard, events, people, settings  # noqa: F401
+from smart_security.web import access, account, ai, cameras, dashboard, events, invites, people, settings  # noqa: F401

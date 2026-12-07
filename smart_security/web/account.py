@@ -1,9 +1,12 @@
-"""Login, logout, own profile, theme, view switching."""
+"""Login, logout, admin sign-up (with the Admin Setup Key), own profile, theme, view switching."""
+import sqlite3
 from flask import flash, g, jsonify, redirect, render_template, request, session, url_for
-from werkzeug.security import check_password_hash
-from smart_security.auth import _login_failed, _login_ok, _login_wait_seconds, current_user, in_user_view, login_required
+from werkzeug.security import check_password_hash, generate_password_hash
+from smart_security.auth import (SIGNUP_LOCK_NAME, _login_failed, _login_ok, _login_wait_seconds,
+                                 consume_admin_setup_key, current_user, in_user_view, login_required)
 from smart_security.database import get_db
-from smart_security.app import (_remove_profile_photo, _save_profile_photo, app)  # noqa: E402
+from smart_security.app import (_password_problem, _remove_profile_photo, _save_profile_photo, _USERNAME_RE,
+                                app)  # noqa: E402
 
 
 @app.route("/favicon.ico")
@@ -91,6 +94,51 @@ def admin_login():
         _login_failed(username)
         flash("Admin username or password invalid.", "error")
     return render_template("admin_login.html")
+
+
+@app.route("/admin-signup", methods=["GET", "POST"])
+def admin_signup():
+    """Create an ADMIN account from the Admin Login page. Needs the Admin Setup Key (Settings > User
+    Management, or instance/keys/admin_setup_key.txt on the server). A key creates one admin and is then
+    replaced. Wrong keys count towards the login lockout of this computer."""
+    form = {k: request.form.get(k, "").strip() for k in ("username", "full_name", "email", "department")}
+    if request.method == "POST":
+        wait = _login_wait_seconds(SIGNUP_LOCK_NAME)
+        if wait:
+            flash(f"Too many wrong attempts. Please wait {max(1, round(wait / 60))} minute(s) and try again.", "error")
+            return render_template("admin_signup.html", form=form), 429
+        username, password = form["username"], request.form.get("password", "")
+        problem = None
+        if not _USERNAME_RE.match(username):
+            problem = "Username must be 3–32 characters: letters, numbers, dot, dash or underscore."
+        elif get_db().execute("SELECT 1 FROM users WHERE username=? COLLATE NOCASE", (username,)).fetchone():
+            problem = f"Username '{username}' already exists."
+        else:
+            problem = _password_problem(password, request.form.get("confirm_password", ""), "admin")
+        if problem:   # checked BEFORE the key, so a typo here does not use the key up
+            flash(problem, "error")
+            return render_template("admin_signup.html", form=form), 400
+        if not consume_admin_setup_key(request.form.get("setup_key", "")):
+            _login_failed(SIGNUP_LOCK_NAME)
+            print(f"[Security] Admin sign-up with a wrong setup key from {request.remote_addr} (username '{username}')")
+            flash("Admin Setup Key is not correct. Ask an existing administrator for the current key.", "error")
+            return render_template("admin_signup.html", form=form), 403
+        db = get_db()
+        try:
+            db.execute("""INSERT INTO users(username,password_hash,role,full_name,email,department)
+                          VALUES(?,?,'admin',?,?,?)""",
+                       (username, generate_password_hash(password), form["full_name"], form["email"],
+                        form["department"]))
+            db.commit()
+        except sqlite3.IntegrityError:
+            flash(f"Username '{username}' already exists.", "error")
+            return render_template("admin_signup.html", form=form), 400
+        _login_ok(SIGNUP_LOCK_NAME)
+        print(f"[Security] Admin account '{username}' created by sign-up from {request.remote_addr}; "
+              f"the Admin Setup Key was replaced.")
+        flash(f"Admin account '{username}' created. Please log in.", "success")
+        return redirect(url_for("admin_login"))
+    return render_template("admin_signup.html", form=form)
 
 
 @app.route("/switch-admin-view")

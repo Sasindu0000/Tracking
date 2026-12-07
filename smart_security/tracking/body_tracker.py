@@ -168,15 +168,28 @@ def iou_matrix(a, b):
 
 
 def _assign(cost, max_cost):
-    """Min-cost assignment with a gate. Returns (matches, unmatched_rows, unmatched_cols)."""
+    """Min-cost assignment with a gate. Returns (matches, unmatched_rows, unmatched_cols).
+
+    Every track (row) and every detection (column) may also stay UNMATCHED, at max_cost / 2 each
+    (lapjv's extend_cost + cost_limit, as ByteTrack uses it). The old version replaced gated pairs
+    with one flat penalty, which made the solver maximise the NUMBER of matches first: with people
+    close together it chose three poor pairs (0.69 + 0.64 + 0.38) over two near-perfect ones
+    (0.04 + 0.15) - a neighbour's track took a person's box, the real owner went unmatched, and
+    the ID jumped to the wrong person or vanished (Entrance camera, 2026-11-28)."""
     n, m = cost.shape
     if n == 0 or m == 0:
         return [], list(range(n)), list(range(m))
     if linear_sum_assignment is not None:
-        big = cost.copy()
-        big[big > max_cost] = max_cost + 1e3
-        rows, cols = linear_sum_assignment(big)
-        matches = [(r, c) for r, c in zip(rows, cols) if cost[r, c] <= max_cost]
+        big = 1e9
+        half = max_cost / 2.0
+        ext = np.full((n + m, m + n), big)
+        c = np.asarray(cost, dtype=np.float64)
+        ext[:n, :m] = np.where(c <= max_cost, c, big)
+        ext[:n, m:] = np.where(np.eye(n, dtype=bool), half, big)   # track i stays unmatched
+        ext[n:, :m] = np.where(np.eye(m, dtype=bool), half, big)   # detection j stays unmatched
+        ext[n:, m:] = 0.0
+        rows, cols = linear_sum_assignment(ext)
+        matches = [(r, c_) for r, c_ in zip(rows, cols) if r < n and c_ < m and cost[r, c_] <= max_cost]
     else:
         matches, used_r, used_c = [], set(), set()
         for idx in np.argsort(cost, axis=None):

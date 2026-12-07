@@ -195,6 +195,15 @@ except Exception as _bt_exc:
     print(f"[BodyTracker] body_tracker.py not available: {_bt_exc}")
 # "kalman2": occlusion-aware, appearance-assisted tracker (tracking/ package) - same interface;
 # switching back to "kalman" in Settings is the rollback.
+# "bytetrack": the original ByteTrack (Ultralytics BYTETracker) - motion + overlap only, no clothes.
+try:
+    from smart_security.tracking import bytetrack as bytetrack_mod
+    if not bytetrack_mod.available():
+        print(f"[BodyTracker] ByteTrack not available: {bytetrack_mod.IMPORT_ERROR}")
+        bytetrack_mod = None
+except Exception as _bt2_exc:
+    bytetrack_mod = None
+    print(f"[BodyTracker] tracking/bytetrack.py not available: {_bt2_exc}")
 try:
     from smart_security import tracking as tracking_v2
 except Exception as _tv2_exc:
@@ -249,6 +258,17 @@ def no_cache_logged_in_pages(response):
     re-checks access (e.g. an admin in User View cannot go back into admin pages)."""
     if session.get("user_id") and response.mimetype == "text/html":
         response.headers["Cache-Control"] = "no-store, max-age=0"
+    return response
+
+
+@app.after_request
+def security_headers(response):
+    """Browser protections on every response: no framing by other websites (clickjacking of the admin
+    pages), no MIME guessing, and no page address leaked to other sites in the Referer header.
+    (No Content-Security-Policy yet: the pages use inline scripts.)"""
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
     return response
 
 
@@ -665,6 +685,15 @@ def record_line_crossing(camera_id, camera_name, direction, track):
 # ---------------- Access History (IN time / OUT time per person) ----------------
 ACCESS_PAIR_WINDOW_HOURS = 24          # an OUT is paired with an open IN from the last 24 hours
 UNKNOWN_MATCH_THRESHOLD = 0.42         # same cosine threshold as registered-face recognition
+# Cross-camera accuracy (measured 2026-12-07 on this site's registered-face event photos, ArcFace):
+#   same person, OTHER camera: median 0.40 | different people: median 0.15, 0.15% of pairs reach 0.42.
+# Clothes between cameras do not separate people (same 0.67 vs different 0.65), so blending them in only lifted
+# strangers: a 0.35 face + 0.62 clothes = 0.42. With ~10 visitors in the gallery that gave a stranger someone's
+# U-code ~9% of the time instead of ~1.4% (face alone). Now clothes are blended only for a visitor last seen on
+# THIS camera (where they are reliable: same 0.87 vs different 0.58).
+UNKNOWN_MATCH_MARGIN = 0.05            # best visitor must lead the next one by this much...
+UNKNOWN_SAME_VISITOR_SIM = 0.50        # ...unless the two saved faces are this alike (two IDs of one person)
+UNKNOWN_UPDATE_MIN_FACE = 0.50         # only a match this strong updates the saved face (a wrong match can't drift it)
 UNKNOWN_GALLERY_DAYS = 30              # unknown visitor IDs are remembered for 30 days
 # Same-camera continuity when a tracked face disappears (turned away, hood, mask):
 # bridge the track onto a faceless YOLO person box using clothing/body similarity
@@ -827,7 +856,7 @@ def _roi_contains_point(polygon, cx, cy):
 # Multiple outfits per person (see authorized_outfits). A person keeps their
 # CURRENT outfit plus up to MAX_SAVED_OUTFITS - 1 earlier ones; an older outfit not
 # seen (face-confirmed) for OUTFIT_KEEP_DAYS is forgotten automatically.
-MAX_SAVED_OUTFITS = 5
+MAX_SAVED_OUTFITS = 10
 OUTFIT_KEEP_DAYS = 30
 
 
@@ -858,21 +887,32 @@ def _prune_outfits(db, person_id):
         "SELECT id FROM authorized_outfits WHERE person_id=? ORDER BY last_seen_at DESC, id DESC", (person_id,))]
     for oid in ids[MAX_SAVED_OUTFITS - 1:]:
         db.execute("DELETE FROM authorized_outfits WHERE id=?", (oid,))
+    _drop_orphan_outfit_samples(db)
 
 
 def _archive_current_outfit(db, person_id):
     """Move person_id's CURRENT outfit into the saved-outfits list (kept for matching)."""
-    db.execute("""INSERT INTO authorized_outfits(person_id, appearance_embedding, appearance_embedding_alt,
+    cur = db.execute("""INSERT INTO authorized_outfits(person_id, appearance_embedding, appearance_embedding_alt,
                                                  upper_color, lower_color, snapshot, saved_at, last_seen_at,
                                                  back_upper, back_lower)
                   SELECT person_id, appearance_embedding, appearance_embedding_alt, upper_color, lower_color,
                          snapshot, updated_at, updated_at, back_upper, back_lower
                   FROM authorized_appearance WHERE person_id=?""", (person_id,))
+    # The front / back images go WITH that outfit (kept, shown and matched until it is deleted) -
+    # the newest ARCHIVED_VIEW_KEEP of each view; the next outfit starts collecting its own.
+    if cur.rowcount and cur.lastrowid:
+        db.execute("UPDATE outfit_samples SET outfit_id=? WHERE person_id=? AND outfit_id IS NULL",
+                   (cur.lastrowid, person_id))
+        for view in ("front", "back"):
+            extra = [int(r[0]) for r in db.execute(
+                "SELECT id FROM outfit_samples WHERE outfit_id=? AND view=? ORDER BY id DESC",
+                (cur.lastrowid, view)).fetchall()[ARCHIVED_VIEW_KEEP:]]
+            if extra:
+                _delete_outfit_samples(db, "id IN (%s)" % ",".join("?" * len(extra)), extra)
+    _clear_outfit_views(db, person_id, current_only=True)   # nothing left there now; safety only
     _prune_outfits(db, person_id)
-    # The near/far vectors and the front / back images belong to the outfit that was current -
-    # not to the next one.
+    # The near/far vectors belong to the outfit that was current - not to the next one.
     db.execute("DELETE FROM authorized_band_profiles WHERE person_id=?", (person_id,))
-    _clear_outfit_views(db, person_id)
 
 
 def _write_current_outfit(db, person_id, emb_bytes, alt_bytes, upper_color, lower_color, snapshot, samples=1,
@@ -1000,6 +1040,7 @@ def maybe_refresh_authorized_profile(person_id, appearance, camera_id, db=None,
                         "FROM authorized_outfits WHERE id=?", (best_id,)).fetchone()
                     own_db.execute("DELETE FROM authorized_outfits WHERE id=?", (best_id,))
                     _archive_current_outfit(own_db, person_id)
+                    own_db.execute("UPDATE outfit_samples SET outfit_id=NULL WHERE outfit_id=?", (best_id,))
                     _write_current_outfit(own_db, person_id, emb_bytes, old[0], upper_color or old[1],
                                           lower_color or old[2], snapshot or old[3])
                     result = "switched"
@@ -1413,6 +1454,7 @@ def _load_authorized_appearance_gallery(db):
                ORDER BY o.last_seen_at DESC""").fetchall()
     except sqlite3.Error:
         outfit_rows = []
+    by_outfit = {}   # authorized_outfits.id -> its variant (for its saved front / back images below)
     for oid, person_id, blob, alt_blob, upper_color, lower_color, age_hours in outfit_rows:
         vec = _norm_vec(np.frombuffer(blob, dtype=np.float32)) if blob else None
         if not person_id or vec is None:
@@ -1425,7 +1467,8 @@ def _load_authorized_appearance_gallery(db):
         if person_id in gallery:
             gallery[person_id]["outfits"].append(variant)
         else:
-            gallery[person_id] = dict(variant, outfits=[])  # no current outfit: newest saved one stands in
+            variant = gallery[person_id] = dict(variant, outfits=[])  # no current outfit: newest saved one stands in
+        by_outfit[oid] = variant
     try:
         band_rows = db.execute("SELECT person_id, split, near_front, near_back, far_front, far_back, "
                                "upper_set, lower_set FROM authorized_band_profiles").fetchall()
@@ -1444,15 +1487,21 @@ def _load_authorized_appearance_gallery(db):
                 entry[key_] = [str(x) for x in json.loads(raw_ or "[]")]
             except (ValueError, TypeError):
                 entry[key_] = []
-    # Front / back images of the CURRENT outfit (see _auto_view_sample), made by the model in use.
+    # Front / back images (see _auto_view_sample), made by the model in use: outfit_id NULL = the CURRENT
+    # outfit's, otherwise the earlier outfit they were taken of (kept with it when the clothes changed).
     try:
-        sample_rows = db.execute("SELECT person_id, embedding FROM outfit_samples WHERE model=?",
+        sample_rows = db.execute("SELECT person_id, embedding, outfit_id FROM outfit_samples WHERE model=?",
                                  (osnet_model_key(),)).fetchall()
     except sqlite3.Error:
         sample_rows = []
-    for person_id, blob in sample_rows:
-        entry = gallery.get(person_id)
-        if entry is None or "outfit_id" in entry or not blob:
+    for person_id, blob, outfit_id in sample_rows:
+        if outfit_id is None:
+            entry = gallery.get(person_id)
+            if entry is not None and "outfit_id" in entry:
+                continue   # no current outfit any more
+        else:
+            entry = by_outfit.get(outfit_id)
+        if entry is None or not blob:
             continue
         vec = _norm_vec(np.frombuffer(blob, dtype=np.float32))
         if vec is not None:
@@ -2214,7 +2263,36 @@ FACELESS_PROMOTE_MIN_SCORE = 0.90   # fused clothing+colour(+shape+pose) score
 FACELESS_PROMOTE_MARGIN = 0.10      # ...and this far ahead of the next registered person
 CROSS_CAM_HANDOFF_BONUS = 0.05
 CROSS_CAM_MIN_TRANSIT_DEFAULT = 3.0     # s: faster than this between two cameras = not the same person
-CROSS_CAM_MAX_TRANSIT_DEFAULT = 180.0   # s: longer than this = no longer "just came from there"
+CROSS_CAM_MAX_TRANSIT_DEFAULT = 300.0   # s: default end of the walking window (= CROSS_CAM_MAX_MOVE_DEFAULT)
+
+
+# Maximum time between two cameras (Settings / Cross-Camera page): a person seen on the next camera LATER than
+# this after leaving the previous one is a new visit - never a Cross-Camera move and never a clothes hand-off.
+# It is also the end of the walking window (_cross_cam_time_params); it replaced "Longest Walk Between Cameras".
+CROSS_CAM_MAX_MOVE_CHOICES = (30, 60, 120, 300, 600, 1800)
+CROSS_CAM_MAX_MOVE_DEFAULT = 300
+_MAX_MOVE_CACHE = {"t": -1e9, "v": CROSS_CAM_MAX_MOVE_DEFAULT}
+
+
+def cross_cam_max_move(settings=None):
+    """Maximum seconds between leaving one camera and arriving at another for it to count as a move.
+    From `settings` when given, else app_settings (read at most every 2 s)."""
+    if settings is None:
+        now = time.monotonic()
+        if now - _MAX_MOVE_CACHE["t"] > 2.0:
+            try:
+                with __import__("contextlib").closing(sqlite3.connect(database.DB_PATH, timeout=1)) as db_:
+                    row = db_.execute("SELECT setting_value FROM app_settings "
+                                      "WHERE setting_key='cross_cam_max_move'").fetchone()
+                _MAX_MOVE_CACHE["v"] = int(row[0]) if row and str(row[0]).isdigit() else CROSS_CAM_MAX_MOVE_DEFAULT
+            except sqlite3.Error:
+                pass
+            _MAX_MOVE_CACHE["t"] = now
+        value = _MAX_MOVE_CACHE["v"]
+    else:
+        raw = str(settings.get("cross_cam_max_move", CROSS_CAM_MAX_MOVE_DEFAULT))
+        value = int(raw) if raw.isdigit() else CROSS_CAM_MAX_MOVE_DEFAULT
+    return value if value in CROSS_CAM_MAX_MOVE_CHOICES else CROSS_CAM_MAX_MOVE_DEFAULT
 
 
 def _cross_cam_time_params(settings):
@@ -2227,8 +2305,101 @@ def _cross_cam_time_params(settings):
         except (TypeError, ValueError):
             return default
     mn = num("cross_cam_min_transit", CROSS_CAM_MIN_TRANSIT_DEFAULT, 0.0, 60.0)
-    mx = max(mn + 1.0, num("cross_cam_max_transit", CROSS_CAM_MAX_TRANSIT_DEFAULT, 10.0, 1800.0))
+    mx = max(mn + 1.0, float(cross_cam_max_move(settings or {})))
     return mn, mx
+
+
+# ---- Learned camera routes -----------------------------------------------------------------------------
+# Real walking times between each PAIR of cameras, learned from FACE-confirmed moves (registered P-codes and
+# face U-codes) in global_person_sightings. One fixed window (3-180 s) for every pair was too loose for a
+# 5-second walk (Entrance <-> Main 1) and too tight for a staircase. Measured 2026-12-02: Entrance -> Main 1
+# median 8 s (6-16 s); Entrance -> Main-2 median 34 s (20-130 s).
+ROUTE_LEARN_DAYS = 30
+ROUTE_MIN_TRANSITS = 5          # a route is trusted only after this many face-confirmed moves
+ROUTE_MAX_GAP_SECONDS = 1800    # longer than this between two cameras = a new visit, not a walk
+ROUTE_RUN_GAP_SECONDS = 60      # sightings of one ID on one camera closer than this = one stay there
+ROUTE_FAST_FACTOR = 0.5         # faster than half the 10th-percentile walk = not physically possible
+ROUTE_SLOW_FACTOR = 1.5         # slower than 1.5 x the 90th percentile (+5 s) = "later", not a walk
+_CAMERA_ROUTES = {}             # (from_cam, to_cam) -> {"n","p10","p50","p90","min","max"}
+_CAMERA_ROUTES_LOCK = __import__("threading").Lock()
+
+
+def _route_transits(rows):
+    """[(from_cam, to_cam, seconds)] of face-confirmed moves from sighting rows (global_id, kind, camera_id,
+    seen_at) in time order: the gap from LEAVING one camera (last sighting of a stay) to ARRIVING at the next."""
+    stays = {}
+    for gid, kind, cam, seen in rows:
+        if kind not in ("known", "unknown") or cam is None:
+            continue   # body-only B-codes are not proof of who walked where
+        t = datetime.strptime(str(seen)[:19], "%Y-%m-%d %H:%M:%S")
+        seq = stays.setdefault(gid, [])
+        if seq and seq[-1][0] == cam and (t - seq[-1][2]).total_seconds() <= ROUTE_RUN_GAP_SECONDS:
+            seq[-1][2] = t
+        else:
+            seq.append([cam, t, t])
+    out = []
+    for seq in stays.values():
+        for a, b in zip(seq, seq[1:]):
+            gap = (b[1] - a[2]).total_seconds()
+            if a[0] != b[0] and 0 <= gap <= ROUTE_MAX_GAP_SECONDS:
+                out.append((int(a[0]), int(b[0]), gap))
+    return out
+
+
+def learn_camera_routes(db=None):
+    """Re-learn every camera pair's walking time from the last ROUTE_LEARN_DAYS of face-confirmed moves and
+    save it to camera_routes. Returns {(from, to): stats} of the trusted routes (>= ROUTE_MIN_TRANSITS)."""
+    import numpy as np
+    own = db is None
+    db = db or sqlite3.connect(database.DB_PATH, timeout=5)
+    try:
+        rows = db.execute("""SELECT global_id, kind, camera_id, seen_at FROM global_person_sightings
+                             WHERE seen_at >= datetime('now', ?) AND COALESCE(linked_by, '') != 'clothes'
+                             ORDER BY seen_at, id""",
+                          (f"-{ROUTE_LEARN_DAYS} days",)).fetchall()
+        per = {}
+        for a, b, gap in _route_transits(rows):
+            per.setdefault((a, b), []).append(gap)
+        routes = {}
+        for (a, b), gaps in per.items():
+            if len(gaps) < ROUTE_MIN_TRANSITS:
+                continue
+            p10, p50, p90 = (float(x) for x in np.percentile(np.asarray(gaps), [10, 50, 90]))
+            routes[(a, b)] = {"n": len(gaps), "p10": p10, "p50": p50, "p90": p90,
+                              "min": p10 * ROUTE_FAST_FACTOR, "max": p90 * ROUTE_SLOW_FACTOR + 5.0}
+        db.execute("DELETE FROM camera_routes")
+        db.executemany("""INSERT INTO camera_routes(from_camera_id, to_camera_id, transits, p10, p50, p90,
+                                                    min_seconds, max_seconds) VALUES(?,?,?,?,?,?,?,?)""",
+                       [(a, b, r["n"], r["p10"], r["p50"], r["p90"], r["min"], r["max"]) for (a, b), r in routes.items()])
+        db.commit()
+    finally:
+        if own:
+            db.close()
+    with _CAMERA_ROUTES_LOCK:
+        _CAMERA_ROUTES.clear()
+        _CAMERA_ROUTES.update(routes)
+    if routes:
+        print(f"[Routes] Learned {len(routes)} camera route(s) from face-confirmed moves: " + "; ".join(
+            f"{a}->{b} ~{r['p50']:.0f}s ({r['n']})" for (a, b), r in sorted(routes.items())))
+    return routes
+
+
+def camera_route(from_cam, to_cam):
+    """Learned walking time between two cameras, or None (not enough face-confirmed moves yet)."""
+    try:
+        key = (int(from_cam), int(to_cam))
+    except (TypeError, ValueError):
+        return None
+    with _CAMERA_ROUTES_LOCK:
+        r = _CAMERA_ROUTES.get(key)
+        return dict(r) if r else None
+
+
+def route_too_fast(from_cam, to_cam, gap_seconds):
+    """True when this walk is faster than ANY face-confirmed walk on that route allows (half its 10th
+    percentile): the same person can't be on both cameras, so the match must be someone else."""
+    r = camera_route(from_cam, to_cam)
+    return r is not None and gap_seconds < r["min"]
 
 
 def _faceless_authorized_ok(settings, registered_status, best, results, time_check_on):
@@ -2622,7 +2793,41 @@ def _record_camera_transition(global_id, transition, db=None):
         print(f"[GlobalIDManager] Could not log camera transition for {global_id}: {exc}")
 
 
-def record_global_sighting(global_id, kind, label, camera_id, camera_name="", db=None):
+_CLOTHES_LINKS = {}            # (code, camera_id) -> monotonic time: code carried onto this camera by clothes alone
+_CLOTHES_LINKS_LOCK = __import__("threading").Lock()
+CLOTHES_LINK_KEEP_SECONDS = 6 * 3600
+
+
+def mark_clothes_link(code, camera_id):
+    """The cross-camera clothes hand-off gave `code` to a person on `camera_id`: until their face confirms it
+    there, this camera's sightings of the code are recorded as linked_by='clothes' (a possible match)."""
+    if not code or camera_id is None:
+        return
+    now = time.monotonic()
+    with _CLOTHES_LINKS_LOCK:
+        if len(_CLOTHES_LINKS) > 2000:
+            for k in [k for k, t in _CLOTHES_LINKS.items() if now - t > CLOTHES_LINK_KEEP_SECONDS]:
+                _CLOTHES_LINKS.pop(k, None)
+        _CLOTHES_LINKS[(str(code), int(camera_id))] = now
+
+
+def _clothes_linked(code, camera_id, by_face=False):
+    """True when `code` is on this camera only by clothes. A face match there (by_face) clears it."""
+    if camera_id is None:
+        return False
+    key = (str(code), int(camera_id))
+    with _CLOTHES_LINKS_LOCK:
+        if by_face:
+            _CLOTHES_LINKS.pop(key, None)
+            return False
+        t = _CLOTHES_LINKS.get(key)
+        if t is not None and time.monotonic() - t > CLOTHES_LINK_KEEP_SECONDS:
+            _CLOTHES_LINKS.pop(key, None)
+            return False
+        return t is not None
+
+
+def record_global_sighting(global_id, kind, label, camera_id, camera_name="", db=None, by_face=False):
     """Log one (throttled) sighting row for the Global Person Tracking view.
 
     Cheap on purpose: at most one row per (identity, camera) every
@@ -2638,6 +2843,7 @@ def record_global_sighting(global_id, kind, label, camera_id, camera_name="", db
     """
     if not global_id:
         return
+    linked = "clothes" if _clothes_linked(global_id, camera_id, by_face) else ""
     key = (str(global_id), int(camera_id) if camera_id is not None else -1)
     now = time.monotonic()
     with _sighting_lock:
@@ -2660,15 +2866,15 @@ def record_global_sighting(global_id, kind, label, camera_id, camera_name="", db
     try:
         if db is not None:
             db.execute("""INSERT INTO global_person_sightings
-                          (global_id, kind, label, camera_id, camera_name)
-                          VALUES (?,?,?,?,?)""",
-                       (str(global_id), kind, label or "", camera_id, camera_name or ""))
+                          (global_id, kind, label, camera_id, camera_name, linked_by)
+                          VALUES (?,?,?,?,?,?)""",
+                       (str(global_id), kind, label or "", camera_id, camera_name or "", linked))
         else:
             with sqlite3.connect(database.DB_PATH, timeout=2) as own_db:
                 own_db.execute("""INSERT INTO global_person_sightings
-                              (global_id, kind, label, camera_id, camera_name)
-                              VALUES (?,?,?,?,?)""",
-                           (str(global_id), kind, label or "", camera_id, camera_name or ""))
+                              (global_id, kind, label, camera_id, camera_name, linked_by)
+                              VALUES (?,?,?,?,?,?)""",
+                           (str(global_id), kind, label or "", camera_id, camera_name or "", linked))
                 own_db.commit()
     except sqlite3.Error as exc:
         print(f"[GlobalPersons] Could not log sighting for {global_id}: {exc}")
@@ -2678,40 +2884,225 @@ def _seed_next_body_code(db):
     """Resume numbering after B0042 instead of restarting at B0001 (keeps codes
     seen in Access History / the live view meaningful across app restarts)."""
     global _next_body_track_code
+    # body_persons alone is not enough: the Unknown purge empties it, and numbering then restarted at
+    # B0001 - a new person sharing a code with an earlier one still in the sightings history.
+    highest = 0
+    for sql in ("SELECT MAX(CAST(SUBSTR(code, 2) AS INTEGER)) FROM body_persons WHERE code LIKE 'B%'",
+                "SELECT MAX(CAST(SUBSTR(global_id, 2) AS INTEGER)) FROM global_person_sightings WHERE global_id LIKE 'B%'"):
+        try:
+            row = db.execute(sql).fetchone()
+            highest = max(highest, int(row[0] or 0) if row else 0)
+        except (sqlite3.Error, TypeError, ValueError):
+            pass
+    if highest:
+        _next_body_track_code = max(_next_body_track_code, highest + 1)
+
+
+# Cross-camera hand-off for UNKNOWN people (U-/B-codes). Measured on this system's own face-confirmed
+# Re-ID samples (MSMT17 OSNet): the same person on the SAME camera scores a median 0.73, but on a
+# DIFFERENT camera only 0.53 - about the same as two different people (0.49). So no absolute clothing
+# threshold can carry an identity between cameras. What does: a code that was last on ANOTHER camera
+# a plausible walk ago (Cross-Camera walking-time window) and that is not still visible there. Among
+# those few candidates the best clothing match wins if it reaches CROSS_CAM_BODY_HANDOFF_SIM and is
+# clearly ahead of the runner-up. Unknown codes only: this never names, promotes or trains a registered
+# person (Authorized / Blocked still need a face, or the stricter authorized gallery).
+# Re-measured 2026-11-28 on this site's own sighting crops (MSMT17, pose-checked bodies, P001 face-confirmed):
+#   Main -> Main-1   same person median 0.57 | different people median 0.55 (0.45 let 93% of strangers through)
+#   Main-1 -> Main   same person median 0.65 | different people median 0.61 (0.45 let 100% through)
+# The old 0.45 joined whoever happened to leave the other camera last - most "moves" on the Cross-Camera
+# page were two different people (or a hand / a sign). Only a clearly strong, clearly unique clothing match
+# may now carry a faceless code to another camera; a face-seen U-code still crosses cameras by its face.
+CROSS_CAM_BODY_HANDOFF_SIM = 0.70      # strangers reach this < 5% of the time on these cameras
+CROSS_CAM_BODY_HANDOFF_MARGIN = 0.10   # best candidate must lead the next one by this much
+# 2026-12-02, this site's face-labelled reid_samples (MSMT17, walk-averaged, same day, different cameras):
+# same person median 0.67, different people median 0.65 - at 0.70, 40% of real hand-offs pass but so do 25% of
+# strangers; at 0.75 MORE strangers pass than real ones. So the clothes-only hand-off is OFF by default
+# (Settings > Tracking > "Link Faceless People Between Cameras by Clothes"); a face links them instead.
+_BODY_HANDOFF_CACHE = {"t": -1e9, "on": False}
+
+
+def body_handoff_on():
+    """True when the admin switched the clothes-only cross-camera hand-off ON (read at most every 2 s)."""
+    now = time.monotonic()
+    if now - _BODY_HANDOFF_CACHE["t"] > 2.0:
+        try:
+            with __import__("contextlib").closing(sqlite3.connect(database.DB_PATH, timeout=1)) as db_:
+                row = db_.execute("SELECT setting_value FROM app_settings "
+                                  "WHERE setting_key='cross_cam_body_handoff'").fetchone()
+            _BODY_HANDOFF_CACHE["on"] = row is not None and str(row[0]) == "1"
+        except sqlite3.Error:
+            pass   # keep the last known value
+        _BODY_HANDOFF_CACHE["t"] = now
+    return _BODY_HANDOFF_CACHE["on"]
+# Same-camera re-entry: a code that was on THIS camera a moment ago (person stepped out of view, or the
+# tracker lost them for a few frames) comes back at this lower clothing score instead of the main
+# threshold. Same person / same camera scores a median 0.73 here; different people reach 0.65 only ~1%
+# of the time. A code still on a live track (someone standing there now) is never taken.
+# Re-calibrated 2026-12-02 on this site's face-labelled reid_samples (MSMT17): FIRST frame of a walk vs the
+# averaged look of an earlier walk on the same camera (<1 h): 0.65 gave 14% of strangers someone else's code,
+# 0.70 gives 3.5% and still keeps 85% of real returns (same person median 0.80, strangers median 0.54).
+SAME_CAM_REENTRY_SIM = 0.70
+SAME_CAM_REENTRY_SECONDS = BODY_MEMORY_SECONDS
+SAME_CAM_REENTRY_MARGIN = 0.05         # own margin: the cross-camera one is stricter on purpose
+SAME_CAM_FRAGMENT_SIM = 0.80          # two codes on one camera whose stored clothing is this alike = one person
+SAME_CAM_LIVE_SECONDS = 2.0            # fallback only, when the caller can't say which codes are in view
+
+
+def _codes_in_view(tracks):
+    """Codes on tracks actually SEEN this cycle (missed == 0). A track that lost its person this cycle is
+    still in the list for a couple of cycles, but its code is free: the new box is usually that person."""
+    return {str(c) for t in tracks if t.get("missed", 0) == 0
+            for c in (t.get("body_code"), t.get("unknown_code")) if c}
+_LIVE_CODE_CAMERA = {}                 # U-/B-code -> (camera_id, monotonic time) last carried by a live track
+_unknown_ttl_seconds = UNKNOWN_DATA_TTL_SECONDS   # refreshed by purge_unknown_data() (see _unknown_ttl())
+
+
+def _code_live_elsewhere(code, camera_id, now, time_params):
+    """True when this code is on a live track of ANOTHER camera right now (within the minimum walk)."""
+    seen = _LIVE_CODE_CAMERA.get(str(code))
+    if not seen or not time_params or seen[0] == camera_id:
+        return False
+    return now - seen[1] < time_params[0]
+
+
+def _refresh_body_code(code, appearance, camera_id, now):
+    """Keep an EXISTING code on its track: nudge its stored appearance and last-seen time.
+    False when the code is no longer in memory (purged) - the caller then matches afresh."""
+    import numpy as np
+    code = str(code)
+    if code.startswith("U"):
+        with ACCESS_HISTORY_LOCK:
+            entry = next((g for g in (_unknown_gallery or []) if g["code"] == code), None)
+            if entry is None:
+                return False
+            entry["appearance"] = cross_cam_reid.blend_embeddings(entry.get("appearance"), appearance)
+            emb = entry["appearance"]
+        try:
+            with sqlite3.connect(database.DB_PATH, timeout=2) as db:
+                db.execute("""UPDATE unknown_faces SET appearance_embedding=?, last_seen=datetime('now','localtime')
+                              WHERE code=?""", (np.asarray(emb, dtype=np.float32).tobytes(), code))
+                db.commit()
+        except sqlite3.Error as exc:
+            print(f"[CrossCamReID] Could not refresh appearance for {code}: {exc}")
+        return True
+    with BODY_TRACK_GALLERY_LOCK:
+        entry = next((g for g in BODY_TRACK_GALLERY if g["code"] == code), None)
+        if entry is None:
+            return False
+        entry["appearance"] = cross_cam_reid.blend_embeddings(entry["appearance"], appearance)
+        entry["last_seen"], entry["camera_id"] = now, camera_id
     try:
-        row = db.execute("SELECT code FROM body_persons ORDER BY id DESC LIMIT 1").fetchone()
-        if row and row[0]:
-            digits = "".join(ch for ch in str(row[0]) if ch.isdigit())
-            if digits:
-                _next_body_track_code = int(digits) + 1
-    except sqlite3.Error:
-        pass
+        with sqlite3.connect(database.DB_PATH, timeout=2) as db:
+            db.execute("UPDATE body_persons SET last_seen=CURRENT_TIMESTAMP WHERE code=?", (code,))
+            db.commit()
+    except sqlite3.Error as exc:
+        print(f"[CrossCamReID] Could not persist body code {code}: {exc}")
+    return True
 
 
-def assign_body_code(appearance, camera_id, camera_name="", threshold=None):
+REID_BODY_MIN_KP_CONF = 0.5   # a shoulder or a head keypoint at least this sure = a real person in the crop
+
+
+def _reid_body_ok(frame, person):
+    """True when this person box really shows a person (head or a shoulder found by the pose model).
+
+    YOLO calls a hand on a desk mouse, an arm reaching into a close-up camera, or a red wall sign "person".
+    Those crops got their own B-codes and - worse - were handed the code of whoever had just left the
+    other camera, filling the Cross-Camera page with false moves. Measured on this site's sighting crops:
+    this rule rejects 10/12 junk crops (all hands, the sign) and keeps 19/21 real people; a rejected real
+    person simply gets a code a cycle or two later from a clearer frame. Cached on the box for the cycle.
+    True when no pose model is loaded (old behaviour)."""
+    if person is None:
+        return True
+    cached = person.get("_reid_body_ok")
+    if cached is not None:
+        return cached
+    ok = True
+    if pose_estimator is not None and frame is not None:
+        try:
+            pose = pose_estimator.estimate_pose_from_box(frame, person)
+            if pose is None:
+                ok = False
+            else:
+                conf = [float(pose["keypoints"][i][2]) for i in (0, 1, 2, 3, 4, 5, 6)]  # head + shoulders
+                ok = max(conf) >= REID_BODY_MIN_KP_CONF
+        except Exception:
+            ok = True   # pose trouble must never stop tracking
+    person["_reid_body_ok"] = ok
+    return ok
+
+
+def assign_body_code(appearance, camera_id, camera_name="", threshold=None, current_code=None, time_params=None,
+                     in_view=None, body_ok=True):
     """Appearance-only identity for a faceless person, shared across every camera
     thread so the same code (and colour) follows them from camera to camera.
 
-    threshold overrides BODY_TRACK_THRESHOLD for this call - the live camera-worker
-    loop passes the current "Body/Clothing Match Sensitivity" setting value here
-    (see body_match_threshold()); callers that omit it (older call sites, tests)
-    keep the fixed BODY_TRACK_THRESHOLD, unchanged.
+    current_code: the code this track ALREADY carries. It is kept (its stored appearance refreshed)
+    instead of being re-decided every frame - re-deciding made one person's code change every few
+    seconds whenever a single frame scored under the threshold (same-camera scores vary 0.56-0.93).
 
-    Returns None if there is no appearance vector to match with. Checks the
-    Unknown-visitor face gallery FIRST (see the module comment above
-    BODY_TRACK_THRESHOLD): a match there reuses that U-code so one identity
-    carries through "clear face once, faceless after that." Only when nothing
-    there matches does it fall back to BODY_TRACK_GALLERY (any camera, reuses
-    a code above the threshold) or mint a brand-new B-code, persisted to
-    body_persons so it survives an app restart and shows up in the Global
-    Person Tracking view (see record_global_sighting()).
+    threshold overrides BODY_TRACK_THRESHOLD for this call - the live camera-worker
+    loop passes the current "Body/Clothing Match Sensitivity" setting value here.
+
+    in_view: codes on tracks seen on this camera THIS cycle (_codes_in_view) - never handed to a new box.
+
+    body_ok: False when the crop is not a real person (_reid_body_ok: a hand, a sign). Such a box keeps a
+    code it already has, but never gets a new one, never matches the galleries and never takes a hand-off.
+
+    time_params: (min_transit, max_transit) from _cross_cam_time_params(), or None when the walking-time
+    check is OFF. With it, a code still visible on another camera can't be matched here, and a code that
+    left another camera a plausible walk ago can be handed over (see CROSS_CAM_BODY_HANDOFF_SIM).
+
+    Order: keep current code -> Unknown-visitor (U) gallery -> faceless (B) gallery -> cross-camera
+    hand-off -> mint a new B-code (persisted to body_persons).
     """
     global _next_body_track_code, _body_code_seeded, _unknown_gallery
     if appearance is None:
-        return None
+        return current_code or None
     import numpy as np
     now = time.monotonic()
     min_sim = float(threshold) if threshold is not None else BODY_TRACK_THRESHOLD
+
+    # 0) This track already has a code: keep it.
+    if current_code and _refresh_body_code(current_code, appearance, camera_id, now):
+        record_global_sighting(str(current_code), "unknown" if str(current_code).startswith("U") else "body",
+                               "", camera_id, camera_name)
+        return str(current_code)
+    if not body_ok:
+        return None   # not a person: no code, no gallery entry, no sighting
+
+    handoff = []   # (sim, code, from_camera, gap) of codes that left another camera a plausible walk ago
+    reentry = []   # (sim, code, gap) of codes that were on THIS camera a moment ago
+
+    reentry_look = {}   # code -> stored appearance, to tell a rival from a fragment of the same person
+
+    def handoff_candidate(code, sim, look=None):
+        seen = _LIVE_CODE_CAMERA.get(str(code))
+        if not seen:
+            return
+        gap = now - seen[1]
+        if seen[0] == camera_id:
+            still_here = (str(code) in in_view) if in_view is not None else gap <= SAME_CAM_LIVE_SECONDS
+            if not still_here and gap <= SAME_CAM_REENTRY_SECONDS:
+                reentry.append((sim, str(code), gap))
+                reentry_look[str(code)] = look
+        else:
+            # Walking window: this route's learned walk time, else the Cross-Camera time settings, else the
+            # defaults (with the switch ON the hand-off always has a window, even if the time check is OFF).
+            route = camera_route(seen[0], camera_id)
+            lo, hi = ((route["min"], route["max"]) if route else
+                      (time_params or (CROSS_CAM_MIN_TRANSIT_DEFAULT, CROSS_CAM_MAX_TRANSIT_DEFAULT)))
+            if lo <= gap <= min(hi, cross_cam_max_move()):
+                handoff.append((sim, str(code), seen[0], gap))
+
+    # Clothes link a body to a code last seen on ANOTHER camera only when the admin allows it (body_handoff_on):
+    # across these cameras clothing does not tell people apart (one woman took a man's U2103, 2026-12-02).
+    def same_camera_or_allowed(code, fallback_cam=None):
+        # The plain gallery match is for THIS camera only. A code from another camera can only come over
+        # through the hand-off below (switch ON, inside the walking window, strong and clearly-best clothes).
+        seen = _LIVE_CODE_CAMERA.get(str(code))
+        cam = seen[0] if seen else fallback_cam
+        return cam is None or cam == camera_id
 
     # 1) Does this body match a visitor who already has a face-based U-code?
     with ACCESS_HISTORY_LOCK:
@@ -2723,64 +3114,98 @@ def assign_body_code(appearance, camera_id, camera_name="", threshold=None):
                 _unknown_gallery = []
         best_u, best_u_sim = None, 0.0
         for g in _unknown_gallery:
-            if g.get("appearance") is None:
+            if g.get("appearance") is None or _code_live_elsewhere(g["code"], camera_id, now, time_params):
                 continue
             sim = cross_cam_reid.cosine(g["appearance"], appearance)
-            if sim > best_u_sim:
+            handoff_candidate(g["code"], sim, g["appearance"])
+            if sim > best_u_sim and same_camera_or_allowed(g["code"]):
                 best_u, best_u_sim = g, sim
-        u_matched = best_u is not None and best_u_sim >= min_sim
-        if u_matched:
-            best_u["appearance"] = cross_cam_reid.blend_embeddings(best_u["appearance"], appearance)
-            u_code = best_u["code"]
-            u_appearance = best_u["appearance"]
-    if u_matched:
-        try:
-            with sqlite3.connect(database.DB_PATH, timeout=2) as db:
-                emb_bytes = np.asarray(u_appearance, dtype=np.float32).tobytes()
-                db.execute("""UPDATE unknown_faces SET appearance_embedding=?, last_seen=CURRENT_TIMESTAMP
-                              WHERE code=?""", (emb_bytes, u_code))
-                db.commit()
-        except sqlite3.Error as exc:
-            print(f"[CrossCamReID] Could not refresh appearance for {u_code}: {exc}")
+        u_code = best_u["code"] if best_u is not None and best_u_sim >= min_sim else None
+
+    # 2) No face-based match: the faceless-only body gallery.
+    best_b, best_b_sim = None, 0.0
+    if u_code is None:
+        with BODY_TRACK_GALLERY_LOCK:
+            if not _body_code_seeded:
+                _body_code_seeded = True
+                try:
+                    with sqlite3.connect(database.DB_PATH, timeout=2) as seed_db:
+                        _seed_next_body_code(seed_db)
+                except sqlite3.Error:
+                    pass
+            BODY_TRACK_GALLERY[:] = [g for g in BODY_TRACK_GALLERY
+                                      if now - g["last_seen"] <= max(BODY_TRACK_MAX_AGE_SECONDS, _unknown_ttl_seconds)]
+            for g in BODY_TRACK_GALLERY:
+                if _code_live_elsewhere(g["code"], camera_id, now, time_params):
+                    continue
+                sim = cross_cam_reid.cosine(g["appearance"], appearance)
+                handoff_candidate(g["code"], sim, g["appearance"])
+                if sim > best_b_sim and same_camera_or_allowed(g["code"], g.get("camera_id")):
+                    best_b, best_b_sim = g, sim
+    b_code = best_b["code"] if best_b is not None and best_b_sim >= min_sim else None
+
+    # 3a) Same-camera re-entry: the person who stepped out of THIS camera's view a moment ago.
+    if u_code is None and b_code is None and reentry:
+        reentry.sort(reverse=True)
+        sim, code, gap = reentry[0]
+        # A runner-up that LOOKS like the best candidate (stored clothing >= SAME_CAM_FRAGMENT_SIM) is an
+        # earlier fragment of the same person on this camera, not a rival: counting it made every split
+        # mint yet another code (one walk across Main-1 became B0795..B0799).
+        top_look = reentry_look.get(code)
+        rivals = [r for r in reentry[1:]
+                  if top_look is None or reentry_look.get(r[1]) is None
+                  or cross_cam_reid.cosine(top_look, reentry_look[r[1]]) < SAME_CAM_FRAGMENT_SIM]
+        runner_up = rivals[0][0] if rivals else 0.0
+        if sim >= SAME_CAM_REENTRY_SIM and sim - runner_up >= SAME_CAM_REENTRY_MARGIN:
+            print(f"[BodyID] cam {camera_id}: re-entry {code} after {gap:.0f}s (clothes {sim:.2f}, next {runner_up:.2f})")
+            if code.startswith("U"):
+                u_code = code
+            else:
+                b_code = code
+
+    # 3b) Cross-camera hand-off: someone who just walked out of another camera's view (OFF by default -
+    #     clothes alone can't tell people apart between these cameras, see body_handoff_on).
+    if u_code is None and b_code is None and handoff and body_handoff_on():
+        handoff.sort(reverse=True)
+        sim, code, from_cam, gap = handoff[0]
+        runner_up = handoff[1][0] if len(handoff) > 1 else 0.0
+        if sim >= CROSS_CAM_BODY_HANDOFF_SIM and sim - runner_up >= CROSS_CAM_BODY_HANDOFF_MARGIN:
+            print(f"[BodyID] cam {camera_id}: hand-off {code} from cam {from_cam} after {gap:.0f}s "
+                  f"(clothes {sim:.2f}, next {runner_up:.2f})")
+            mark_clothes_link(code, camera_id)   # a possible match until a face confirms it on this camera
+            if code.startswith("U"):
+                u_code = code
+            else:
+                b_code = code
+        else:
+            print(f"[BodyID] cam {camera_id}: no hand-off - best {code} from cam {from_cam} {gap:.0f}s ago "
+                  f"scored {sim:.2f} (need {CROSS_CAM_BODY_HANDOFF_SIM:.2f}, lead {sim - runner_up:.2f})")
+
+    if u_code is not None:
+        _refresh_body_code(u_code, appearance, camera_id, now)
         record_global_sighting(u_code, "unknown", "", camera_id, camera_name)
         return u_code
+    if b_code is not None:
+        _refresh_body_code(b_code, appearance, camera_id, now)
+        record_global_sighting(b_code, "body", "", camera_id, camera_name)
+        return b_code
 
-    # 2) No face-based match: fall back to the faceless-only body gallery.
-    is_new = False
+    # 4) Nobody matches: a new faceless identity.
     with BODY_TRACK_GALLERY_LOCK:
-        if not _body_code_seeded:
-            _body_code_seeded = True
-            try:
-                with sqlite3.connect(database.DB_PATH, timeout=2) as seed_db:
-                    _seed_next_body_code(seed_db)
-            except sqlite3.Error:
-                pass
-        BODY_TRACK_GALLERY[:] = [g for g in BODY_TRACK_GALLERY
-                                  if now - g["last_seen"] <= BODY_TRACK_MAX_AGE_SECONDS]
-        best, best_sim = None, 0.0
-        for g in BODY_TRACK_GALLERY:
-            sim = cross_cam_reid.cosine(g["appearance"], appearance)
-            if sim > best_sim:
-                best, best_sim = g, sim
-        if best is not None and best_sim >= min_sim:
-            best["appearance"] = cross_cam_reid.blend_embeddings(best["appearance"], appearance)
-            best["last_seen"] = now
-            best["camera_id"] = camera_id
-            code = best["code"]
-        else:
-            code = f"B{_next_body_track_code:04d}"
-            _next_body_track_code += 1
-            BODY_TRACK_GALLERY.append({"code": code, "appearance": appearance,
-                                        "last_seen": now, "camera_id": camera_id})
-            is_new = True
+        code = f"B{_next_body_track_code:04d}"
+        _next_body_track_code += 1
+        BODY_TRACK_GALLERY.append({"code": code, "appearance": appearance,
+                                    "last_seen": now, "camera_id": camera_id})
+    best_any = max((best_u_sim, best_b_sim))
+    busy = sorted(c for c in (in_view or ()) if c.startswith(("B", "U")))
+    top2 = ", ".join("%s %.2f" % (c, s) for s, c, _g in reentry[:2]) if reentry else "none"
+    print(f"[BodyID] cam {camera_id}: new {code} (best existing match {best_any:.2f} < {min_sim:.2f}; "
+          f"re-entry {top2}; in view {busy})")
     try:
         with sqlite3.connect(database.DB_PATH, timeout=2) as db:
-            if is_new:
-                emb_bytes = appearance.tobytes() if hasattr(appearance, "tobytes") else bytes(appearance)
-                db.execute("""INSERT OR IGNORE INTO body_persons (code, appearance_embedding)
-                              VALUES (?,?)""", (code, emb_bytes))
-            else:
-                db.execute("UPDATE body_persons SET last_seen=CURRENT_TIMESTAMP WHERE code=?", (code,))
+            emb_bytes = appearance.tobytes() if hasattr(appearance, "tobytes") else bytes(appearance)
+            db.execute("""INSERT OR IGNORE INTO body_persons (code, appearance_embedding)
+                          VALUES (?,?)""", (code, emb_bytes))
             db.commit()
     except sqlite3.Error as exc:
         print(f"[CrossCamReID] Could not persist body code {code}: {exc}")
@@ -2833,8 +3258,44 @@ def _load_unknown_gallery(db):
     return gallery
 
 
-def assign_unknown_code(db, embedding, appearance=None, camera_id=None, camera_name=""):
+UNKNOWN_REENTRY_FACE_MIN = 0.15   # face must not contradict (two different people score ~0.0-0.10)
+
+
+def _same_camera_visitor_by_clothes(gallery, face_scores, appearance, camera_id, in_view=None):
+    """Index of the visitor who was on THIS camera a moment ago and is the same person by clothes, when the
+    face alone fell short (side view, small, blurred): the same re-entry rule body B-codes use -
+    clothes >= SAME_CAM_FRAGMENT_SIM, last on this camera within SAME_CAM_REENTRY_SECONDS, not on a track
+    in view right now, clearly ahead of the runner-up - plus a face that does not contradict it.
+    Replayed Entrance footage: one woman got U1829 and U1832 16 s apart (face 0.25, clothes 0.87)."""
+    if cross_cam_reid is None:
+        return None
+    now = time.monotonic()
+    cands = []
+    for i, g in enumerate(gallery):
+        seen = _LIVE_CODE_CAMERA.get(str(g["code"]))
+        if g.get("appearance") is None or seen is None or seen[0] != camera_id:
+            continue
+        gap = now - seen[1]
+        still_here = (str(g["code"]) in in_view) if in_view is not None else gap <= SAME_CAM_LIVE_SECONDS
+        if still_here or gap > SAME_CAM_REENTRY_SECONDS:
+            continue
+        cands.append((float(cross_cam_reid.cosine(appearance, g["appearance"])), float(face_scores[i]), i))
+    if not cands:
+        return None
+    cands.sort(reverse=True)
+    sim, face, i = cands[0]
+    runner_up = cands[1][0] if len(cands) > 1 else 0.0
+    if sim >= SAME_CAM_FRAGMENT_SIM and face >= UNKNOWN_REENTRY_FACE_MIN and sim - runner_up >= SAME_CAM_REENTRY_MARGIN:
+        print(f"[Visitor] cam {camera_id}: {gallery[i]['code']} back in view (clothes {sim:.2f}, face {face:.2f})")
+        return i
+    return None
+
+
+def assign_unknown_code(db, embedding, appearance=None, camera_id=None, camera_name="", allow_new=True, in_view=None):
     """Return a stable temporary ID (U001...) for an unregistered face.
+
+    allow_new=False: only match an existing visitor (the face was too small / turned / unsure to start a
+    new identity - one blurry stair-case frame used to mint a new U-code every two seconds); None if no match.
 
     appearance is an optional clothing-colour vector (cross_cam_reid.extract_embedding)
     for the same detection. When the "Cross-Camera Matching" setting is on, it is
@@ -2857,25 +3318,58 @@ def assign_unknown_code(db, embedding, appearance=None, camera_id=None, camera_n
             same_shape = [g for g in _unknown_gallery if g["vec"].shape == vec.shape]
             if same_shape:
                 face_scores = np.stack([g["vec"] for g in same_shape]) @ vec
-                if use_reid and appearance is not None:
-                    blended = [cross_cam_reid.blend(float(face_scores[i]), cross_cam_reid.cosine(appearance, g["appearance"]), weight)
-                               if g["appearance"] is not None else float(face_scores[i])
-                               for i, g in enumerate(same_shape)]
-                else:
-                    blended = face_scores.tolist()
+                now_r = time.monotonic()
+                seen_at = [_LIVE_CODE_CAMERA.get(str(g["code"])) for g in same_shape]
+                # Clothes only for a visitor last seen on THIS camera: across cameras they lift strangers.
+                blended = [cross_cam_reid.blend(float(face_scores[i]), cross_cam_reid.cosine(appearance, g["appearance"]), weight)
+                           if (use_reid and appearance is not None and g["appearance"] is not None
+                               and camera_id is not None and seen_at[i] and seen_at[i][0] == camera_id)
+                           else float(face_scores[i])
+                           for i, g in enumerate(same_shape)]
+                if camera_id is not None:
+                    try:
+                        min_walk = float(_access_setting_str(db, "cross_cam_min_transit", "3"))
+                    except (TypeError, ValueError):
+                        min_walk = CROSS_CAM_MIN_TRANSIT_DEFAULT
+                    for i, seen in enumerate(seen_at):
+                        if not seen or seen[0] == camera_id:
+                            continue
+                        gap = now_r - seen[1]
+                        # Still on another camera's live track right now (cameras don't overlap): someone else.
+                        # Learned routes: quicker than anyone has really walked from there: someone else.
+                        if (min_walk > 0 and gap < max(min_walk, 2.0)) or route_too_fast(seen[0], camera_id, gap):
+                            blended[i] = -1.0
                 best = int(np.argmax(blended))
+                if float(blended[best]) >= UNKNOWN_MATCH_THRESHOLD and len(same_shape) > 1:
+                    order = np.argsort(blended)[::-1]
+                    second = int(order[1])
+                    if (float(blended[best]) - float(blended[second]) < UNKNOWN_MATCH_MARGIN
+                            and float(same_shape[best]["vec"] @ same_shape[second]["vec"]) < UNKNOWN_SAME_VISITOR_SIM):
+                        # Two different visitors fit almost equally: too close to call - take neither.
+                        print(f"[UnknownID] cam {camera_id}: {same_shape[best]['code']} {blended[best]:.2f} vs "
+                              f"{same_shape[second]['code']} {blended[second]:.2f} - too close, no match")
+                        blended = [min(b_, UNKNOWN_MATCH_THRESHOLD - 0.01) for b_ in blended]
+                if float(blended[best]) < UNKNOWN_MATCH_THRESHOLD and appearance is not None and camera_id is not None:
+                    alt = _same_camera_visitor_by_clothes(same_shape, face_scores, appearance, camera_id, in_view)
+                    if alt is not None:
+                        best, blended = alt, list(blended)
+                        blended[best] = UNKNOWN_MATCH_THRESHOLD   # accepted by the same-camera re-entry rule
                 if float(blended[best]) >= UNKNOWN_MATCH_THRESHOLD:
                     match = same_shape[best]
-                    # Blend in the new view so the ID follows small appearance changes.
-                    match["vec"] = _norm_vec(match["vec"] * 0.8 + vec * 0.2)
+                    # Blend in the new view so the ID follows small appearance changes - only from a strong face
+                    # match, so one borderline (possibly wrong) match can't drift the saved face toward someone else.
+                    if float(face_scores[best]) >= UNKNOWN_UPDATE_MIN_FACE:
+                        match["vec"] = _norm_vec(match["vec"] * 0.8 + vec * 0.2)
                     if appearance is not None:
                         match["appearance"] = cross_cam_reid.blend_embeddings(match.get("appearance"), appearance) if cross_cam_reid is not None else match.get("appearance")
                     db.execute("UPDATE unknown_faces SET embedding=?, appearance_embedding=?, last_seen=datetime('now','localtime') WHERE code=?",
                                (match["vec"].astype(np.float32).tobytes(),
                                 match["appearance"].astype(np.float32).tobytes() if match.get("appearance") is not None else None,
                                 match["code"]))
-                    record_global_sighting(match["code"], "unknown", "", camera_id, camera_name, db=db)
+                    record_global_sighting(match["code"], "unknown", "", camera_id, camera_name, db=db, by_face=True)
                     return match["code"]
+        if not allow_new:
+            return None   # a poor face may join a known visitor, never start a new one
         stored = vec if vec is not None else np.zeros(1, dtype=np.float32)
         cur = db.execute("""INSERT INTO unknown_faces(embedding, appearance_embedding, first_seen, last_seen)
                              VALUES(?, ?, datetime('now','localtime'), datetime('now','localtime'))""",
@@ -2885,7 +3379,7 @@ def assign_unknown_code(db, embedding, appearance=None, camera_id=None, camera_n
         db.execute("UPDATE unknown_faces SET code=? WHERE id=?", (code, cur.lastrowid))
         if vec is not None:
             _unknown_gallery.append({"code": code, "vec": vec, "appearance": appearance})
-        record_global_sighting(code, "unknown", "", camera_id, camera_name, db=db)
+        record_global_sighting(code, "unknown", "", camera_id, camera_name, db=db, by_face=True)
         return code
 
 
@@ -2914,6 +3408,9 @@ def _save_access_snapshot(camera_id, track, frame):
     return ""
 
 
+ACCESS_REENTER_SECONDS = 3   # back IN through the same door this soon after OUT = they never left (line hover)
+
+
 def record_access_history(camera_id, camera_name, direction, track, frame=None, at=None, snapshot=None):
     """IN opens a visit row for the person; OUT closes that person's latest open visit.
 
@@ -2934,6 +3431,8 @@ def record_access_history(camera_id, camera_name, direction, track, frame=None, 
     now_text = at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if snapshot is None:
         snapshot = _save_access_snapshot(camera_id, track, frame)
+    import numpy as np
+    appearance = track.get("appearance")   # clothing vector (Unknown visitors only - see in_appearance)
     db = None
     try:
         db = sqlite3.connect(database.DB_PATH, timeout=3)
@@ -2948,25 +3447,51 @@ def record_access_history(camera_id, camera_name, direction, track, frame=None, 
                 person_type = "Unknown"
             person_key = "P:" + person_id
         else:
-            code = track.get("unknown_code") or assign_unknown_code(db, track.get("embedding"), track.get("appearance"),
-                                                                      camera_id, camera_name)
+            code = track.get("unknown_code")
+            if not code and track.get("embedding") is None and appearance is not None:
+                # No face seen: the same faceless code the body tracking / Cross-Camera page uses for them,
+                # instead of a new vector-less U-code per crossing.
+                code = assign_body_code(appearance, camera_id, camera_name, threshold=track.get("_body_threshold"),
+                                        time_params=track.get("_time_params"))
+            if not code:
+                code = assign_unknown_code(db, track.get("embedding"), appearance, camera_id, camera_name)
             track["unknown_code"] = code
             person_id, person_name, person_type = code, "Unknown", "Unknown"
             person_key = "U:" + code
+        app_blob = (np.asarray(appearance, dtype=np.float32).tobytes()
+                    if (not known and appearance is not None) else None)
         with ACCESS_HISTORY_LOCK:
+            back = None
             if direction == "IN":
+                # Back IN through the same door within ACCESS_REENTER_SECONDS of their OUT: they never really
+                # left (stood on the line, umbrella / bag swung across it). The visit just closed is reopened
+                # instead of a new one starting - a hover was logged as a separate 1-second visit (2026-12-02).
+                back = db.execute(
+                    """SELECT id FROM access_history WHERE person_key=? AND out_camera_id=?
+                         AND in_time IS NOT NULL AND out_time IS NOT NULL
+                         AND out_time >= datetime(?, ?) AND out_time <= ?
+                       ORDER BY out_time DESC, id DESC LIMIT 1""",
+                    (person_key, int(camera_id), now_text, f"-{int(ACCESS_REENTER_SECONDS)} seconds", now_text)).fetchone()
+            if back is not None:
+                db.execute("""UPDATE access_history SET out_camera_id=NULL, out_camera_name='', out_time=NULL,
+                              out_snapshot='', out_candidate=0, status_note='' WHERE id=?""", (back[0],))
+                row_id, inserted = back[0], False
+                print(f"[AccessHistory] Camera {camera_id}: {person_id} back IN within {int(ACCESS_REENTER_SECONDS)} s "
+                      f"of leaving - visit {back[0]} reopened")
+            elif direction == "IN":
                 # An older visit with no OUT means the exit was missed; stop showing it as "Inside".
                 # A Candidate IN never closes a FACE-CONFIRMED open visit: it may be someone else who
                 # only looks like that person, and the real person's visit must stay as it is.
-                db.execute("""UPDATE access_history SET status_note='no_exit'
+                db.execute("""UPDATE access_history SET status_note='no_exit', in_appearance=NULL
                               WHERE person_key=? AND in_time IS NOT NULL AND out_time IS NULL AND status_note=''"""
                            + (" AND person_type='Candidate'" if candidate else ""),
                            (person_key,))
                 row_id = db.execute("""INSERT INTO access_history(person_key,person_id,person_name,person_type,
-                              in_camera_id,in_camera_name,in_time,in_snapshot,in_candidate)
-                              VALUES(?,?,?,?,?,?,?,?,?)""",
+                              in_camera_id,in_camera_name,in_time,in_snapshot,in_candidate,in_appearance)
+                              VALUES(?,?,?,?,?,?,?,?,?,?)""",
                            (person_key, person_id, person_name, person_type,
-                            int(camera_id), camera_name or "", now_text, snapshot, 1 if candidate else 0)).lastrowid
+                            int(camera_id), camera_name or "", now_text, snapshot, 1 if candidate else 0,
+                            app_blob)).lastrowid
                 inserted = True
             else:
                 open_row = db.execute(
@@ -2975,13 +3500,23 @@ def record_access_history(camera_id, camera_name, direction, track, frame=None, 
                          AND in_time >= datetime(?, ?) AND in_time <= ?
                        ORDER BY in_time DESC, id DESC LIMIT 1""",
                     (person_key, now_text, f"-{_access_setting_int(db, 'access_pair_hours', ACCESS_PAIR_WINDOW_HOURS, 1, 168)} hours", now_text)).fetchone()
+                if open_row is None and not known:
+                    # The exit crossing got another Unknown code than the entry (face turned away, or the
+                    # tracker lost them in between): pair it with the open Unknown visit whose clothes match.
+                    match = _match_open_unknown_visit(db, camera_id, appearance, person_key, now_text)
+                    if match is not None:
+                        open_row = (match["id"], "Unknown")
+                        person_key, person_id = match["key"], match["code"]
+                        track["unknown_code"] = match["code"]   # this track is that visitor from now on
+                        print(f"[AccessHistory] Camera {camera_id}: OUT {code} paired with {match['code']}'s open "
+                              f"visit by clothes ({match['sim']:.2f}, next {match['next']:.2f})")
                 if open_row:
                     row_id, inserted = open_row[0], False
                     # The face confirmed them on the way OUT after a Candidate IN: the visit becomes theirs
                     # (Authorized / Blocked). A Candidate OUT never downgrades a face-confirmed IN.
                     new_type = open_row[1] if (candidate or open_row[1] != "Candidate") else person_type
                     db.execute("""UPDATE access_history SET out_camera_id=?, out_camera_name=?, out_time=?, out_snapshot=?,
-                                  out_candidate=?, person_type=? WHERE id=?""",
+                                  out_candidate=?, person_type=?, in_appearance=NULL WHERE id=?""",
                                (int(camera_id), camera_name or "", now_text, snapshot, 1 if candidate else 0,
                                 new_type, open_row[0]))
                 else:
@@ -3004,6 +3539,143 @@ def record_access_history(camera_id, camera_name, direction, track, frame=None, 
     finally:
         if db is not None:
             db.close()
+
+
+# An Unknown OUT whose code differs from the entry's is paired with an open Unknown visit by clothes only
+# on the SAME camera, when the match is strong AND clearly ahead of every other open visit. Measured on
+# this site's own crossing photos (2026-11-30): the same person IN vs OUT at one door scored 0.80-0.84, but
+# a woman IN vs a child OUT in a crowded doorway also scored 0.80 on those padded photos - so only the LIVE
+# vector (blended over uncrowded frames, see _unknown_body_identity) is used, never a photo. Across two
+# cameras the same man scored 0.31-0.51 while a stranger reached 0.74: no pairing across cameras by clothes
+# (a face carries an Unknown identity between cameras instead).
+# Per clothing model (Settings > Tracking > Clothing Recognition Model) - their scores are not on one scale.
+# msmt17, calibrated 2026-12-01 on this site's face-labelled reid_samples (82 walks, same camera, same day,
+# walk-averaged vectors as a live track has): same person 232 pairs median 0.87; different people 136 pairs
+# median 0.58. At 0.80: 78% of same-person pairs pass, 0.7% of strangers (0.72 let 13% of strangers through).
+# A wrong pairing corrupts two visits; a missed one only leaves an "Exit Only" row - so the strict side.
+ACCESS_UNKNOWN_PAIR_SIMS = {"imagenet": 0.80, "msmt17": 0.80}
+ACCESS_UNKNOWN_PAIR_SIM = ACCESS_UNKNOWN_PAIR_SIMS["imagenet"]   # fallback for an unknown model key
+ACCESS_UNKNOWN_PAIR_MARGIN = 0.08       # lead over the runner-up open visit
+
+
+def access_unknown_pair_sim():
+    """Clothing score an Unknown OUT needs to close an open visit, for the ACTIVE clothing model."""
+    return ACCESS_UNKNOWN_PAIR_SIMS.get(osnet_model_key(), ACCESS_UNKNOWN_PAIR_SIM)
+ACCESS_UNKNOWN_PAIR_HOURS = 4           # open visits older than this are not paired by clothes (vector cleared)
+
+
+def _snapshot_appearance(rel_path):
+    """Clothing vector of a saved Access History photo (uploads/access/...), or None. Only for PROPOSING
+    repairs of old rows (repair_unknown_access_pairs) - a padded photo of a crowded doorway mixes people."""
+    if not rel_path or cross_cam_reid is None or cv2 is None:
+        return None
+    try:
+        root = (DATA_ROOT / "uploads" / "access").resolve()
+        path = (DATA_ROOT / rel_path).resolve()
+        if root not in path.parents or not path.is_file():
+            return None
+        img = cv2.imread(str(path))
+        if img is None or img.shape[0] < 32 or img.shape[1] < 16:
+            return None
+        h, w = img.shape[:2]
+        return cross_cam_reid.extract_embedding_from_box(img, {"x1": 0, "y1": 0, "x2": w - 1, "y2": h - 1})
+    except Exception as exc:
+        print(f"[AccessHistory] Could not read clothes from {rel_path}: {exc}")
+        return None
+
+
+def _match_open_unknown_visit(db, camera_id, appearance, own_key, now_text, from_photos=False):
+    """The open Unknown visit (IN, no OUT yet) on THIS camera that this Unknown OUT belongs to, by clothing:
+    {"id", "key", "code", "sim", "next"} or None. Only visits from the last ACCESS_UNKNOWN_PAIR_HOURS whose
+    code is not on a live track right now (someone still standing in view is not the one leaving).
+    from_photos: compare the saved IN photos instead of stored vectors (repair proposals only)."""
+    import numpy as np
+    if appearance is None or cross_cam_reid is None:
+        return None
+    rows = db.execute(
+        """SELECT id, person_key, person_id, in_appearance, in_snapshot FROM access_history
+           WHERE person_key LIKE 'U:%' AND person_key != ? AND person_type='Unknown' AND in_camera_id=?
+             AND in_time IS NOT NULL AND out_time IS NULL AND status_note=''
+             AND in_time >= datetime(?, ?) AND in_time <= ?""",
+        (own_key, int(camera_id), now_text, f"-{ACCESS_UNKNOWN_PAIR_HOURS} hours", now_text)).fetchall()
+    now = time.monotonic()
+    scored = []
+    for rid, key, code, blob, in_snap in rows:
+        live = _LIVE_CODE_CAMERA.get(str(code))
+        if not from_photos and live is not None and now - live[1] <= SAME_CAM_LIVE_SECONDS:
+            continue
+        if from_photos:
+            vec = _snapshot_appearance(in_snap)
+        else:
+            vec = np.frombuffer(blob, dtype=np.float32) if blob else None
+        if vec is None or vec.size != np.asarray(appearance).size:
+            continue
+        scored.append((float(cross_cam_reid.cosine(vec, appearance)), rid, key, code))
+    if not scored:
+        return None
+    scored.sort(reverse=True)
+    sim, rid, key, code = scored[0]
+    runner_up = scored[1][0] if len(scored) > 1 else 0.0
+    if sim < access_unknown_pair_sim() or sim - runner_up < ACCESS_UNKNOWN_PAIR_MARGIN:
+        return None
+    return {"id": rid, "key": key, "code": code, "sim": sim, "next": runner_up}
+
+
+def rekey_open_access_visit(row_id, new_code):
+    """An Unknown visit opened under a body B-code whose FACE has since been given a U-code: the open
+    visit moves to the U-code, so the OUT (recorded under the U-code) closes it."""
+    if not row_id or not new_code:
+        return False
+    try:
+        with ACCESS_HISTORY_LOCK, __import__("contextlib").closing(sqlite3.connect(database.DB_PATH, timeout=3)) as db:
+            n = db.execute("""UPDATE access_history SET person_key=?, person_id=?
+                              WHERE id=? AND out_time IS NULL AND person_type='Unknown' AND person_key LIKE 'U:B%'""",
+                           ("U:" + str(new_code), str(new_code), int(row_id))).rowcount
+            db.commit()
+        return n > 0
+    except sqlite3.Error as exc:
+        print(f"[AccessHistory] Could not move visit {row_id} to {new_code}: {exc}")
+        return False
+
+
+def propose_unknown_access_pairs(date_from, date_to):
+    """Rows written before IN/OUT pairing existed: for each Unknown 'Exit Only' row, the open Unknown visit
+    on the same camera whose saved IN photo matches its OUT photo (same rules as a live OUT).
+    Returns [(in_row_id, exit_only_row_id, sim)]. PROPOSALS ONLY - padded photos of a crowded doorway mix
+    people, so a person checks the two photos before merge_unknown_access_pair() is applied."""
+    out = []
+    with __import__("contextlib").closing(sqlite3.connect(database.DB_PATH, timeout=5)) as db:
+        exits = db.execute(
+            """SELECT id, person_key, out_camera_id, out_time, out_snapshot FROM access_history
+               WHERE person_key LIKE 'U:%' AND person_type='Unknown' AND in_time IS NULL AND out_time IS NOT NULL
+                 AND date(out_time) BETWEEN ? AND ? ORDER BY out_time, id""", (date_from, date_to)).fetchall()
+        taken = set()
+        for oid, okey, ocam, otime, osnap in exits:
+            match = _match_open_unknown_visit(db, ocam, _snapshot_appearance(osnap), okey, otime, from_photos=True)
+            if match is not None and match["id"] not in taken:
+                taken.add(match["id"])
+                out.append((match["id"], oid, round(match["sim"], 3)))
+    return out
+
+
+def merge_unknown_access_pair(in_row_id, exit_row_id):
+    """Close the open Unknown visit in_row_id with the OUT of the Unknown 'Exit Only' row exit_row_id (which
+    is then deleted). Both must still be in that state. Returns True when merged."""
+    with ACCESS_HISTORY_LOCK, __import__("contextlib").closing(sqlite3.connect(database.DB_PATH, timeout=5)) as db:
+        ex = db.execute("""SELECT out_camera_id, out_camera_name, out_time, out_snapshot, out_candidate
+                           FROM access_history WHERE id=? AND in_time IS NULL AND out_time IS NOT NULL
+                             AND person_type='Unknown'""", (int(exit_row_id),)).fetchone()
+        if ex is None:
+            return False
+        n = db.execute("""UPDATE access_history SET out_camera_id=?, out_camera_name=?, out_time=?, out_snapshot=?,
+                          out_candidate=?, in_appearance=NULL
+                          WHERE id=? AND in_time IS NOT NULL AND out_time IS NULL AND person_type='Unknown'
+                            AND in_time <= ?""", (*ex, int(in_row_id), ex[2])).rowcount
+        if n != 1:
+            return False
+        db.execute("DELETE FROM access_history WHERE id=?", (int(exit_row_id),))
+        db.commit()
+    return True
 
 
 # A body track that crossed the IN / OUT line as Unknown and is named (face, or clothes =
@@ -4078,6 +4750,132 @@ def _person_box_for_face(face, people_full):
 FACE_BODY_AMBIGUITY_MARGIN = 0.35
 
 
+def _event_crop(frame, face, person_box=None):
+    """The event photo: the face box widened to its person box (when given), padded 12%. None if empty."""
+    try:
+        h, w = frame.shape[:2]
+        x1 = max(0, min(w, int(float(face.get("x1", 0)))))
+        y1 = max(0, min(h, int(float(face.get("y1", 0)))))
+        x2 = max(0, min(w, int(float(face.get("x2", 0)))))
+        y2 = max(0, min(h, int(float(face.get("y2", 0)))))
+        if person_box is not None:
+            px1 = max(0, min(w, int(float(person_box.get("x1", x1)))))
+            py1 = max(0, min(h, int(float(person_box.get("y1", y1)))))
+            px2 = max(0, min(w, int(float(person_box.get("x2", x2)))))
+            py2 = max(0, min(h, int(float(person_box.get("y2", y2)))))
+            x1, y1 = min(x1, px1), min(y1, py1)
+            x2, y2 = max(x2, px2), max(y2, py2)
+        if x2 <= x1 or y2 <= y1:
+            return None
+        pad_x, pad_y = int((x2 - x1) * 0.12), int((y2 - y1) * 0.12)
+        x1, y1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
+        x2, y2 = min(w, x2 + pad_x), min(h, y2 + pad_y)
+        crop = frame[y1:y2, x1:x2]
+        return crop if crop.size else None
+    except (TypeError, ValueError, OverflowError, AttributeError):
+        return None
+
+
+# A new Unknown visitor ID (U-code) is only started from a face that can be recognised again on another
+# camera: big enough, facing the camera, and confidently detected. Weaker faces may still JOIN an existing
+# visitor (assign_unknown_code(allow_new=False)). The face that finally names the event is the best frame of
+# the Event Confirmation Time (finalize_pending), which may start a new ID - one ID per visitor, never none.
+UNKNOWN_CODE_MIN_FACE_PX = 40
+UNKNOWN_CODE_MIN_DET_SCORE = 0.55
+VISITOR_MERGE_WINDOW_MINUTES = 15   # how far back a body B-code's records are renamed to the face's U-code
+
+
+def face_good_for_new_code(det):
+    """True when this face is clear enough to START a new Unknown visitor ID."""
+    try:
+        size = max(float(det["x2"]) - float(det["x1"]), float(det["y2"]) - float(det["y1"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (det.get("embedding") is not None and size >= UNKNOWN_CODE_MIN_FACE_PX
+            and float(det.get("score", 0.0) or 0.0) >= UNKNOWN_CODE_MIN_DET_SCORE
+            and _frontal_score(det) >= FRONTAL_MIN)
+
+
+def merge_visitor_code(old_code, new_code):
+    """A body B-code turned out to be a visitor whose FACE has the U-code new_code (same track): its recent
+    records - events, Access History, Cross-Camera sightings and their photos - are renamed so the visitor
+    has ONE ID everywhere, and the B-code leaves the body gallery. Only B -> U, only the last
+    VISITOR_MERGE_WINDOW_MINUTES. Returns the number of rows renamed."""
+    old_code, new_code = str(old_code or ""), str(new_code or "")
+    if not old_code.startswith("B") or not new_code.startswith("U") or old_code == new_code:
+        return 0
+    win = f"-{VISITOR_MERGE_WINDOW_MINUTES} minutes"
+    n = 0
+    try:
+        with ACCESS_HISTORY_LOCK, __import__("contextlib").closing(sqlite3.connect(database.DB_PATH, timeout=3)) as db:
+            n += db.execute("""UPDATE events SET person_id=? WHERE person_id=? AND status='Unknown'
+                               AND event_time >= datetime('now','localtime',?)""", (new_code, old_code, win)).rowcount
+            n += db.execute("""UPDATE access_history SET person_key=?, person_id=? WHERE person_key=?
+                               AND COALESCE(out_time, in_time) >= datetime('now','localtime',?)""",
+                            ("U:" + new_code, new_code, "U:" + old_code, win)).rowcount
+            n += db.execute("""UPDATE global_person_sightings SET global_id=?, kind='unknown' WHERE global_id=?
+                               AND seen_at >= datetime('now',?)""", (new_code, old_code, win)).rowcount
+            db.execute("""UPDATE sighting_snapshots SET code=? WHERE code=? AND taken_at >= datetime('now',?)""",
+                       (new_code, old_code, win))
+            db.execute("DELETE FROM body_persons WHERE code=?", (old_code,))
+            db.commit()
+    except sqlite3.Error as exc:
+        print(f"[Visitor] Could not merge {old_code} into {new_code}: {exc}")
+        return 0
+    with BODY_TRACK_GALLERY_LOCK:
+        BODY_TRACK_GALLERY[:] = [g for g in BODY_TRACK_GALLERY if g["code"] != old_code]
+    _LIVE_CODE_CAMERA.pop(old_code, None)
+    _LIVE_UNKNOWN_CODES.pop(old_code, None)
+    if n:
+        print(f"[Visitor] {old_code} is {new_code} (face seen): {n} record(s) renamed")
+    return n
+
+
+UNKNOWN_CODE_MIN_FRAMES = 3   # clear "stranger" face frames on one track before it gets a U-code
+
+
+def retire_visitor_code(code, person_id, person_name, since):
+    """The Unknown U-code `code` was CREATED on a track whose face is now clearly the registered person
+    `person_id`: their records under it since `since` (local time it was created) move to them - as CANDIDATE,
+    because the name was not proven at those moments - and the U-code is deleted so their face, seen at an
+    angle again, can't fall into it. Only ever called for a code made by that track (a code the track merely
+    joined may hold other people's records - U2124 moved another man's sightings to P001, 2026-12-02).
+    Returns the number of records moved."""
+    code, person_id = str(code or ""), str(person_id or "")
+    if not code.startswith("U") or not person_id or not since:
+        return 0
+    global _unknown_gallery
+    n = 0
+    try:
+        with ACCESS_HISTORY_LOCK, __import__("contextlib").closing(sqlite3.connect(database.DB_PATH, timeout=3)) as db:
+            n += db.execute("""UPDATE events SET person_id=?, person_name=?, status='Candidate'
+                               WHERE person_id=? AND status='Unknown' AND event_time >= ?""",
+                            (person_id, person_name or person_id, code, since)).rowcount
+            n += db.execute("""UPDATE access_history SET person_key=?, person_id=?, person_name=?, person_type='Candidate',
+                                   in_candidate=CASE WHEN in_time IS NULL THEN 0 ELSE 1 END,
+                                   out_candidate=CASE WHEN out_time IS NULL THEN 0 ELSE 1 END, in_appearance=NULL
+                               WHERE person_key=? AND COALESCE(in_time, out_time) >= ?""",
+                            ("P:" + person_id, person_id, person_name or person_id, "U:" + code, since)).rowcount
+            n += db.execute("""UPDATE global_person_sightings SET global_id=?, kind='known', label=?
+                               WHERE global_id=? AND seen_at >= datetime(?, 'utc')""",
+                            (person_id, person_name or "", code, since)).rowcount
+            db.execute("UPDATE sighting_snapshots SET code=? WHERE code=? AND taken_at >= datetime(?, 'utc')",
+                       (person_id, code, since))
+            db.execute("DELETE FROM unknown_faces WHERE code=?", (code,))
+            db.commit()
+    except sqlite3.Error as exc:
+        print(f"[Visitor] Could not move {code} to {person_id}: {exc}")
+        return 0
+    with ACCESS_HISTORY_LOCK:
+        if _unknown_gallery is not None:
+            _unknown_gallery = [g for g in _unknown_gallery if g["code"] != code]
+    _LIVE_CODE_CAMERA.pop(code, None)
+    _LIVE_UNKNOWN_CODES.pop(code, None)
+    print(f"[Visitor] {code} was registered person {person_id} ({person_name}) - {n} record(s) moved to them "
+          f"as Candidate; {code} deleted")
+    return n
+
+
 def record_recognition_event(camera_id, camera_name, face, frame=None, frame_history=None, person_box=None, in_roi=None):
     """Save an event, a face crop, and a short video of frames around detection.
 
@@ -4152,31 +4950,11 @@ def record_recognition_event(camera_id, camera_name, face, frame=None, frame_his
                 # clothes actually visible in the saved image, not just the tight
                 # face box. Falls back to the face box alone (padded) exactly as
                 # before when no person box is available this cycle.
-                try:
-                    h, w = frame.shape[:2]
-                    x1 = max(0, min(w, int(float(face.get("x1", 0)))))
-                    y1 = max(0, min(h, int(float(face.get("y1", 0)))))
-                    x2 = max(0, min(w, int(float(face.get("x2", 0)))))
-                    y2 = max(0, min(h, int(float(face.get("y2", 0)))))
-                    if person_box is not None:
-                        px1 = max(0, min(w, int(float(person_box.get("x1", x1)))))
-                        py1 = max(0, min(h, int(float(person_box.get("y1", y1)))))
-                        px2 = max(0, min(w, int(float(person_box.get("x2", x2)))))
-                        py2 = max(0, min(h, int(float(person_box.get("y2", y2)))))
-                        x1, y1 = min(x1, px1), min(y1, py1)
-                        x2, y2 = max(x2, px2), max(y2, py2)
-                    if x2 > x1 and y2 > y1:
-                        pad_x = int((x2 - x1) * 0.12)
-                        pad_y = int((y2 - y1) * 0.12)
-                        x1, y1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
-                        x2, y2 = min(w, x2 + pad_x), min(h, y2 + pad_y)
-                        face_crop = frame[y1:y2, x1:x2]
-                        if face_crop.size:
-                            image_name = "event_{}_{}.jpg".format(camera_id, datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
-                            if cv2.imwrite(os.path.join(event_dir, image_name), face_crop, [cv2.IMWRITE_JPEG_QUALITY, 90]):
-                                image_filename = "uploads/events/" + image_name
-                except (TypeError, ValueError, OverflowError):
-                    image_filename = ""
+                face_crop = _event_crop(frame, face, person_box)
+                if face_crop is not None:
+                    image_name = "event_{}_{}.jpg".format(camera_id, datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+                    if cv2.imwrite(os.path.join(event_dir, image_name), face_crop, [cv2.IMWRITE_JPEG_QUALITY, 90]):
+                        image_filename = "uploads/events/" + image_name
             # Save timestamped clips only for Blocked/Unknown detections, and only
             # while the video-saving switch is enabled. The clip length and FPS come
             # from Settings -> Event -> Event Video Length / FPS (global or per camera).
@@ -4441,10 +5219,26 @@ _auto_view_last = {}               # person_id -> monotonic time of the last sav
 _auto_view_lock = __import__("threading").Lock()
 
 
-def _clear_outfit_views(db, person_id):
-    """Forget a person's front / back images (their outfit changed or their profile was deleted)."""
-    rows = db.execute("SELECT image FROM outfit_samples WHERE person_id=?", (person_id,)).fetchall()
-    db.execute("DELETE FROM outfit_samples WHERE person_id=?", (person_id,))
+ARCHIVED_VIEW_KEEP = 10   # front / back images kept per view with an EARLIER outfit
+
+
+def _clear_outfit_views(db, person_id, current_only=False):
+    """Forget a person's front / back images: all of them (profile deleted), or only the CURRENT outfit's
+    (current_only - the current outfit was deleted; earlier outfits keep theirs)."""
+    where = "person_id=?" + (" AND outfit_id IS NULL" if current_only else "")
+    return _delete_outfit_samples(db, where, (person_id,))
+
+
+def _drop_orphan_outfit_samples(db):
+    """Delete the images of earlier outfits that no longer exist (pruned, expired or deleted)."""
+    return _delete_outfit_samples(
+        db, "outfit_id IS NOT NULL AND outfit_id NOT IN (SELECT id FROM authorized_outfits)", ())
+
+
+def _delete_outfit_samples(db, where, params):
+    """Delete outfit_samples rows matching `where` and their image files. Returns how many."""
+    rows = db.execute(f"SELECT image FROM outfit_samples WHERE {where}", params).fetchall()
+    db.execute(f"DELETE FROM outfit_samples WHERE {where}", params)
     for (rel,) in rows:
         try:
             if rel:
@@ -4492,7 +5286,7 @@ def _auto_view_sample(camera_id, camera_name, person_id, person_name, view, fram
             if not ref or max(cross_cam_reid.cosine(front, x) for x in ref) < thr:
                 return 0
             rows = db.execute("SELECT id, embedding FROM outfit_samples WHERE person_id=? AND view=? AND model=? "
-                              "ORDER BY id", (person_id, view, model)).fetchall()
+                              "AND outfit_id IS NULL ORDER BY id", (person_id, view, model)).fetchall()
             if any(cross_cam_reid.cosine(np.frombuffer(r[1], dtype=np.float32), emb) >= AUTO_VIEW_DUP_SIM for r in rows):
                 return 0   # nothing new
             jpg = _person_snapshot_jpeg(frame, box, height=256)
@@ -4862,6 +5656,85 @@ def _camera_worker_loop(worker):
                 # framing that tracking-area matching compares against later.
                 pending["best_person_box"] = _person_box_for_face(det, people_all)
 
+        def visitor_code(tr, det=None, allow_new=None):
+            """The ONE Unknown visitor ID of this track, used by Event History, Access History and the
+            Cross-Camera page alike: its face U-code (matched against every camera's visitors; a new one only
+            from a clear face unless allow_new says otherwise), else its body B-code, else ""."""
+            # A face just under a registered person's threshold ("uncertain" band) is probably THAT person
+            # at an angle - it must not become an Unknown visitor (Blocked P003 was logged 14 times as U2146).
+            near_registered = det is not None and distant_faces is not None and not distant_faces.is_decisive(det)
+            # A track a FACE has already shown to be a registered person never becomes an Unknown visitor: a
+            # turned head of the same person scores like a stranger (< 0.30) for a frame or two.
+            if not tr.get("unknown_code") and not near_registered and not tr.get("_registered_seen"):
+                emb = (det or {}).get("embedding")
+                if emb is None:
+                    emb = tr.get("embedding")
+                if emb is not None:
+                    if allow_new is None:
+                        allow_new = face_good_for_new_code(det or {})
+                    before = {g["code"] for g in (_unknown_gallery or ())}
+                    try:
+                        with __import__("contextlib").closing(sqlite3.connect(database.DB_PATH, timeout=2)) as code_db:
+                            code = assign_unknown_code(code_db, emb, tr.get("appearance"), camera_id, camera["name"],
+                                                       allow_new=allow_new,
+                                                       in_view=_codes_in_view([t for t in tracks if t is not tr]))
+                            code_db.commit()
+                    except sqlite3.Error as exc:
+                        print(f"[EventLog] Could not assign unknown ID: {exc}")
+                        code = None
+                    if code:
+                        tr["unknown_code"] = code
+                        # Created HERE (not joined): only then may retire_visitor_code move its records later.
+                        tr["_u_minted_at"] = (datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                              if code not in before else None)
+                        old_b = tr.get("body_code")
+                        if old_b and old_b != code:
+                            merge_visitor_code(old_b, code)   # the body's B-code records become this U-code
+                        if old_b:
+                            tr["body_code"] = code            # body tracking keeps following the same ID
+            return str(tr.get("unknown_code") or tr.get("body_code") or "")
+
+        def _is_unknown_det(det):
+            return (str(det.get("recognized_name") or "Unknown").strip().lower() in ("", "unknown", "none", "null")
+                    or str(det.get("recognized_status") or "Unknown").strip().lower() in ("", "unknown", "not found"))
+
+        def face_visitor_code(tr, det):
+            """Give an Unknown FACE its visitor U-code the moment a clear face is seen - not only when its
+            event is saved. A quick walk past a camera (event skipped: track flickered, confirmation time not
+            reached) used to leave the person with body B-codes only, which can't follow them to the next
+            camera: one man got B2247 at Entrance and B2256 on Main-2 although his face matched 0.50 (>=0.42).
+            Only a decisive Unknown face (not one just below a registered person's threshold); tried at most
+            twice a second until the track has its code."""
+            if tr.get("unknown_code") or det.get("embedding") is None or not _is_unknown_det(det):
+                return
+            if str(tr.get("recognized_status") or "").strip().lower() not in ("", "unknown", "not found"):
+                return   # this track is a registered person (face read Unknown for a frame)
+            if distant_faces is not None and not distant_faces.is_decisive(det):
+                return
+            if tr.get("_registered_seen"):
+                return   # this track's face was a registered person a moment ago
+            # Several clear "stranger" frames first: one turned-head frame of a registered person is not enough
+            # (Tharindu got ~100 short-lived U-codes in 30 min, 2026-12-02).
+            tr["_stranger_frames"] = tr.get("_stranger_frames", 0) + 1
+            if tr["_stranger_frames"] < UNKNOWN_CODE_MIN_FRAMES:
+                return
+            now_c = time.monotonic()
+            if now_c - tr.get("_code_try", 0.0) < 0.5:
+                return
+            tr["_code_try"] = now_c
+            visitor_code(tr, det)   # matches any camera's visitors; a NEW code only from a clear face
+
+        def log_event_now(tr, det, person_box):
+            """Event Confirm Seconds = 0: log on THIS frame, no waiting. The best frame is chosen only when a
+            confirmation time is set (start_pending / consider_sample / finalize_pending). An Unknown still
+            gets its visitor ID - from this frame, since there is no better one to wait for."""
+            det = dict(det)
+            if _is_unknown_det(det):
+                det["recognized_id"] = visitor_code(tr, det, allow_new=True)
+            return record_recognition_event(
+                camera_id, camera["name"], det, frame, person_box=person_box,
+                in_roi=_roi_contains_point(polygon, (det["x1"] + det["x2"]) / 2, (det["y1"] + det["y2"]) / 2))
+
         def flush_pending_events(reason):
             """Log pending events that already have enough frames (camera lost / worker stopping)."""
             for tr in tracks:
@@ -4896,19 +5769,9 @@ def _camera_worker_loop(worker):
             det = dict(pending["best_det"])
             det["recognized_name"], det["recognized_id"], det["recognized_status"] = key
             if key[0] == "Unknown":
-                # Same temporary U-ID as Access History, so one unknown visitor = one ID everywhere.
-                code = tr.get("unknown_code")
-                embedding = det.get("embedding") if det.get("embedding") is not None else tr.get("embedding")
-                if not code and embedding is not None:
-                    try:
-                        with sqlite3.connect(database.DB_PATH, timeout=2) as code_db:
-                            code = assign_unknown_code(code_db, embedding, tr.get("appearance"), camera_id, camera["name"])
-                            code_db.commit()
-                        tr["unknown_code"] = code
-                    except sqlite3.Error as exc:
-                        print(f"[EventLog] Could not assign unknown ID: {exc}")
-                if code:
-                    det["recognized_id"] = code
+                # Same visitor ID as Access History and Cross-Camera: one unknown visitor = one ID everywhere.
+                # This is already the best frame of the confirmation window, so it may start a new ID.
+                det["recognized_id"] = visitor_code(tr, det, allow_new=True)
             event_id = record_recognition_event(
                 camera_id, camera["name"], det, pending["best_frame"],
                 person_box=pending.get("best_person_box"),
@@ -5012,14 +5875,26 @@ def _camera_worker_loop(worker):
                     tr["recognized_id"] = det.get("recognized_id", "")
                     tr["recognized_status"] = det.get("recognized_status", "Unknown")
                     tr["recognized_similarity"] = float(det.get("recognized_similarity", 0.0))
+                    if (new_status in ("authorized", "blocked") and str(det.get("recognized_id") or "").strip()
+                            and det.get("recognized_band", "known") == "known"):
+                        tr["_registered_seen"] = str(det.get("recognized_id"))
+                        if tr.get("unknown_code"):
+                            # This track's face had an Unknown U-code and is now clearly a registered person.
+                            # A code CREATED on this track was them: its records since then move to them (as
+                            # Candidate) and it is deleted. A code it only JOINED (an older visitor - U2124 carried
+                            # another man's records) is just let go: nothing of it is moved.
+                            old_u = tr.pop("unknown_code")
+                            minted_at = tr.pop("_u_minted_at", None)
+                            if tr.get("body_code") == old_u:
+                                tr.pop("body_code", None)
+                            if minted_at:
+                                retire_visitor_code(old_u, str(det.get("recognized_id")),
+                                                    str(det.get("recognized_name") or ""), since=minted_at)
                     # Log a second event when the same tracked face changes identity/status
                     # (e.g. face covered => Unauthorized/Unknown, then uncovered => Authorized).
                     if (new_status != previous_status or new_name != previous_name) and (new_status or new_name):
                         if confirm_seconds() <= 0:
-                            new_event = record_recognition_event(
-                                camera_id, camera["name"], det, frame,
-                                person_box=_cached_person_box_for_det(),
-                                in_roi=_roi_contains_point(polygon, (det["x1"] + det["x2"]) / 2, (det["y1"] + det["y2"]) / 2))
+                            new_event = log_event_now(tr, det, _cached_person_box_for_det())
                             if new_event:
                                 tr["event_id"], tr["ages"], tr["genders"], tr["color_samples"] = new_event, [], [], []
                                 tr["last_logged_at"] = time.monotonic()
@@ -5038,6 +5913,7 @@ def _camera_worker_loop(worker):
                     tr["face_seen_at"] = tr["last_hit"]   # opens the turn-around hold (FACE_TURN_HOLD_SECONDS)
                 if det.get("embedding") is not None:
                     tr["embedding"] = det.get("embedding")  # latest face vector (Access History unknown IDs)
+                    face_visitor_code(tr, det)
                     # Only spend the OSNet inference when something that actually needs it
                     # is ON - OFF for both means zero extra CPU, not "computed but ignored".
                     # authorized_body_reid alone (cross_cam_reid OFF) must still accumulate
@@ -5356,8 +6232,20 @@ def _camera_worker_loop(worker):
                                     consider_sample(tr, promo_det)
                     # Same person, just facing away for now - give them the same numbered,
                     # colour-coded box they'd get on any other camera (see assign_body_code).
-                    if body_tracking_on:
-                        code = assign_body_code(tr["appearance"], camera_id, camera["name"], threshold=min_sim)
+                    known_track = (str(tr.get("recognized_id") or "").strip()
+                                   and str(tr.get("recognized_status") or "").strip().lower() not in ("", "unknown"))
+                    if body_tracking_on and known_track:
+                        # A registered person is tracked under their own ID (P###). Giving the same
+                        # track a B-code too logged every one of their walks twice on the Cross-Camera
+                        # page - once as P001, once as an "unknown" B-code.
+                        tr.pop("body_code", None)
+                        faceless_display[id(person)] = (track_display_color(str(tr.get("recognized_id"))),
+                                                        str(tr.get("recognized_name") or "").strip() or None)
+                    elif body_tracking_on:
+                        code = assign_body_code(tr["appearance"], camera_id, camera["name"], threshold=min_sim,
+                                                current_code=tr.get("body_code"),
+                                                time_params=_cross_cam_time_params(current_settings),
+                                                body_ok=tr.get("body_code") is not None or _reid_body_ok(frame, person))
                         if code is not None:
                             tr["body_code"] = code
                             known_name = str(tr.get("recognized_name", "Unknown")).strip()
@@ -5656,11 +6544,9 @@ def _camera_worker_loop(worker):
                 tracks.append(tr)
                 tr["ages"], tr["genders"], tr["color_samples"] = [], [], []
                 if current_settings.get("face_recognition", "1") == "1":
+                    face_visitor_code(tr, det)   # a clear Unknown face is named at once, on any camera
                     if confirm_seconds() <= 0:
-                        tr["event_id"] = record_recognition_event(
-                            camera_id, camera["name"], det, frame,
-                            person_box=_cached_person_box_for_det(),
-                            in_roi=_roi_contains_point(polygon, (det["x1"] + det["x2"]) / 2, (det["y1"] + det["y2"]) / 2))
+                        tr["event_id"] = log_event_now(tr, det, _cached_person_box_for_det())
                         tr["logged_key"] = (str(det.get("recognized_name") or "Unknown"), str(det.get("recognized_id") or ""),
                                             str(det.get("recognized_status") or "Unknown"))
                         tr["last_logged_at"] = time.monotonic()
@@ -5799,7 +6685,10 @@ def _camera_worker_loop(worker):
                                    "body_reid_retry_until": time.monotonic() + AUTH_BODY_CONFIRM_WINDOW})
                         _vote_authorized(tr, matched_auth)
                         if body_tracking_on:
-                            code = assign_body_code(appearance, camera_id, camera["name"], threshold=min_sim)
+                            code = assign_body_code(appearance, camera_id, camera["name"], threshold=min_sim,
+                                                    time_params=_cross_cam_time_params(current_settings),
+                                                    in_view=_codes_in_view(tracks),
+                                                    body_ok=_reid_body_ok(frame, person))
                             if code is not None:
                                 tr["body_code"] = code
                                 faceless_display[id(person)] = (track_display_color(code), f"Person {code}")
@@ -5836,7 +6725,10 @@ def _camera_worker_loop(worker):
                         continue  # authorized match found: never also mint an anonymous B-code
                     if not body_tracking_on:
                         continue
-                    code = assign_body_code(appearance, camera_id, camera["name"], threshold=min_sim)
+                    code = assign_body_code(appearance, camera_id, camera["name"], threshold=min_sim,
+                                                    time_params=_cross_cam_time_params(current_settings),
+                                                    in_view=_codes_in_view(tracks),
+                                                    body_ok=_reid_body_ok(frame, person))
                     if code is None:
                         continue
                     tr = {k: float(person[k]) for k in ("x1", "y1", "x2", "y2")}
@@ -6104,7 +6996,14 @@ def _camera_worker_loop(worker):
                                "recognized_status": tr.get("recognized_status", "Unknown"),
                                "recognized_similarity": tr.get("recognized_similarity", 0.0),
                                "last_hit": tr.get("last_hit", 0.0),
-                               "face_seen_at": tr.get("face_seen_at", -1e9)})
+                               "face_seen_at": tr.get("face_seen_at", -1e9),
+                               # Unknown identity of this track (face U-code / faceless B-code + face vector):
+                               # the body box it sits on records IN / OUT under it, so Access History pairs one
+                               # visitor's IN and OUT and the Cross-Camera page follows one code. Without these
+                               # every faceless crossing minted a fresh U-code with no vector at all.
+                               "unknown_code": tr.get("unknown_code"),
+                               "body_code": tr.get("body_code"),
+                               "embedding": tr.get("embedding")})
             return result
 
         def dedupe_drawn_boxes(boxes):
@@ -6322,14 +7221,17 @@ def _camera_worker_loop(worker):
                             if now - last_people_at >= 1.0 / person_fps:
                                 last_people_at = now
                                 engine = current_settings.get("tracker_engine", "legacy")
-                                if engine == "kalman2" and tracking_v2 is None:
-                                    engine = "kalman"   # tracking/ missing: fall back to the previous tracker
-                                kalman_on = body_tracker_mod is not None and engine in ("kalman", "kalman2")
+                                if (engine == "kalman2" and tracking_v2 is None) or (engine == "bytetrack" and bytetrack_mod is None):
+                                    engine = "kalman"   # engine missing: fall back to the previous tracker
+                                kalman_on = body_tracker_mod is not None and engine in ("kalman", "kalman2", "bytetrack")
                                 inv = 1.0 / scale
                                 if kalman_on:
                                     if engine == "kalman2":
                                         trk_cfg = tracking_v2.TrackerV2Config.from_settings(current_settings.get)
                                         trk_cls = tracking_v2.BodyTrackerV2
+                                    elif engine == "bytetrack":
+                                        trk_cfg = body_tracker_mod.TrackerConfig.from_settings(current_settings.get)
+                                        trk_cls = bytetrack_mod.ByteTrackTracker
                                     else:
                                         trk_cfg = body_tracker_mod.TrackerConfig.from_settings(current_settings.get)
                                         trk_cls = body_tracker_mod.BodyTracker
@@ -6348,7 +7250,7 @@ def _camera_worker_loop(worker):
                                     # tracker keep a fast mover's ID and give a returning person
                                     # (within 60 s) their old ID back - see body_tracker.py.
                                     trk_embed = None
-                                    if cross_cam_reid is not None and cross_cam_reid.osnet_available():
+                                    if engine != "bytetrack" and cross_cam_reid is not None and cross_cam_reid.osnet_available():
                                         _emb_frame = captured_frame
                                         def trk_embed(p_, _f=_emb_frame):
                                             return cross_cam_reid.extract_embedding_from_box(_f, p_)
@@ -6617,6 +7519,28 @@ def _camera_worker_loop(worker):
                         for ck_ in ("unknown_code", "body_code"):
                             if tr_.get(ck_):
                                 _LIVE_UNKNOWN_CODES[str(tr_[ck_])] = _live_now
+                                _LIVE_CODE_CAMERA[str(tr_[ck_])] = (camera_id, _live_now)
+                        if tr_.get("missed", 0) == 0:   # seen this cycle: a photo for the Cross-Camera page
+                            _rid = str(tr_.get("recognized_id") or "").strip()
+                            _known = _rid and str(tr_.get("recognized_status") or "").strip().lower() not in ("", "unknown")
+                            _codes = {c for c in (tr_.get("body_code"), tr_.get("unknown_code"),
+                                                  _rid if _known else None) if c}
+                            if _codes:
+                                # The Cross-Camera photo shows the whole person, not a tight face crop a
+                                # customer can't check: the body box this face sits in, when one is found.
+                                _shot = tr_
+                                if not (tr_.get("on_body") or _is_body_sourced_track(tr_)):
+                                    _pb = _person_box_for_face(
+                                        {k: tr_.get("target_" + k, tr_[k]) for k in ("x1", "y1", "x2", "y2")}, people_all)
+                                    if _pb is not None:
+                                        _shot = _pb
+                                for _code in _codes:
+                                    save_sighting_snapshot(camera_id, _code, _shot,
+                                                           captured_frame if captured_frame is not None else frame)
+                            if tr_.get("unknown_code") and not _known:
+                                # The visitor is HERE now (throttled per camera): the Cross-Camera page sees
+                                # when they arrived, not only when their ID was first given.
+                                record_global_sighting(str(tr_["unknown_code"]), "unknown", "", camera_id, camera["name"])
                     # Draw the smoothed, tracked coordinates on every output frame.
                     smoothed_faces = dedupe_drawn_boxes(get_smoothed_boxes(frame.shape[1], frame.shape[0]))
                     # Kalman body tracker: ONE persistent box per person (camera-local track
@@ -6651,11 +7575,42 @@ def _camera_worker_loop(worker):
                         try:
                             record_recognition_event(
                                 camera_id, camera["name"],
-                                {"recognized_name": "Unknown", "recognized_id": "", "recognized_status": "Unknown",
+                                {"recognized_name": "Unknown",
+                                 # the same visitor ID this body has everywhere else (face U-code / body B-code)
+                                 "recognized_id": str(it.get("ucode") or it.get("bcode") or bc.get("unknown_code") or ""),
+                                 "recognized_status": "Unknown",
                                  "match_source": "body", "x1": b_["x1"], "y1": b_["y1"], "x2": b_["x2"], "y2": b_["y2"]},
                                 captured_frame, in_roi=True)
                         except Exception as ev_exc:
                             print(f"[Events] Faceless body event not saved: {ev_exc}")
+
+                    def _unknown_body_identity(bc, it, b_, now_bc):
+                        """Who an UNNAMED body box is, for its IN / OUT rows: the U-code its FACE was given
+                        (best - a face carries an identity across cameras), else the B-code body tracking gave
+                        the same person, plus its face vector and a clothing vector (refreshed once a second,
+                        never while overlapped by someone else). With none of these a crossing used to mint a
+                        brand-new U-code with no vector at all, so the same visitor's IN and OUT were two rows
+                        and nothing on the Cross-Camera page could follow them."""
+                        if it.get("face_emb") is not None:
+                            bc["embedding"] = it["face_emb"]
+                        code, face_code = bc.get("unknown_code"), it.get("ucode")
+                        if face_code and code != face_code and not str(code or "").startswith("U"):
+                            # The face named them after an IN under the body's B-code: that open visit moves along.
+                            rekey_open_access_visit((bc.get("_access_last") or {}).get("id"), face_code)
+                            bc["unknown_code"] = face_code
+                        elif not code and it.get("bcode"):
+                            bc["unknown_code"] = it["bcode"]
+                        bc["_body_threshold"] = body_match_threshold(current_settings.get("body_match_threshold"))
+                        bc["_time_params"] = _cross_cam_time_params(current_settings)
+                        if b_["predicted"] or now_bc - bc.get("_app_t", 0.0) < 1.0:
+                            return
+                        bc["_app_t"] = now_bc
+                        if any(o is not b_ and _plain_iou(b_, o) >= 0.30 for o in (body_view or ())):
+                            return   # overlapping boxes mix two people's clothes
+                        e_ = _body_clothes_emb(captured_frame, b_)
+                        if e_ is not None:
+                            bc["appearance"] = (e_ if bc.get("appearance") is None
+                                                else cross_cam_reid.blend_embeddings(bc["appearance"], e_))
 
                     def _body_line_crossing(it, mode):
                         """IN/OUT from the BODY box: counted whether or not the face is visible
@@ -6674,9 +7629,11 @@ def _camera_worker_loop(worker):
                         now_bc = time.monotonic()
                         n_id, n_name, n_status = ((it["pid"], it["name"], it["status"].capitalize()) if named
                                                   else ("", "Unknown", "Unknown"))
-                        if not named and mode == "keep" and (it.get("ucode") or it.get("face_emb") is not None):
-                            # A FACE on this track said "stranger": its Unknown crossings stay Unknown, even
-                            # if clothes later suggest a registered person (two people can dress alike).
+                        if not named and mode == "keep" and it.get("ucode"):
+                            # A FACE on this track said "stranger" (it was given a U-code): its Unknown crossings
+                            # stay Unknown, even if clothes later suggest a registered person (two people can
+                            # dress alike). A bare face vector is not enough - a tiny / blurred face of a
+                            # registered person also reads Unknown for a moment.
                             bc["_stranger"] = True
                             bc.pop("_late_rows", None)
                             bc.pop("_named", None)
@@ -6699,12 +7656,7 @@ def _camera_worker_loop(worker):
                         bc.update(recognized_id=n_id, recognized_name=n_name, recognized_status=n_status,
                                   x1=b_["x1"], y1=b_["y1"], x2=b_["x2"], y2=b_["y2"], _seen=now_bc)
                         if not named:
-                            # Unknown: keep the U-code / face vector the FACE gave this person (when seen), so
-                            # Access History pairs IN and OUT to one visitor; else the body track keeps its own code.
-                            if it.get("ucode") and not bc.get("unknown_code"):
-                                bc["unknown_code"] = it["ucode"]
-                            if it.get("face_emb") is not None:
-                                bc["embedding"] = it["face_emb"]
+                            _unknown_body_identity(bc, it, b_, now_bc)
                         # MIDDLE of the body box (centre point) crosses the IN/OUT lines - draw the lines
                         # where the middle of a person's body passes (about waist height).
                         pt = ((b_["x1"] + b_["x2"]) / 2.0, (b_["y1"] + b_["y2"]) / 2.0)
@@ -6917,6 +7869,7 @@ def _camera_worker_loop(worker):
                             draw_items.append({"b": b, "p1": p1, "p2": p2, "color": color, "label": label, "pid": pid_,
                                                "name": str((src_ or {}).get("recognized_name") or ""), "status": st_,
                                                "face_emb": (src_ or {}).get("embedding"), "ucode": (src_ or {}).get("unknown_code"),
+                                               "bcode": (src_ or {}).get("body_code"),
                                                "has_face": i is not None or kept is not None,
                                                "prio": prio_, "thick": 2 if (i is not None or kept is not None) else 1})
                         # ONE BOX PER REGISTERED PERSON: the same Authorized / Blocked / Candidate person
@@ -7670,10 +8623,12 @@ def _cross_camera_moves(db, hours=24, kind="", limit=300, settings=None, include
     plausible walk) or "later" (longer than the 'just came from there' window - hidden unless
     include_later, because it is usually a new visit, not a walk between two cameras)."""
     mn, mx = _cross_cam_time_params(settings or {}) or (CROSS_CAM_MIN_TRANSIT_DEFAULT, CROSS_CAM_MAX_TRANSIT_DEFAULT)
+    max_move = cross_cam_max_move(settings or {})
     hours = hours if hours in CROSS_CAMERA_PERIODS.values() else 24
     rows = db.execute("""
         WITH s AS (
-          SELECT id, global_id, kind, label, camera_id, camera_name, seen_at,
+          SELECT id, global_id, kind, label, camera_id, camera_name, seen_at, linked_by,
+                 LAG(linked_by)   OVER w AS prev_linked_by,
                  LAG(camera_id)   OVER w AS prev_cam,
                  LAG(camera_name) OVER w AS prev_name,
                  LAG(seen_at)     OVER w AS prev_at
@@ -7682,7 +8637,8 @@ def _cross_camera_moves(db, hours=24, kind="", limit=300, settings=None, include
           WINDOW w AS (PARTITION BY global_id ORDER BY seen_at, id))
         SELECT s.*, p.name AS reg_name, p.status AS reg_status, c1.name AS cam_to, c0.name AS cam_from,
                CAST(strftime('%s', s.seen_at) AS INTEGER) - CAST(strftime('%s', s.prev_at) AS INTEGER) AS gap,
-               datetime(s.seen_at, 'localtime') AS local_time
+               datetime(s.seen_at, 'localtime') AS local_time,
+               datetime(s.prev_at, 'localtime') AS prev_local_time
         FROM s
         LEFT JOIN people p ON p.person_id = s.global_id
         LEFT JOIN cameras c1 ON c1.id = s.camera_id
@@ -7692,12 +8648,17 @@ def _cross_camera_moves(db, hours=24, kind="", limit=300, settings=None, include
     out = []
     for r in rows:
         gap = int(r["gap"] or 0)
-        if gap > 3600:
-            continue   # a new visit, not a walk between two cameras
+        if gap > max_move:
+            continue   # longer than the "Maximum time between cameras" setting: a new visit, not a move
         k = str(r["kind"] or "unknown").lower()
         if kind and k != kind:
             continue
-        if gap > mx and not include_later:
+        # A route with enough face-confirmed walks is judged by ITS OWN walking time; otherwise by the
+        # Cross-Camera time settings, as before.
+        route = camera_route(r["prev_cam"], r["camera_id"])
+        lo, hi = (route["min"], route["max"]) if route else (mn, mx)
+        hi = min(hi, max_move)
+        if gap > hi and not include_later:
             continue
         if k == "known":
             status = str(r["reg_status"] or "Registered")
@@ -7706,14 +8667,214 @@ def _cross_camera_moves(db, hours=24, kind="", limit=300, settings=None, include
             status = "Unknown"
             name = "Unknown visitor" if k == "unknown" else "Unknown (no face seen)"
         out.append({
-            "time": r["local_time"], "person_id": r["global_id"], "name": name, "kind": k, "status": status,
+            "id": r["id"], "time": r["local_time"], "person_id": r["global_id"], "name": name, "kind": k, "status": status,
             "from_camera": r["cam_from"] or r["prev_name"] or f"Camera {r['prev_cam']}",
             "to_camera": r["cam_to"] or r["camera_name"] or f"Camera {r['camera_id']}",
             "gap_seconds": gap, "gap": _format_duration(gap) if gap >= 1 else "< 1 s",
-            "verdict": "too_fast" if gap < mn else ("hand_off" if gap <= mx else "later")})
+            "verdict": "too_fast" if gap < lo else ("hand_off" if gap <= hi else "later"),
+            # 'clothes': one side of this move got the ID from another camera by clothes alone (no face there)
+            "link": "clothes" if "clothes" in (r["linked_by"], r["prev_linked_by"]) else "face",
+            "expected": (f"usually {_format_duration(route['p50']) or '< 1 s'} "
+                         f"({_format_duration(route['p10']) or '< 1 s'}–{_format_duration(route['p90'])}, "
+                         f"{route['n']} walks)") if route else "",
+            "from_image": _nearest_move_image(db, r["global_id"], r["prev_cam"], r["prev_at"], r["prev_local_time"]),
+            "to_image": _nearest_move_image(db, r["global_id"], r["camera_id"], r["seen_at"], r["local_time"])})
         if len(out) >= limit:
             break
     return out
+
+
+CROSS_CAM_IMAGE_WINDOW = 120   # seconds either side of a sighting to look for a saved photo
+SIGHTING_SNAPSHOT_SECONDS = 10.0   # one photo per identity per camera at most this often (= sighting throttle)
+SIGHTING_SNAPSHOT_KEEP_DAYS = 7    # the Cross-Camera page shows at most the last 7 days
+SIGHTING_SNAPSHOT_MAX_H = 260      # stored photo height in pixels (small files)
+_last_snapshot = {}                # (code, camera_id) -> monotonic time of the last saved photo
+_snapshot_lock = __import__("threading").Lock()
+
+
+def save_sighting_snapshot(camera_id, code, track, frame):
+    """Save a small body photo of `code` on this camera (throttled) for the Cross-Camera page.
+    Never raises: a missing photo must not cost a frame."""
+    if frame is None or cv2 is None or not code:
+        return
+    key, now = (str(code), camera_id), time.monotonic()
+    with _snapshot_lock:
+        if now - _last_snapshot.get(key, 0.0) < SIGHTING_SNAPSHOT_SECONDS:
+            return
+        _last_snapshot[key] = now
+    try:
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = (float(track.get("target_" + k, track.get(k, 0))) for k in ("x1", "y1", "x2", "y2"))
+        pad_x, pad_y = (x2 - x1) * 0.08, (y2 - y1) * 0.05
+        x1, y1 = max(0, int(x1 - pad_x)), max(0, int(y1 - pad_y))
+        x2, y2 = min(w, int(x2 + pad_x)), min(h, int(y2 + pad_y))
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            return
+        crop = frame[y1:y2, x1:x2]
+        if crop.shape[0] > SIGHTING_SNAPSHOT_MAX_H:
+            scale = SIGHTING_SNAPSHOT_MAX_H / crop.shape[0]
+            crop = cv2.resize(crop, (max(1, int(crop.shape[1] * scale)), SIGHTING_SNAPSHOT_MAX_H), interpolation=cv2.INTER_AREA)
+        folder = _paths.UPLOADS_DIR / "sightings"
+        folder.mkdir(parents=True, exist_ok=True)
+        name = f"{code}_{camera_id}_{datetime.now():%Y%m%d_%H%M%S_%f}.jpg"
+        if not cv2.imwrite(str(folder / name), crop, [cv2.IMWRITE_JPEG_QUALITY, 82]):
+            return
+        with sqlite3.connect(database.DB_PATH, timeout=2) as db:
+            db.execute("INSERT INTO sighting_snapshots(code, camera_id, image) VALUES(?,?,?)",
+                       (str(code), camera_id, "uploads/sightings/" + name))
+            db.commit()
+    except Exception as exc:
+        print(f"[Sightings] Photo for {code} on camera {camera_id} not saved: {exc}")
+
+
+def delete_sighting_snapshots(db, where, params):
+    """Delete sighting_snapshots rows matching `where` and their files. Returns the number of files removed."""
+    rows = db.execute(f"SELECT id, image FROM sighting_snapshots WHERE {where}", params).fetchall()
+    if not rows:
+        return 0
+    removed, root = 0, (DATA_ROOT / "uploads" / "sightings").resolve()
+    for r in rows:
+        try:
+            path = (DATA_ROOT / r[1]).resolve()
+            if root in path.parents and path.is_file():
+                path.unlink()
+                removed += 1
+        except OSError:
+            pass
+    ids = [r[0] for r in rows]
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        db.execute(f"DELETE FROM sighting_snapshots WHERE id IN ({','.join('?' * len(chunk))})", chunk)
+    return removed
+
+
+# ---- Faceless visitors (B-codes) on the Cross-Camera page: SUGGESTED matches, never merged ---------------
+# A B-code (no face seen) usually exists on ONE camera only: clothes can't tell people apart between these
+# cameras well enough to give it someone else's ID automatically (same person 0.67 vs different people 0.65).
+# For each B-coded Access History visit the page lists who left / reached ANOTHER camera within the
+# "Maximum time between cameras", ranked by how alike their clothes look in the saved photos. The operator
+# decides; nothing is written.
+FACELESS_SUGGEST_PER_VISIT = 3
+FACELESS_SUGGEST_MAX_CANDIDATES = 12   # nearest-in-time candidates compared per visit (photo embeddings cost)
+_PHOTO_VEC_CACHE = {}                  # relative photo path -> clothing vector (or None)
+_PHOTO_VEC_LOCK = __import__("threading").Lock()
+
+
+def _photo_appearance(rel_path):
+    """Clothing vector of a saved body photo (uploads/sightings or uploads/access), cached. None if unreadable."""
+    if not rel_path or cross_cam_reid is None or cv2 is None:
+        return None
+    with _PHOTO_VEC_LOCK:
+        if rel_path in _PHOTO_VEC_CACHE:
+            return _PHOTO_VEC_CACHE[rel_path]
+    vec = None
+    try:
+        root = (DATA_ROOT / "uploads").resolve()
+        path = (DATA_ROOT / rel_path).resolve()
+        if root in path.parents and path.is_file():
+            img = cv2.imread(str(path))
+            if img is not None and img.shape[0] >= 32 and img.shape[1] >= 16:
+                h, w = img.shape[:2]
+                vec = cross_cam_reid.extract_embedding_from_box(img, {"x1": 0, "y1": 0, "x2": w - 1, "y2": h - 1})
+    except Exception as exc:
+        print(f"[CrossCamera] Could not read clothes from {rel_path}: {exc}")
+    with _PHOTO_VEC_LOCK:
+        if len(_PHOTO_VEC_CACHE) > 3000:
+            _PHOTO_VEC_CACHE.clear()
+        _PHOTO_VEC_CACHE[rel_path] = vec
+    return vec
+
+
+def _faceless_visit_suggestions(db, hours=24, settings=None, limit=60):
+    """[{visit..., "candidates": [...]}] for B-coded Access History visits in the last `hours`, newest first.
+    Each candidate: someone seen on ANOTHER camera within cross_cam_max_move seconds before ("came from") or
+    after ("went to") the visit, with the clothes similarity of the two photos (None when a photo is missing)."""
+    max_move = cross_cam_max_move(settings or {})
+    min_walk = (_cross_cam_time_params(settings or {}) or (CROSS_CAM_MIN_TRANSIT_DEFAULT, 0))[0]
+    visits = db.execute(
+        """SELECT a.id, a.person_id, a.in_time, a.in_camera_id, a.in_snapshot, a.out_time, a.out_camera_id,
+                  datetime(a.in_time, 'utc') AS in_utc, COALESCE(c.name, a.in_camera_name) AS cam_name
+           FROM access_history a LEFT JOIN cameras c ON c.id = a.in_camera_id
+           WHERE a.person_id LIKE 'B%' AND a.in_camera_id IS NOT NULL AND a.in_time >= datetime('now', 'localtime', ?)
+           ORDER BY a.in_time DESC LIMIT ?""", (f"-{int(hours)} hours", int(limit))).fetchall()
+    out = []
+    for v in visits:
+        code, cam, t_utc = v["person_id"], v["in_camera_id"], v["in_utc"]
+        photo = _nearest_move_image(db, code, cam, t_utc, v["in_time"]) or v["in_snapshot"] or ""
+        own = _photo_appearance(photo)
+        rows = db.execute(
+            """SELECT s.global_id, s.kind, s.camera_id, MIN(s.seen_at) AS first_at, MAX(s.seen_at) AS last_at,
+                      COALESCE(c.name, s.camera_name) AS cam_name, p.name AS reg_name, p.status AS reg_status
+               FROM global_person_sightings s
+               LEFT JOIN cameras c ON c.id = s.camera_id LEFT JOIN people p ON p.person_id = s.global_id
+               WHERE s.camera_id IS NOT NULL AND s.camera_id != ? AND s.global_id != ?
+                 AND s.seen_at BETWEEN datetime(?, ?) AND datetime(?, ?)
+               GROUP BY s.global_id, s.camera_id""",
+            (cam, code, t_utc, f"-{max_move} seconds", t_utc, f"+{max_move} seconds")).fetchall()
+        t0 = datetime.strptime(str(t_utc)[:19], "%Y-%m-%d %H:%M:%S")
+        cands = []
+        for r in rows:
+            first = datetime.strptime(str(r["first_at"])[:19], "%Y-%m-%d %H:%M:%S")
+            last = datetime.strptime(str(r["last_at"])[:19], "%Y-%m-%d %H:%M:%S")
+            if last <= t0:
+                direction, gap, at = "from", (t0 - last).total_seconds(), r["last_at"]
+                frm, to = r["camera_id"], cam
+            elif first >= t0:
+                direction, gap, at = "to", (first - t0).total_seconds(), r["first_at"]
+                frm, to = cam, r["camera_id"]
+            else:
+                continue   # on the other camera at the same moment: can't be the same person
+            if gap > max_move or gap < min_walk or route_too_fast(frm, to, gap):
+                continue
+            cands.append({"person_id": r["global_id"], "kind": r["kind"], "camera_id": r["camera_id"],
+                          "camera": r["cam_name"] or f"Camera {r['camera_id']}", "direction": direction,
+                          "gap_seconds": int(gap), "gap": _format_duration(gap) or "< 1 s", "at": at,
+                          "name": (r["reg_name"] or r["global_id"]) if r["kind"] == "known" else
+                                  ("Unknown visitor" if r["kind"] == "unknown" else "Unknown (no face)"),
+                          "status": str(r["reg_status"] or "Registered") if r["kind"] == "known" else "Unknown"})
+        cands.sort(key=lambda c: c["gap_seconds"])
+        cands = cands[:FACELESS_SUGGEST_MAX_CANDIDATES]
+        for c in cands:
+            local_at = db.execute("SELECT datetime(?, 'localtime')", (c["at"],)).fetchone()[0]
+            c["image"] = _nearest_move_image(db, c["person_id"], c["camera_id"], c["at"], local_at)
+            other = _photo_appearance(c["image"])
+            c["clothes"] = (round(float(cross_cam_reid.cosine(own, other)), 2)
+                            if own is not None and other is not None else None)
+            route = camera_route(*((c["camera_id"], cam) if c["direction"] == "from" else (cam, c["camera_id"])))
+            c["usual"] = (f"usual walk {_format_duration(route['p50']) or '< 1 s'}" if route else "")
+            del c["at"]
+        cands.sort(key=lambda c: (c["clothes"] is None, -(c["clothes"] or 0.0), c["gap_seconds"]))
+        out.append({"access_id": v["id"], "person_id": code, "time": v["in_time"], "camera": v["cam_name"],
+                    "image": photo, "considered": len(cands),
+                    "candidates": cands[:FACELESS_SUGGEST_PER_VISIT]})
+    return out
+
+
+def _nearest_move_image(db, person_id, camera_id, utc_time, local_time):
+    """Photo for one side of a Cross-Camera move: the sighting photo of this identity on this camera
+    closest in time, else the closest event photo (both within CROSS_CAM_IMAGE_WINDOW)."""
+    if person_id and camera_id is not None and utc_time:
+        row = db.execute("""SELECT image FROM sighting_snapshots
+            WHERE code = ? AND camera_id = ? AND abs(strftime('%s', taken_at) - strftime('%s', ?)) <= ?
+            ORDER BY abs(strftime('%s', taken_at) - strftime('%s', ?)) LIMIT 1""",
+            (str(person_id), int(camera_id), utc_time, CROSS_CAM_IMAGE_WINDOW, utc_time)).fetchone()
+        if row:
+            return row[0]
+    return _nearest_event_image(db, person_id, camera_id, local_time)
+
+
+def _nearest_event_image(db, person_id, camera_id, local_time):
+    """Relative path ("uploads/events/...") of the event photo of this identity on this camera closest in
+    time to a sighting (local time), within CROSS_CAM_IMAGE_WINDOW seconds; "" when none was saved
+    (faceless / unknown identities often have no event photo)."""
+    if not person_id or camera_id is None or not local_time:
+        return ""
+    row = db.execute("""SELECT image_filename FROM events
+        WHERE person_id = ? AND camera_id = ? AND image_filename != ''
+          AND abs(strftime('%s', event_time) - strftime('%s', ?)) <= ?
+        ORDER BY abs(strftime('%s', event_time) - strftime('%s', ?)) LIMIT 1""",
+        (str(person_id), int(camera_id), local_time, CROSS_CAM_IMAGE_WINDOW, local_time)).fetchone()
+    return row[0] if row else ""
 
 
 def _delete_access_files(paths):
@@ -7803,6 +8964,20 @@ def run_retention_cleanup():
 _LIVE_UNKNOWN_CODES = {}   # U-/B-code -> monotonic time a live track last carried it
 
 
+def _unknown_ttl():
+    """Seconds an unseen Unknown's identity data is kept: UNKNOWN_DATA_TTL_SECONDS, stretched to the
+    Cross-Camera walking window (max walk time) when that check is ON - otherwise a person who takes
+    longer than a minute to walk to the next camera has already been forgotten when they arrive."""
+    try:
+        with sqlite3.connect(database.DB_PATH, timeout=2) as db:
+            rows = dict(db.execute("SELECT setting_key, setting_value FROM app_settings WHERE setting_key IN "
+                                   "('cross_cam_time_check','cross_cam_min_transit','cross_cam_max_move')").fetchall())
+    except sqlite3.Error:
+        rows = {}
+    params = _cross_cam_time_params(rows)
+    return max(UNKNOWN_DATA_TTL_SECONDS, params[1] if params else 0.0)
+
+
 def purge_unknown_data():
     """Delete Unknown people's identity data once they have not been seen for
     UNKNOWN_DATA_TTL_SECONDS: U-codes (unknown_faces: face + clothing vectors), B-codes
@@ -7810,12 +8985,15 @@ def purge_unknown_data():
     that is still in view is never removed. Event logs, Access History rows and their
     photos are records, not identity data - they are left alone (Retention settings).
     Returns the number of codes deleted."""
-    global _unknown_gallery
+    global _unknown_gallery, _unknown_ttl_seconds
     now = time.monotonic()
-    for c in [c for c, t in _LIVE_UNKNOWN_CODES.items() if now - t > UNKNOWN_DATA_TTL_SECONDS]:
+    ttl = _unknown_ttl_seconds = _unknown_ttl()
+    for c in [c for c, t in _LIVE_UNKNOWN_CODES.items() if now - t > ttl]:
         _LIVE_UNKNOWN_CODES.pop(c, None)
+    for c in [c for c, v in _LIVE_CODE_CAMERA.items() if now - v[1] > ttl]:
+        _LIVE_CODE_CAMERA.pop(c, None)
     live = set(_LIVE_UNKNOWN_CODES)
-    secs = f"-{int(UNKNOWN_DATA_TTL_SECONDS)} seconds"
+    secs = f"-{int(ttl)} seconds"
     removed = 0
     try:
         with sqlite3.connect(database.DB_PATH, timeout=5) as db:
@@ -7830,17 +9008,22 @@ def purge_unknown_data():
                     chunk = codes[i:i + 200]
                     db.execute(f"DELETE FROM {table} WHERE code IN ({','.join('?' * len(chunk))})", chunk)
             removed = len(old_u) + len(old_b)
+            # An open Unknown visit's clothing vector is only for pairing its OUT (ACCESS_UNKNOWN_PAIR_HOURS).
+            db.execute("""UPDATE access_history SET in_appearance=NULL WHERE in_appearance IS NOT NULL
+                          AND (out_time IS NOT NULL OR status_note != ''
+                               OR in_time < datetime('now','localtime',?))""",
+                       (f"-{ACCESS_UNKNOWN_PAIR_HOURS} hours",))
             db.commit()
     except sqlite3.Error as exc:
         print(f"[UnknownPurge] Could not purge: {exc}")
         return 0
     with BODY_TRACK_GALLERY_LOCK:
         BODY_TRACK_GALLERY[:] = [g for g in BODY_TRACK_GALLERY
-                                 if g["code"] in live or now - g["last_seen"] <= UNKNOWN_DATA_TTL_SECONDS]
+                                 if g["code"] in live or now - g["last_seen"] <= ttl]
     if removed:
         with ACCESS_HISTORY_LOCK:
             _unknown_gallery = None   # reload without the deleted codes
-        print(f"[UnknownPurge] Deleted {removed} unknown ID(s) not seen for {int(UNKNOWN_DATA_TTL_SECONDS)}s")
+        print(f"[UnknownPurge] Deleted {removed} unknown ID(s) not seen for {int(ttl)}s")
     return removed
 
 
@@ -7861,11 +9044,27 @@ def start_retention_thread():
 
     def unknown_loop():
         stop = __import__("threading").Event()
+        last_photo_sweep = 0.0
         while not stop.wait(10):
             try:
                 purge_unknown_data()
             except Exception as exc:
                 print(f"[UnknownPurge] {exc}")
+            if time.monotonic() - last_photo_sweep >= 3600:   # Cross-Camera photos: hourly
+                last_photo_sweep = time.monotonic()
+                try:
+                    with sqlite3.connect(database.DB_PATH, timeout=5) as db:
+                        n = delete_sighting_snapshots(db, "taken_at < datetime('now', ?)",
+                                                      (f"-{SIGHTING_SNAPSHOT_KEEP_DAYS} days",))
+                        db.commit()
+                    if n:
+                        print(f"[Sightings] Removed {n} Cross-Camera photo(s) older than {SIGHTING_SNAPSHOT_KEEP_DAYS} days")
+                except Exception as exc:
+                    print(f"[Sightings] Clean-up failed: {exc}")
+                try:   # camera routes keep learning from the newest face-confirmed walks
+                    learn_camera_routes()
+                except Exception as exc:
+                    print(f"[Routes] Learning failed: {exc}")
     __import__("threading").Thread(target=unknown_loop, name="UnknownPurge", daemon=True).start()
 
 
@@ -8135,6 +9334,7 @@ def reembed_saved_profiles(db):
             db.execute("UPDATE authorized_outfits SET appearance_embedding=?, appearance_embedding_alt=NULL WHERE id=?",
                        (v.tobytes(), oid))
             rep["outfits"] += 1
+    _drop_orphan_outfit_samples(db)   # images of outfits dropped just above
     # Near/far band vectors come from the walk enrollment - re-done by the next enrollment.
     db.execute("DELETE FROM authorized_band_profiles")
     # Short-lived anonymous data of Unknown people: just forget the old-model vectors.
@@ -9217,6 +10417,12 @@ def main():
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     with app.app_context():
         init_db()
+    try:   # Admin Setup Key (Create Admin Account on the Admin Login page): make sure the file exists
+        from smart_security.auth import admin_setup_key, _setup_key_path
+        admin_setup_key()
+        print(f"[Security] Admin Setup Key file: {_setup_key_path()} (also in Settings > User Management)")
+    except OSError as exc:
+        print(f"[Security] Admin Setup Key not available: {exc}")
     # Keep ONE connection open for the whole run. In WAL mode SQLite deletes the
     # -wal/-shm files whenever the last connection closes, and the next opener
     # has to rebuild them; another camera thread opening at that same moment can

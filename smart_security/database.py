@@ -47,7 +47,7 @@ PER_CAMERA_SETTINGS = {
     "uncertain_margin":    ("enum", ("0", "0.08", "0.12", "0.16")),
     "head_crop_faces":     ("bool", None),
     # Person box tracker (body_tracker.py)
-    "tracker_engine":      ("enum", ("legacy", "kalman", "kalman2")),
+    "tracker_engine":      ("enum", ("legacy", "kalman", "kalman2", "bytetrack")),
     "trk_max_predict_seconds": ("enum", ("0.5", "1.0", "1.5", "2.0")),
     "trk_max_lost_seconds":    ("enum", ("2", "3", "5", "8")),
     "trk_min_hits":            ("enum", ("1", "2", "3")),
@@ -153,6 +153,12 @@ def init_db():
         password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user',
         full_name TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '',
         department TEXT NOT NULL DEFAULT '')""")
+    # Account invitations (Settings > User Management > Invite by email). Only SHA-256 hashes of the link token and of
+    # the admin key are stored; a link works once, until expires_at (UTC), and an admin invite also needs its own key.
+    db.execute("""CREATE TABLE IF NOT EXISTS user_invites (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT UNIQUE NOT NULL, role TEXT NOT NULL DEFAULT 'user',
+        email TEXT NOT NULL DEFAULT '', key_hash TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP, expires_at TEXT NOT NULL, used_at TEXT, used_by TEXT NOT NULL DEFAULT '')""")
     db.execute("""CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY AUTOINCREMENT, person_name TEXT NOT NULL DEFAULT 'Unknown',
         camera_name TEXT NOT NULL DEFAULT 'Camera 1', status TEXT NOT NULL DEFAULT 'Unknown',
@@ -231,8 +237,8 @@ def init_db():
         "access_user_view":"1", "access_pair_hours":"24", "unknown_memory_days":"30",
         "cross_cam_reid":"1", "cross_cam_reid_weight":"0.25", "body_tracking":"0",
         "body_match_threshold":"0.55", "reid_diagnostics":"0", "training_data_collection":"0",
-        "auto_profile_save":"1", "auto_walk_capture":"1", "auto_view_capture":"1", "cross_cam_time_check":"1", "faceless_authorized":"1",
-        "cross_cam_min_transit":"3", "cross_cam_max_transit":"180",
+        "auto_profile_save":"1", "auto_walk_capture":"1", "auto_view_capture":"1", "cross_cam_time_check":"1", "faceless_authorized":"1", "cross_cam_body_handoff":"0",
+        "cross_cam_min_transit":"3", "cross_cam_max_move":"300",
         "authorized_body_reid":"1", "authorized_body_reid_threshold":"0.65",
         "authorized_profile_refresh_days":"1", "tracking_area":"Full Area",
         # Hybrid Re-ID Branch B (body-shape). Off by default: a new, experimental
@@ -299,6 +305,19 @@ def init_db():
     # 1 = that side (IN / OUT) was recognised only as a Candidate (clothes/body, face not confirmed).
     ensure_column(db, "access_history", "in_candidate", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(db, "access_history", "out_candidate", "INTEGER NOT NULL DEFAULT 0")
+    # Clothing vector (OSNet) of an Unknown visitor's OPEN visit: their OUT is paired with it even when the
+    # exit crossing got another U-/B-code (face turned away). Cleared as soon as the visit closes, and by the
+    # Unknown purge after ACCESS_UNKNOWN_PAIR_HOURS - identity data is not kept with the record.
+    ensure_column(db, "access_history", "in_appearance", "BLOB")
+    # Learned camera routes: how long people really take from one camera's view to another's, from
+    # face-confirmed moves (app.learn_camera_routes). Used for the Cross-Camera verdicts and to refuse
+    # physically impossible cross-camera face matches.
+    db.execute("""CREATE TABLE IF NOT EXISTS camera_routes (
+        from_camera_id INTEGER NOT NULL, to_camera_id INTEGER NOT NULL,
+        transits INTEGER NOT NULL, p10 REAL, p50 REAL, p90 REAL,
+        min_seconds REAL NOT NULL, max_seconds REAL NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (from_camera_id, to_camera_id))""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_access_history_time ON access_history(in_time, out_time)")
     # Unknown visitors get a temporary ID (U001, U002, ...) so their IN and OUT can be paired.
     db.execute("""CREATE TABLE IF NOT EXISTS unknown_faces (
@@ -402,6 +421,9 @@ def init_db():
         box_ratio REAL,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_outfit_samples_person ON outfit_samples(person_id, view)")
+    # NULL = an image of the person's CURRENT outfit; otherwise the authorized_outfits.id of the earlier outfit it
+    # belongs to (its images are kept, shown and matched until that outfit is deleted).
+    ensure_column(db, "outfit_samples", "outfit_id", "INTEGER")
     # Every colour name the camera gave the shirt / trousers during the walk (JSON list):
     # one pale shirt reads light blue, navy, blue or pink by light and angle.
     for col_ in ("upper_set", "lower_set"):
@@ -457,6 +479,19 @@ def init_db():
         camera_name TEXT NOT NULL DEFAULT '',
         seen_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_global_sightings_id_time ON global_person_sightings(global_id, seen_at)")
+    # 'clothes' = on this camera the ID was carried over from another camera by clothes alone (no face yet):
+    # shown as a "Possible match" on Cross-Camera and never used to learn walking times. '' = normal.
+    ensure_column(db, "global_person_sightings", "linked_by", "TEXT NOT NULL DEFAULT ''")
+    # A small body photo of an identity on a camera (at most one per SIGHTING_SNAPSHOT_SECONDS), so the
+    # Cross-Camera page can show who it was on each side of a move - also for faceless people, who never
+    # get an event photo. taken_at is UTC like seen_at above. Kept SIGHTING_SNAPSHOT_KEEP_DAYS at most.
+    db.execute("""CREATE TABLE IF NOT EXISTS sighting_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        code TEXT NOT NULL,
+        camera_id INTEGER,
+        image TEXT NOT NULL,
+        taken_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_sighting_snapshots ON sighting_snapshots(code, camera_id, taken_at)")
     # Hybrid Re-ID: the camera-to-camera hand-off timeline for a global ID -
     # global_person_sightings already has the where/when; this is the A->B
     # relationship between two consecutive sightings, written by

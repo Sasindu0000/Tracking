@@ -2,11 +2,12 @@
 import re as _re
 import time
 from flask import flash, g, jsonify, redirect, render_template, request, url_for
-from smart_security.auth import admin_required
+from smart_security.auth import admin_required, admin_setup_key, regenerate_admin_setup_key
 from smart_security.crypto import decrypt_secret
+from smart_security.web.invites import is_local_address, pending_invites
 from smart_security.database import get_db, get_settings, PER_CAMERA_SETTINGS, save_settings
 from smart_security.hardware.esp32 import _esp32_choice_cache, _esp32_status, apply_alarm_armed, connect_esp32, esp32_board_log, esp32_lock, send_esp32_command
-from smart_security.app import (_AUTO_SAVE_CACHE, _ai_usage_today, _mask_rtsp, _toggle_setting, ai_agent, app,
+from smart_security.app import (CROSS_CAM_MAX_MOVE_CHOICES, _MAX_MOVE_CACHE, _AUTO_SAVE_CACHE, _ai_usage_today, _mask_rtsp, _toggle_setting, ai_agent, app,
     AUTHORIZED_BODY_REID_THRESHOLD_CHOICES, AUTHORIZED_PROFILE_REFRESH_CHOICES, BODY_MATCH_THRESHOLD_CHOICES,
     body_shape_extractor, cross_cam_reid, database, DIRECT_ENTRY_AGE_CHOICES, esp32, feature_fusion,
     get_person_info, osnet_model_key, OSNET_MODELS, person_model_path, pose_estimator, reid_dataset,
@@ -31,7 +32,27 @@ def admin_settings():
                            ai_providers=(ai_agent.PROVIDERS if ai_agent else {}),
                            ai_key=(ai_agent.masked_key(get_settings().get("ai_provider", "gemini")) if ai_agent else ""),
                            ai_key_source=(ai_agent.key_source(get_settings().get("ai_provider", "gemini")) if ai_agent else ""),
-                           ai_usage=_ai_usage_today(db))
+                           ai_usage=_ai_usage_today(db),
+                           admin_setup_key=admin_setup_key(),
+                           invites=pending_invites(db), smtp=_smtp_view(get_settings()))
+
+
+def _smtp_view(settings):
+    """Email-sending details for the page. The saved password never goes to the browser."""
+    return {"host": settings.get("smtp_host", ""), "port": settings.get("smtp_port", "587"),
+            "security": settings.get("smtp_security", "starttls"), "user": settings.get("smtp_user", ""),
+            "from": settings.get("smtp_from", ""), "has_password": bool(settings.get("smtp_password")),
+            "ready": bool(settings.get("smtp_host") and settings.get("smtp_from")),
+            "base_url": "" if is_local_address(settings.get("invite_base_url", "")) else settings.get("invite_base_url", "")}
+
+
+@app.route("/admin/users/setup-key/regenerate", methods=["POST"])
+@admin_required
+def regenerate_setup_key():
+    """New Admin Setup Key (the old one stops working at once). Admin only."""
+    key = regenerate_admin_setup_key()
+    print(f"[Security] Admin '{g.user['username']}' made a new Admin Setup Key")
+    return jsonify(ok=True, key=key, message="New Admin Setup Key created. The old key no longer works.")
 
 
 @app.route("/api/esp32-status")
@@ -461,6 +482,15 @@ def toggle_cross_cam_time_check():
         "Camera-to-camera walking time is no longer checked.")
 
 
+@app.route("/admin/tracking/body-handoff/toggle", methods=["POST"])
+@admin_required
+def toggle_cross_cam_body_handoff():
+    return _toggle_setting(
+        "cross_cam_body_handoff",
+        "A faceless person can now keep their ID on the next camera by clothes alone (less accurate).",
+        "Faceless people are linked between cameras only by face (recommended).")
+
+
 @app.route("/admin/tracking/faceless-authorized/toggle", methods=["POST"])
 @admin_required
 def toggle_faceless_authorized():
@@ -478,10 +508,12 @@ def set_cross_cam_time():
     overlap); max = how long after leaving one camera they still count as 'just came from there'."""
     payload = request.get_json(silent=True) or {}
     key, value = str(payload.get("key", "")), str(payload.get("value", ""))
-    allowed = {"cross_cam_min_transit": ("0", "3", "10"), "cross_cam_max_transit": ("60", "180", "300", "600")}
+    allowed = {"cross_cam_min_transit": ("0", "3", "10"),
+               "cross_cam_max_move": tuple(str(v) for v in CROSS_CAM_MAX_MOVE_CHOICES)}
     if key not in allowed or value not in allowed[key]:
         return jsonify(ok=False, message="Invalid value."), 400
     save_settings({key: value})
+    _MAX_MOVE_CACHE["t"] = -1e9   # take effect at once
     return jsonify(ok=True, key=key, value=value, message="Saved.")
 
 

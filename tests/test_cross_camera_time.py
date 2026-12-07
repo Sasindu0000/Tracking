@@ -42,10 +42,11 @@ class HandoffContext(unittest.TestCase):
 
 class Params(unittest.TestCase):
     def test_settings(self):
-        self.assertEqual(A._cross_cam_time_params({}), (3.0, 180.0))
+        self.assertEqual(A._cross_cam_time_params({}), (3.0, 300.0))
         self.assertIsNone(A._cross_cam_time_params({"cross_cam_time_check": "0"}))
-        self.assertEqual(A._cross_cam_time_params({"cross_cam_min_transit": "0", "cross_cam_max_transit": "600"}), (0.0, 600.0))
-        self.assertEqual(A._cross_cam_time_params({"cross_cam_min_transit": "junk"}), (3.0, 180.0))
+        self.assertEqual(A._cross_cam_time_params({"cross_cam_min_transit": "0", "cross_cam_max_move": "600"}), (0.0, 600.0))
+        self.assertEqual(A._cross_cam_time_params({"cross_cam_max_move": "30"}), (3.0, 30.0))
+        self.assertEqual(A._cross_cam_time_params({"cross_cam_min_transit": "junk"}), (3.0, 300.0))
 
     def test_apply(self):
         need, veto, note = A._apply_time_context(0.90, {"state": "hand_off", "from_camera_id": 72, "gap": 12.0})

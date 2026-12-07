@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Create Admin Account | Smart Security</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<style>
+.ss-auth h1{margin:10px 0 6px;font-size:26px;text-align:center}
+.ss-auth .sub{color:var(--muted);text-align:center;margin:0 0 6px;line-height:1.5}
+.ss-auth label{display:block;font-size:13px;font-weight:600;margin:16px 0 6px}
+.ss-auth label .opt{font-weight:400;color:var(--muted)}
+.ss-auth input{width:100%;box-sizing:border-box;padding:12px;border:1px solid var(--line);border-radius:9px;background:var(--input);color:var(--text);font:15px "Segoe UI",Arial,sans-serif}
+.ss-auth input:focus{outline:2px solid var(--blue);border-color:var(--blue)}
+.ss-auth input.key{font-family:Consolas,"Courier New",monospace;letter-spacing:1px;text-transform:uppercase}
+.ss-auth .hint{color:var(--muted);font-size:12.5px;margin:6px 0 0;line-height:1.45}
+.ss-auth .primary{display:block;width:100%;margin-top:22px;padding:13px;border:0;border-radius:9px;background:var(--blue);color:#fff;font:700 15px "Segoe UI",Arial,sans-serif;text-align:center;text-decoration:none;cursor:pointer}
+.ss-auth .secondary{display:block;width:100%;box-sizing:border-box;margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:9px;background:var(--surface-2);color:var(--text);font:600 14px "Segoe UI",Arial,sans-serif;text-align:center;text-decoration:none}
+.ss-auth .error{background:var(--red-soft);color:var(--red);border-radius:9px;padding:10px 12px;font-size:14px;margin:12px 0 0}
+.ss-auth .logo{width:64px;height:64px;border-radius:16px;background:var(--blue);color:#fff;display:grid;place-items:center;margin:0 auto}
+.ss-auth .back{display:block;text-align:center;margin-top:16px;color:var(--muted);font-size:14px;text-decoration:none}
+.ss-auth .row2{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}
+@media (max-width:420px){.ss-auth .row2{grid-template-columns:1fr}}
+</style>
+<link rel="icon" type="image/png" href="{{ url_for('static', filename='img/app-icon.png') }}"><link rel="apple-touch-icon" href="{{ url_for('static', filename='img/app-icon.png') }}">
+</head>
+<body>
+<div class="ss-auth">
+<button type="button" class="ss-theme-btn" id="ssThemeToggle">🌙 Dark Mode</button>
+<main class="ss-auth-card">
+  <div class="logo"><img src="{{ url_for('static', filename='img/app-icon.png') }}" alt="Smart Security"></div>
+  <h1>Create Admin Account</h1>
+  <p class="sub">You need the Admin Setup Key from an existing administrator.</p>
+  {% with messages = get_flashed_messages(with_categories=true) %}{% for category, message in messages %}<p class="error">{{ message }}</p>{% endfor %}{% endwith %}
+  <form method="POST" action="{{ url_for('admin_signup') }}" autocomplete="off">
+    <label for="setup_key">Admin Setup Key</label>
+    <input id="setup_key" name="setup_key" class="key" placeholder="XXXX-XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" required autofocus>
+    <p class="hint">Found in Settings → User Management (admins only). Each key creates one admin account and then changes.</p>
+    <label for="username">Admin Username</label>
+    <input id="username" name="username" value="{{ form.username }}" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]{3,32}" required>
+    <label for="full_name">Full Name <span class="opt">(optional)</span></label>
+    <input id="full_name" name="full_name" value="{{ form.full_name }}" autocomplete="name">
+    <div class="row2">
+      <div><label for="email">Email <span class="opt">(optional)</span></label><input id="email" name="email" type="email" value="{{ form.email }}" autocomplete="email"></div>
+      <div><label for="department">Department <span class="opt">(optional)</span></label><input id="department" name="department" value="{{ form.department }}"></div>
+    </div>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="new-password" minlength="12" required>
+    <p class="hint">At least 12 characters.</p>
+    <label for="confirm_password">Confirm Password</label>
+    <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" minlength="12" required>
+    <button class="primary" type="submit">Create Admin Account</button>
+  </form>
+  <a class="secondary" href="{{ url_for('admin_login') }}">🔐 Back to Admin Login</a>
+  <a class="back" href="{{ url_for('home') }}">← Back to Welcome</a>
+</main>
+</div>
+<script>
+/* Login pages: theme is remembered in this browser (no account yet). */
+(function(){
+  var key='smart-security-theme', root=document.documentElement, btn=document.getElementById('ssThemeToggle');
+  function apply(t){ var d=t==='dark'; root.setAttribute('data-theme',d?'dark':'light'); if(btn) btn.textContent=d?'☀️ Light Mode':'🌙 Dark Mode'; }
+  var saved='light'; try{ saved=localStorage.getItem(key)||'light'; }catch(_){ }
+  apply(saved);
+  if(btn) btn.addEventListener('click',function(){ var next=root.getAttribute('data-theme')==='dark'?'light':'dark'; try{ localStorage.setItem(key,next); }catch(_){ } apply(next); });
+  window.addEventListener('storage',function(e){ if(e.key===key) apply(e.newValue||'light'); });
+})();
+</script>
+<script src="{{ url_for('static', filename='js/pwtoggle.js') }}" defer></script>
+</body>
+</html>

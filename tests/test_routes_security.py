@@ -33,6 +33,8 @@ class RoutesSecurity(unittest.TestCase):
         (root / "secret.txt").write_text("do not serve")
         self.patch = mock.patch.object(P, "UPLOADS_DIR", self.uploads)
         self.patch.start()
+        self.keys_patch = mock.patch.object(P, "KEYS_DIR", root / "keys")   # Settings page reads the setup key
+        self.keys_patch.start()
         with A.app.app_context(), contextlib.redirect_stdout(io.StringIO()):
             A.init_db()
         db = sqlite3.connect(A.database.DB_PATH)
@@ -42,6 +44,7 @@ class RoutesSecurity(unittest.TestCase):
         db.close()
 
     def tearDown(self):
+        self.keys_patch.stop()
         self.patch.stop()
         A.database.DB_PATH = self.old_db
         self.tmp.cleanup()

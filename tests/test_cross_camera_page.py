@@ -60,11 +60,21 @@ class CrossCameraPage(unittest.TestCase):
         self.assertEqual(m["B0001"]["verdict"], "hand_off")           # 180 s is still inside the window
         self.assertEqual((m["B0001"]["from_camera"], m["B0001"]["to_camera"]), ("back", "Main"))
 
-    def test_long_gaps_hidden_unless_asked(self):
-        self.assertNotIn("U3000", {x["person_id"] for x in self.moves()})
-        later = {x["person_id"]: x for x in self.moves(include_later=True)}
-        self.assertEqual(later["U3000"]["verdict"], "later")
-        self.assertNotIn("U2000", later)                              # over an hour: still a new visit
+    def test_long_gaps_follow_the_maximum_time(self):
+        self.assertNotIn("U3000", {x["person_id"] for x in self.moves(include_later=True)})   # 10 min > 5 min default
+        ten = {x["person_id"]: x for x in self.moves(settings={"cross_cam_max_move": "600"})}
+        self.assertEqual(ten["U3000"]["verdict"], "hand_off")         # inside a 10 min limit: a normal move
+        self.assertNotIn("U2000", ten)                                # over an hour: still a new visit
+
+    def test_maximum_time_between_cameras_setting(self):
+        later = lambda mm: {x["person_id"] for x in self.moves(include_later=True,
+                                                                settings={"cross_cam_max_move": mm})}
+        self.assertIn("U3000", later("600"))                          # 10 min gap, 10 min limit: counted
+        self.assertNotIn("U3000", later("300"))                       # 5 min limit: never counted, even with the box
+        self.assertIn("B0001", later("300"))                          # its 3 min walk still is
+        self.assertNotIn("B0001", later("120"))
+        self.assertNotIn("U2000", later("1800"))                      # over an hour: out at every choice
+        self.assertEqual(A.cross_cam_max_move({"cross_cam_max_move": "7"}), A.CROSS_CAM_MAX_MOVE_DEFAULT)
 
     def test_type_filter_and_newest_first(self):
         self.assertEqual([x["person_id"] for x in self.moves(kind="known")], ["P001"])
@@ -105,6 +115,64 @@ class CrossCameraPage(unittest.TestCase):
                 with c.session_transaction() as s:
                     s["user_id"] = uid
                 self.assertIn('href="/cross-camera"', c.get("/access-history").get_data(as_text=True), username)
+
+    def test_delete_moves_admin_only(self):
+        self.db.execute("INSERT INTO users(username, password_hash, role) VALUES ('boss','x','admin'),('guest','x','user')")
+        self.db.commit()
+        uid = lambda n: self.db.execute("SELECT id FROM users WHERE username=?", (n,)).fetchone()[0]
+        count = lambda: self.db.execute("SELECT COUNT(*) FROM global_person_sightings").fetchone()[0]
+        total = count()
+        with A.app.test_client() as c, contextlib.redirect_stdout(io.StringIO()):
+            with c.session_transaction() as s:
+                s["user_id"] = uid("guest")
+            r = c.post("/admin/cross-camera/delete", json={"mode": "all"})
+            self.assertNotEqual(r.status_code, 200)                      # users cannot delete
+            self.assertEqual(count(), total)
+            with c.session_transaction() as s:
+                s["user_id"] = uid("boss")
+            move_id = c.get("/api/cross-camera").get_json()["moves"][0]["id"]
+            r = c.post("/admin/cross-camera/delete", json={"mode": "ids", "ids": [move_id], "dry_run": True})
+            self.assertEqual(r.get_json()["count"], 1)
+            self.assertEqual(count(), total)                              # dry run deletes nothing
+            r = c.post("/admin/cross-camera/delete", json={"mode": "ids", "ids": [move_id]})
+            self.assertEqual(r.get_json()["deleted"], 1)
+            self.assertEqual(count(), total - 1)
+            self.assertEqual(c.post("/admin/cross-camera/delete", json={"mode": "ids", "ids": []}).status_code, 400)
+            self.assertEqual(c.post("/admin/cross-camera/delete", json={"mode": "all"}).get_json()["deleted"], total - 1)
+            self.assertEqual(count(), 0)
+
+    def test_sighting_photos_shown_and_deleted(self):
+        import numpy as np
+        from pathlib import Path as _P
+        old = (A._paths.UPLOADS_DIR, A.DATA_ROOT)
+        A._paths.UPLOADS_DIR, A.DATA_ROOT = _P(self.tmp.name) / "uploads", _P(self.tmp.name)
+        try:
+            A._last_snapshot.clear()
+            frame = np.full((400, 300, 3), 128, np.uint8)
+            box = {"x1": 50, "y1": 40, "x2": 150, "y2": 380}
+            A.save_sighting_snapshot(73, "B0001", box, frame)
+            A.save_sighting_snapshot(73, "B0001", box, frame)          # throttled: still one photo
+            A.save_sighting_snapshot(72, "B0001", box, frame)
+            self.db.execute("UPDATE sighting_snapshots SET taken_at = datetime('now', '-200 seconds') WHERE camera_id = 73")
+            self.db.execute("UPDATE sighting_snapshots SET taken_at = datetime('now', '-20 seconds') WHERE camera_id = 72")
+            self.db.commit()
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM sighting_snapshots").fetchone()[0], 2)
+            m = {x["person_id"]: x for x in self.moves()}["B0001"]       # B0001: cam 73 -> cam 72
+            self.assertTrue(m["from_image"].startswith("uploads/sightings/B0001_73_"))
+            self.assertTrue(m["to_image"].startswith("uploads/sightings/B0001_72_"))
+            self.assertTrue((_P(self.tmp.name) / m["to_image"]).is_file())
+            self.db.execute("INSERT INTO users(username, password_hash, role) VALUES ('boss','x','admin')")
+            self.db.commit()
+            uid = self.db.execute("SELECT id FROM users WHERE username='boss'").fetchone()[0]
+            with A.app.test_client() as c, contextlib.redirect_stdout(io.StringIO()):
+                with c.session_transaction() as sess:
+                    sess["user_id"] = uid
+                r = c.post("/admin/cross-camera/delete", json={"mode": "ids", "ids": [m["id"]]}).get_json()
+            self.assertEqual(r["photos_deleted"], 1)                     # that record's own photo, on cam 72
+            self.assertFalse((_P(self.tmp.name) / m["to_image"]).is_file())
+            self.assertTrue((_P(self.tmp.name) / m["from_image"]).is_file())
+        finally:
+            A._paths.UPLOADS_DIR, A.DATA_ROOT = old
 
 
 if __name__ == "__main__":

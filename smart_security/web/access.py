@@ -55,6 +55,8 @@ def api_cross_camera():
                                 include_later=request.args.get("later") == "1")
     routes = {}
     for m in moves:
+        m["from_image"] = core.media_url(m.get("from_image"))
+        m["to_image"] = core.media_url(m.get("to_image"))
         key = f"{m['from_camera']} → {m['to_camera']}"
         routes[key] = routes.get(key, 0) + 1
     top = max(routes.items(), key=lambda kv: kv[1]) if routes else None
@@ -64,6 +66,72 @@ def api_cross_camera():
                           "hand_offs": sum(1 for m in moves if m["verdict"] == "hand_off"),
                           "too_fast": sum(1 for m in moves if m["verdict"] == "too_fast"),
                           "top_route": top[0] if top else "", "top_route_count": top[1] if top else 0})
+
+
+@app.route("/api/cross-camera/faceless")
+@login_required
+def api_cross_camera_faceless():
+    """Faceless visitors (B-codes in Access History) with SUGGESTED matches on other cameras - never merged."""
+    hours = CROSS_CAMERA_PERIODS.get(request.args.get("hours", "24"), 24)
+    visits = core._faceless_visit_suggestions(get_db(), hours, get_settings())
+    for v in visits:
+        v["image"] = core.media_url(v.get("image"))
+        for c in v["candidates"]:
+            c["image"] = core.media_url(c.get("image"))
+    return jsonify(ok=True, visits=visits, max_move=core.cross_cam_max_move(get_settings()))
+
+
+@app.route("/admin/cross-camera/delete", methods=["POST"])
+@admin_required
+def delete_cross_camera():
+    """Delete Cross-Camera moves (admin only). A move is one row of global_person_sightings (the sighting on the
+    camera the person moved TO), so the same rows disappear from Global Person Tracking. Event photos, Access
+    History and the identity tables are never touched.
+
+    JSON: {mode: 'ids'|'older'|'all', ids: [...], days, dry_run: bool}
+    """
+    payload = request.get_json(silent=True) or {}
+    mode = str(payload.get("mode") or "")
+    db = get_db()
+    if mode == "ids":
+        try:
+            ids = sorted({int(i) for i in payload.get("ids") or []})[:1000]
+        except (TypeError, ValueError):
+            return jsonify(ok=False, message="Invalid move IDs."), 400
+        if not ids:
+            return jsonify(ok=False, message="Select at least one move."), 400
+        where, params = f"id IN ({','.join('?' * len(ids))})", ids
+    elif mode == "older":
+        try:
+            days = max(1, min(3650, int(payload.get("days"))))
+        except (TypeError, ValueError):
+            return jsonify(ok=False, message="Choose how many days to keep."), 400
+        where, params = "seen_at < datetime('now', ?)", [f"-{days} days"]
+    elif mode == "all":
+        where, params = "1=1", []
+    else:
+        return jsonify(ok=False, message="Unknown delete mode."), 400
+    count = db.execute(f"SELECT COUNT(*) FROM global_person_sightings WHERE {where}", params).fetchone()[0]
+    if payload.get("dry_run"):
+        return jsonify(ok=True, count=count)
+    # Their photos too: for one record, the photos of that person on that camera taken around it
+    # (one photo per SIGHTING_SNAPSHOT_SECONDS, so these are that record's own photos).
+    if mode == "all":
+        photos = core.delete_sighting_snapshots(db, "1=1", [])
+    elif mode == "older":
+        photos = core.delete_sighting_snapshots(db, "taken_at < datetime('now', ?)", params)
+    else:
+        photos = 0
+        win = int(core.SIGHTING_SNAPSHOT_SECONDS)
+        for r in db.execute(f"SELECT global_id, camera_id, seen_at FROM global_person_sightings WHERE {where}",
+                            params).fetchall():
+            photos += core.delete_sighting_snapshots(
+                db, "code = ? AND camera_id = ? AND abs(strftime('%s', taken_at) - strftime('%s', ?)) <= ?",
+                [r[0], r[1], r[2], win])
+    db.execute(f"DELETE FROM global_person_sightings WHERE {where}", params)
+    db.commit()
+    print(f"[CrossCamera] Admin {g.user['username']} deleted {count} sighting(s) and {photos} photo(s)")
+    return jsonify(ok=True, deleted=count, photos_deleted=photos, message=f"Deleted {count} record(s).")
 
 
 @app.route("/admin/global-persons/clear", methods=["POST"])
